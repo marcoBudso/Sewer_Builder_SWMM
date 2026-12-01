@@ -8,6 +8,8 @@ from pathlib import Path
 
 from .scenarios import new_archive, write_manifest, read_manifest, saved_archives
 from .flow_direction import add_flow_arrow, flow_direction, peak_link_flows
+from .rpt_checks import continuity_warning
+from .inp_checks import validate_model_ids
 
 from qgis.PyQt import sip
 from qgis.PyQt.QtCore import Qt, QVariant, QSize, QUrl, QTimer
@@ -1754,6 +1756,22 @@ class ProfileEditorDialog(QDialog):
             if self.rows[i].get("invert_elevation") is None and str(self.rows[i + 1].get("profile_change_source") or "").lower() != "manual":
                 self.rows[i + 1]["profile_change_source"] = "automatic"
             self.rows[i]["invert_elevation"] = float(self.rows[i + 1]["invert_elevation"]) + J * L + salto
+
+        # The slope of row i belongs to the segment (i-1) -> i.  Upstream of a
+        # fixed invert, or with preserved inverts, the real slope between the
+        # two inverts differs from the reference slope typed in the row.  Write
+        # the real one back so the 80 % / velocity checks, the table and the
+        # exported conduits all use the slope that is actually built.
+        for i in range(1, len(self.rows)):
+            L = _to_float(self.rows[i].get("Distance"), 0.0) or 0.0
+            h_up = _to_float(self.rows[i - 1].get("invert_elevation"), None)
+            h_dn = _to_float(self.rows[i].get("invert_elevation"), None)
+            if L <= 0 or h_up is None or h_dn is None:
+                continue
+            salto = _to_float(self.rows[i].get("salto_fondo"), 0.0) or 0.0
+            actual = (h_up - h_dn - salto) / L
+            if abs(actual - (_to_float(self.rows[i].get("pendenza"), 0.0) or 0.0)) > 1e-7:
+                self.rows[i]["pendenza"] = actual
 
         for i, r in enumerate(self.rows):
             elev = _to_float(r.get("ground_elevation"), 0.0) or 0.0
@@ -6030,15 +6048,18 @@ class SewerSWMMBuilderDialog(QDialog):
         if table is None:
             return
         table.setRowCount(len(self.weir_definitions))
-        cols = [
-            "link_id", "from_node", "to_node", "type", "shape", "offset", "height", "width", "source",
-            "qmax_lps", "coeff"
-        ]
+        # Must match the 9 headers of tbl_weirs. Weirs have no QMAX_LPS
+        # calibration (that is an orifice feature), so the orifice column
+        # list must not be reused here: float("") raised for every weir.
+        cols = ["link_id", "from_node", "to_node", "type", "shape", "offset", "height", "width", "source"]
         for r, item in enumerate(self.weir_definitions):
             for c, key in enumerate(cols):
                 v = item.get(key, "")
-                if key in ("offset", "height", "width", "qmax_lps", "coeff"):
-                    v = f"{float(v):.3f}"
+                if key in ("offset", "height", "width"):
+                    try:
+                        v = f"{float(v):.3f}"
+                    except (TypeError, ValueError):
+                        v = ""
                 table.setItem(r, c, QTableWidgetItem(str(v)))
 
     def _add_weir_definition(self, item):
@@ -9240,8 +9261,13 @@ class SewerSWMMBuilderDialog(QDialog):
                 of["Lenght"] = round(float(seg_len), 3)
                 of["pendenza"] = round(float(slope), 5)
                 of["Slope"] = round(float(slope), 5)
-                of["materiale"] = str(n1.get("materiale") or "")
-                of["diam_m"] = float(n1["diam_m"]) if n1.get("diam_m") not in [None, ""] else None
+                # The profile editor stores the diameter and material of the
+                # segment (i-1) -> i on its downstream row i (as it does for
+                # the slope), and verifies it there.  Take them from the
+                # downstream node, falling back to the upstream one.
+                seg_src = n2 if n2.get("diam_m") not in [None, ""] else n1
+                of["materiale"] = str(n2.get("materiale") or n1.get("materiale") or "")
+                of["diam_m"] = float(seg_src["diam_m"]) if seg_src.get("diam_m") not in [None, ""] else None
                 pr.addFeature(of)
                 count += 1
             mem.updateExtents()
@@ -10051,6 +10077,9 @@ class SewerSWMMBuilderDialog(QDialog):
                         self._restore_additions(applied)
                 self.log_msg(f"Report RPT: {rpt_file}")
                 self.log_msg(f"Output OUT: {out_file}")
+                continuity_msg = continuity_warning(rpt_file)
+                if continuity_msg:
+                    self.log_msg("WARNING: " + continuity_msg)
 
                 self.load_swmm_results_to_project(
                     cond_layer, nodi_layer, rpt_file, outdir, out_file,
@@ -10068,8 +10097,11 @@ class SewerSWMMBuilderDialog(QDialog):
                 self._set_temporal_source(inp_file, out_file, nodi_layer)
                 self._refresh_simulation_results(preferred=archive)
                 self.log_msg(f"Simulation archived: {archive}")
-            message = "SWMM simulation completed." if run_simulation else f"INP exported to:\n{inp_file}"
-            QMessageBox.information(self, "SWMM Sewer Builder", message)
+            if run_simulation and continuity_msg:
+                QMessageBox.warning(self, "SWMM Sewer Builder", continuity_msg)
+            else:
+                message = "SWMM simulation completed." if run_simulation else f"INP exported to:\n{inp_file}"
+                QMessageBox.information(self, "SWMM Sewer Builder", message)
 
         except Exception as e:
             self.log_msg(f"Error: {e}")
@@ -10162,15 +10194,26 @@ class SewerSWMMBuilderDialog(QDialog):
             from_node = self.attr(f, ["id_monte", "ID_MONTE", "from_node", "FROM_NODE", "Da", "nodo_monte", "from"])
             to_node = self.attr(f, ["id_valle", "ID_VALLE", "to_node", "TO_NODE", "A", "nodo_valle", "to"])
 
+            # A missing or unknown end node is taken from the geometry, but
+            # only if a manhole of the catchment lies within the snap
+            # tolerance of the conduit end.  Snapping at any distance used to
+            # attach a conduit whose manhole is outside the catchment to the
+            # nearest manhole inside it, which created e.g. B2 -> B2.
             if from_node is None or str(from_node) not in node_ids_set:
-                from_node = self.nearest_node_id(node_index, fid_to_node, QgsPointXY(line[0]))
+                from_node = self.nearest_node_id(node_index, fid_to_node, QgsPointXY(line[0]), self.CONDUIT_SNAP_TOLERANCE_M)
             if to_node is None or str(to_node) not in node_ids_set:
-                to_node = self.nearest_node_id(node_index, fid_to_node, QgsPointXY(line[-1]))
+                to_node = self.nearest_node_id(node_index, fid_to_node, QgsPointXY(line[-1]), self.CONDUIT_SNAP_TOLERANCE_M)
             if not from_node or not to_node:
-                self.log_msg(f"Skipped conduit {cond_id}: unrecognized nodes.")
+                self.log_msg(
+                    f"Warning: conduit {cond_id} skipped: its upstream or downstream manhole is not "
+                    f"in the catchment (no manhole within {self.CONDUIT_SNAP_TOLERANCE_M:g} m of the conduit end)."
+                )
                 continue
             if str(from_node) not in node_ids_set or str(to_node) not in node_ids_set:
                 # Use only conduits inside the catchment in this first implementation.
+                continue
+            if str(from_node) == str(to_node):
+                self.log_msg(f"Warning: conduit {cond_id} skipped: both ends are connected to node {from_node}.")
                 continue
 
             diam_mm = self.attr_float(f, ["diam_mm", "DN", "diametro", "D_mm"], None)
@@ -10264,11 +10307,19 @@ class SewerSWMMBuilderDialog(QDialog):
             return m[0] if m else None
         return geom.asPolyline()
 
-    def nearest_node_id(self, index, fid_to_node, point):
+    # Maximum distance between a conduit end and a manhole for the end to be
+    # connected to that manhole when the conduit has no valid node ID.
+    CONDUIT_SNAP_TOLERANCE_M = 1.0
+
+    def nearest_node_id(self, index, fid_to_node, point, max_distance=None):
         ids = index.nearestNeighbor(point, 1)
         if not ids:
             return None
-        return fid_to_node[ids[0]]["node_id"]
+        node = fid_to_node[ids[0]]
+        if max_distance is not None:
+            if math.hypot(node["x"] - point.x(), node["y"] - point.y()) > max_distance:
+                return None
+        return node["node_id"]
 
     def run_processing_first_available(self, alg_ids, params, feedback=None):
         """Run the first available Processing algorithm among the provided IDs.
@@ -10960,15 +11011,13 @@ class SewerSWMMBuilderDialog(QDialog):
             total_depth_mm = a * (duration_h ** n)
             rain_intensity = max(0.0, total_depth_mm / duration_h)
 
-            # Always set the first time step to zero so SWMM starts the simulation without rainfall.
-            series = [(0, 0.0)]
-            t = step_min
+            blocks = []
+            t = 0
             while t < duration_min:
-                series.append((t, rain_intensity))
+                t_next = min(duration_min, t + step_min)
+                blocks.append((t, t_next, rain_intensity))
                 t += step_min
-            series.append((duration_min, rain_intensity))
-            series.append((duration_min + step_min, 0.0))
-            return series
+            return self._rain_blocks_to_series(blocks, duration_min, step_min)
 
         r = float(self.spn_ch_r.value())
         r = min(max(r, 0.05), 0.95)
@@ -11033,19 +11082,47 @@ class SewerSWMMBuilderDialog(QDialog):
 
             return depth_before_peak(t0_min, peak_min) + depth_after_peak(peak_min, t1_min)
 
-        # Always set the first time step to zero so SWMM starts the simulation without rainfall.
-        # The value computed over block [0, step] is assigned to time step.
-        series = [(0, 0.0)]
+        blocks = []
         t = 0
         while t < duration_min:
             t_next = min(duration_min, t + step_min)
             delta_h = depth_between(t, t_next)
             delta_t_h = max((t_next - t) / 60.0, 1e-9)
             intensity = max(0.0, delta_h / delta_t_h)
-            series.append((t_next, intensity))
+            blocks.append((t, t_next, intensity))
             t += step_min
+        return self._rain_blocks_to_series(blocks, duration_min, step_min)
 
-        # Zero value after the end of the event.
+    def _rain_gage_interval_min(self):
+        """Recording interval [min] of RG1 for the current storm settings.
+
+        SWMM holds every time-series value for exactly one recording interval
+        and aborts with ERROR 159 when two entries are closer than that.  When
+        the duration is a whole number of steps this is simply the step; when
+        it is not (e.g. 62 min with 5 min steps, or 45 min with 60 min steps)
+        the greatest common divisor is used so every block fits exactly.
+        """
+        duration_min = max(1, int(round(self.spn_duration.value())))
+        step_min = max(1, int(round(self.spn_rain_step.value()))) if hasattr(self, "spn_rain_step") else 5
+        return math.gcd(step_min, duration_min)
+
+    def _rain_blocks_to_series(self, blocks, duration_min, step_min):
+        """Convert rainfall blocks (t0, t1, intensity) into TS_PIOGGIA entries.
+
+        Keeps the original convention: the first entry is 0 at minute 0, the
+        intensity of the block [t0, t1] is written from t0 + step onwards and
+        a closing 0 is written at duration + step.  With a whole number of
+        steps the output is identical to earlier versions.  Otherwise each
+        block is written every gage interval, so SWMM applies it for exactly
+        t1 - t0 minutes and the total depth matches the IDF curve.
+        """
+        interval = math.gcd(step_min, duration_min)
+        series = [(0, 0.0)]
+        for t0, t1, intensity in blocks:
+            t = t0
+            while t < t1:
+                series.append((t + step_min, intensity))
+                t += interval
         series.append((duration_min + step_min, 0.0))
         return series
 
@@ -11136,6 +11213,10 @@ class SewerSWMMBuilderDialog(QDialog):
         weir_replace_links = {str(w.get("replace_link")) for w in weir_defs if w.get("replace_link")}
         pump_replace_links = {str(p.get("replace_link")) for p in pump_defs if p.get("replace_link")}
         regulator_replace_links = orifice_replace_links | weir_replace_links | pump_replace_links
+        validate_model_ids(
+            nodes=nodi, conduits=conduits, subcatchments=subs, storage=storage_defs,
+            orifices=orifice_defs, weirs=weir_defs, pumps=pump_defs, outfalls=extra_outfall_defs,
+        )
         rain_series = self._rain_timeseries()
         max_rain_min = max([t for t, _v in rain_series], default=int(self.spn_duration.value()))
         start = datetime.datetime(2026, 1, 1)
@@ -11167,7 +11248,7 @@ class SewerSWMMBuilderDialog(QDialog):
 
         a("[RAINGAGES]")
         a(";;Name           Format    Interval    SCF    Source")
-        a(f"RG1              INTENSITY {self._format_swmm_time(max(1, int(round(self.spn_rain_step.value())))):<10} 1.0    TIMESERIES TS_PIOGGIA")
+        a(f"RG1              INTENSITY {self._format_swmm_time(self._rain_gage_interval_min()):<10} 1.0    TIMESERIES TS_PIOGGIA")
         a("")
 
         a("[SUBCATCHMENTS]")
@@ -11746,7 +11827,12 @@ class SewerSWMMBuilderDialog(QDialog):
                 continue
             hours = vals[0] if len(vals) >= 1 else None
             max_rate = vals[1] if len(vals) >= 2 else None
-            volume_raw = vals[-1] if len(vals) >= 3 else None
+            # SWMM 5.1/5.2 columns: Hours Flooded, Maximum Rate, Time of Max
+            # (days, hr:min), Total Flood Volume [10^6 ltr], Maximum Ponded
+            # Depth.  "hr:min" is not numeric, so the numeric values are
+            # [hours, rate, days, volume, ponded_depth].  The last value is the
+            # ponded depth (always 0 without ponding), not the volume.
+            volume_raw = vals[3] if len(vals) >= 4 else None
             volume_m3 = volume_raw * 1000.0 if volume_raw is not None else None
             node_results.setdefault(node_id, {})
             node_results[node_id].update({

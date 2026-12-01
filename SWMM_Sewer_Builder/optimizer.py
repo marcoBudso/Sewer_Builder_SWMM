@@ -159,21 +159,45 @@ def _numeric_tokens(tokens):
     return [float(value) for value in tokens if _NUMBER.match(value)]
 
 
+def _section_end(lines, start):
+    """Index of the first line after the report section starting at ``start``.
+
+    SWMM frames every section title with a row of asterisks above and below.
+    The section ends at the next row of asterisks after the title's own
+    underline, i.e. at the overline of the following section.
+    """
+    for index in range(start + 2, len(lines)):
+        stripped = lines[index].strip()
+        if stripped and set(stripped) == {"*"}:
+            return index
+    return len(lines)
+
+
 def _section_data(lines, title):
     start = next((i for i, line in enumerate(lines) if title.lower() in line.lower()), None)
     if start is None:
         return []
+    end = _section_end(lines, start)
+    body = "".join(lines[start + 1:end]).lower()
+    if "no nodes were" in body or "no conduits were" in body:
+        # e.g. "No nodes were flooded.": the table is empty. Without this
+        # check the separators of the *next* section (Outfall Loading
+        # Summary) were taken as this table, so outfall volumes were read
+        # as flooding.
+        return []
     separators = 0
     data_start = start + 1
-    for index in range(start + 1, min(len(lines), start + 80)):
+    for index in range(start + 1, end):
         stripped = lines[index].strip()
         if stripped and set(stripped) <= set("- ") and "-" in stripped:
             separators += 1
             data_start = index + 1
             if separators >= 2:
                 break
+    if separators < 2:
+        return []
     output = []
-    for line in lines[data_start:]:
+    for line in lines[data_start:end]:
         stripped = line.strip()
         if not stripped:
             if output:

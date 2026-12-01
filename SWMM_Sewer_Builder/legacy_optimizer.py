@@ -33,6 +33,9 @@ class OptimizerSettings:
     orifice_coeff_factor: float = 1.05
     allow_weirs: bool = False
     weir_width_factor: float = 1.10
+    # Runs whose flow-routing continuity error exceeds this are unstable and
+    # must never be taken as an improvement (same rule as optimizer.py).
+    max_continuity_error_pct: float = 5.0
 
 
 @dataclass
@@ -146,21 +149,45 @@ def _numeric_tokens(tokens):
     return [float(value) for value in tokens if _NUMBER.match(value)]
 
 
+def _section_end(lines, start):
+    """Index of the first line after the report section starting at ``start``.
+
+    SWMM frames every section title with a row of asterisks above and below.
+    The section ends at the next row of asterisks after the title's own
+    underline, i.e. at the overline of the following section.
+    """
+    for index in range(start + 2, len(lines)):
+        stripped = lines[index].strip()
+        if stripped and set(stripped) == {"*"}:
+            return index
+    return len(lines)
+
+
 def _section_data(lines, title):
     start = next((i for i, line in enumerate(lines) if title.lower() in line.lower()), None)
     if start is None:
         return []
+    end = _section_end(lines, start)
+    body = "".join(lines[start + 1:end]).lower()
+    if "no nodes were" in body or "no conduits were" in body:
+        # e.g. "No nodes were flooded.": the table is empty. Without this
+        # check the separators of the *next* section (Outfall Loading
+        # Summary) were taken as this table, so outfall volumes were read
+        # as flooding.
+        return []
     separators = 0
     data_start = start + 1
-    for index in range(start + 1, min(len(lines), start + 80)):
+    for index in range(start + 1, end):
         stripped = lines[index].strip()
         if stripped and set(stripped) <= set("- ") and "-" in stripped:
             separators += 1
             data_start = index + 1
             if separators >= 2:
                 break
+    if separators < 2:
+        return []
     output = []
-    for line in lines[data_start:]:
+    for line in lines[data_start:end]:
         stripped = line.strip()
         if not stripped:
             if output:
@@ -191,8 +218,11 @@ def parse_report(path):
     for line in _section_data(lines, "Node Flooding Summary"):
         parts = line.split()
         values = _numeric_tokens(parts[1:])
-        if len(parts) >= 2 and values:
-            raw_volume = values[-1] if len(values) >= 3 else 0.0
+        if len(parts) >= 2 and len(values) >= 4:
+            # Numeric columns: Hours Flooded, Maximum Rate, days (hr:min is
+            # not numeric), Total Flood Volume [10^6 ltr], Maximum Ponded
+            # Depth. The last value is the ponded depth, not the volume.
+            raw_volume = values[3]
             nodes[parts[0]] = {"flood_m3": max(0.0, raw_volume * 1000.0)}
     return links, nodes
 
@@ -240,6 +270,18 @@ def apply_orifice_flow_limits(document, report_path, relative_tolerance=0.01):
     return changes
 
 
+def routing_continuity_error(path):
+    """Read the flow-routing mass balance, not the runoff balance."""
+    with open(path, "r", encoding="utf-8", errors="ignore") as handle:
+        text = handle.read()
+    section = re.search(r"Flow Routing Continuity\b", text, re.IGNORECASE)
+    if not section:
+        return None
+    match = re.search(r"Continuity Error\s*\(%\)\s*\.{0,}\s*([+-]?\d+(?:\.\d+)?)",
+                      text[section.end():section.end() + 2500], re.IGNORECASE)
+    return float(match.group(1)) if match else None
+
+
 def hydraulic_metrics(report_path, settings):
     links, nodes = parse_report(report_path)
     max_ratio = settings.max_fill_pct / 100.0
@@ -256,14 +298,19 @@ def hydraulic_metrics(report_path, settings):
     # Flooding remains the most severe hydraulic failure, followed by the
     # cumulative excess filling of conduits.
     score = flood_sum * 1_000_000.0 + overload_sum * 10_000.0
+    continuity_error = routing_continuity_error(report_path)
+    limit = getattr(settings, "max_continuity_error_pct", 5.0)
+    reliable = continuity_error is None or abs(continuity_error) <= limit
     return {
-        "score": score,
+        "score": score if reliable else float("inf"),
+        "continuity_error_pct": continuity_error,
+        "reliable": reliable,
         "flood_m3": flood_sum,
         "overload_pct": overload_sum * 100.0,
         "critical_links": [key for key, value in overload.items() if value > 1e-9],
         "overload_by_link": overload,
         "flooded_nodes": [key for key, value in flooding.items() if value > 1e-9],
-        "feasible": flood_sum <= 1e-9 and overload_sum <= 1e-9,
+        "feasible": reliable and flood_sum <= 1e-9 and overload_sum <= 1e-9,
     }
 
 
@@ -481,6 +528,11 @@ def special_candidates(document, metrics, settings, cumulative, section, element
             if action.startswith(label)]
 
 
+def _rank(metrics):
+    """Order configurations: feasible first, then by hydraulic score."""
+    return (0 if metrics["feasible"] else 1, metrics["score"])
+
+
 def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=None):
     """Iteratively minimise hydraulic failures. ``run_solver`` runs SWMM."""
     os.makedirs(output_dir, exist_ok=True)
@@ -493,6 +545,17 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
     best_out = ""
     stages = network_stages(current)
     special_attempts = {}
+    # Best configuration simulated so far. A diameter step is always taken
+    # (so the catalogue can keep advancing), but the result handed back is
+    # never worse than a configuration that was already simulated.
+    best_seen = {"rank": _rank(current_metrics), "document": current,
+            "metrics": current_metrics, "rpt": initial_rpt, "out": ""}
+
+    def remember(document, metrics, trial):
+        rank = _rank(metrics)
+        if rank < best_seen["rank"]:
+            best_seen.update(rank=rank, document=document, metrics=metrics,
+                        rpt=trial.rpt_path, out=trial.out_path)
 
     def simulate(candidate, action):
         nonlocal simulations
@@ -530,8 +593,11 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
                     for link_id, old, new in upgrades
                 )
                 metrics, trial = simulate(diameter_candidate, action)
-                # The original 1.2.4 accepts its diameter step unconditionally.
-                trial.accepted = True
+                # The diameter step is still taken so the search can move on
+                # to the next catalogue DN, but it is only reported as
+                # accepted when it does not make the hydraulic score worse.
+                trial.accepted = metrics["score"] <= current_metrics["score"] + 1e-9
+                remember(diameter_candidate, metrics, trial)
                 current, current_metrics = diameter_candidate, metrics
                 best_rpt, best_out = trial.rpt_path, trial.out_path
                 changed_in_pass = True
@@ -550,6 +616,7 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
                 metrics, trial = simulate(candidate, action)
                 if metrics["score"] < current_metrics["score"] - 1e-9:
                     trial.accepted = True
+                    remember(candidate, metrics, trial)
                     current, current_metrics = candidate, metrics
                     best_rpt, best_out = trial.rpt_path, trial.out_path
                     changed_in_pass = True
@@ -577,7 +644,7 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
                 best = (rank, candidate, metrics, trial)
         if best is None:
             break
-        _rank, candidate, candidate_metrics, accepted_trial = best
+        _trial_rank, candidate, candidate_metrics, accepted_trial = best
         # Diameter plateaus are handled above by advancing through the finite
         # catalogue. Once no diameter can advance, an auxiliary intervention is
         # accepted only if it strictly improves the hydraulic result; otherwise
@@ -586,12 +653,18 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
             break
         current, current_metrics = candidate, candidate_metrics
         accepted_trial.accepted = True
+        remember(candidate, candidate_metrics, accepted_trial)
         best_rpt = accepted_trial.rpt_path
         best_out = accepted_trial.out_path
         if accepted_trial.action.startswith("Upstream offset "):
             link_id = accepted_trial.action.split()[2].rstrip(":")
             cumulative["offset:" + link_id] = cumulative.get("offset:" + link_id, 0.0) + settings.offset_step_m
 
+    if best_seen["rank"] < _rank(current_metrics):
+        # The last configuration is worse than one simulated earlier: hand
+        # back the best one instead of the last one.
+        current, current_metrics = best_seen["document"], best_seen["metrics"]
+        best_rpt, best_out = best_seen["rpt"], best_seen["out"]
     best_inp = os.path.join(output_dir, "modello_swmm_ottimizzato.inp")
     current.write(best_inp)
     final_rpt = os.path.join(output_dir, "modello_swmm_ottimizzato.rpt")

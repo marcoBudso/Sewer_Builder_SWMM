@@ -30,6 +30,12 @@ INP export and optimizer
 - A conduit end without a valid node ID is connected only to a manhole within
   1 m of it. Conduits from a manhole outside the catchment, and conduits with
   the same node at both ends, are skipped with a warning (B2 -> B2 bug).
+- Minimum conduit length of 5 m: "Create manholes from alignment" merges a
+  last stretch shorter than 5 m into the previous one (a 500.1 m alignment at
+  50 m spacing created a 0.1 m conduit and a -445 % routing continuity error),
+  the manhole spacing cannot be set below 5 m, manual profile nodes and branch
+  connections that would create a shorter conduit are refused, and the export
+  log lists any conduit shorter than 5 m.
 - The classic optimizer never returns a configuration worse than one it has
   already simulated, and only marks improving trials as accepted.
 - Added automated tests (`tests/`, real PyQGIS + SWMM 5.2) and a GitHub

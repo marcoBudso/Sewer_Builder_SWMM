@@ -10,6 +10,7 @@ from .scenarios import new_archive, write_manifest, read_manifest, saved_archive
 from .flow_direction import add_flow_arrow, flow_direction, peak_link_flows
 from .rpt_checks import continuity_warning
 from .inp_checks import validate_model_ids
+from .network_rules import MIN_CONDUIT_LENGTH_M, manhole_chainages, short_conduits
 
 from qgis.PyQt import sip
 from qgis.PyQt.QtCore import Qt, QVariant, QSize, QUrl, QTimer
@@ -2102,6 +2103,13 @@ class ProfileEditorDialog(QDialog):
 
             # Inherit technical parameters from the nearest downstream/upstream node.
             ref = min(self.rows, key=lambda r: abs((_to_float(r.get("pk"), 0.0) or 0.0) - pk)) if self.rows else {}
+            if ref:
+                gap = abs((_to_float(ref.get("pk"), 0.0) or 0.0) - pk)
+                if gap < MIN_CONDUIT_LENGTH_M:
+                    raise Exception(
+                        f"The new node would be {gap:.2f} m from node {ref.get('node_id')}: conduits shorter "
+                        f"than {MIN_CONDUIT_LENGTH_M:g} m make the SWMM model unstable."
+                    )
             new_row = {
                 "geometry": QgsGeometry(node_geom),
                 "node_id": str(node_id),
@@ -3008,7 +3016,7 @@ class SewerSWMMBuilderDialog(QDialog):
         row_dtm.addWidget(self.cmb_dtm)
         row_dtm.addWidget(QLabel('Manhole spacing [m]:'))
         self.spn_node_interval = QDoubleSpinBox()
-        self.spn_node_interval.setRange(1.0, 1000.0)
+        self.spn_node_interval.setRange(MIN_CONDUIT_LENGTH_M, 1000.0)
         self.spn_node_interval.setDecimals(1)
         self.spn_node_interval.setValue(50.0)
         row_dtm.addWidget(self.spn_node_interval)
@@ -7213,6 +7221,17 @@ class SewerSWMMBuilderDialog(QDialog):
             else:
                 conn = min(candidates, key=lambda c: c["distance"])
             use_start = bool(conn.get("is_start"))
+            if conn.get("type") == "line" and conn["distance"] <= snap_tol:
+                # Splitting the conduit this close to one of its ends would
+                # create a conduit shorter than the minimum length.
+                total = float(conn["feature"].geometry().length())
+                to_end = min(float(conn["measure"]), total - float(conn["measure"]))
+                if to_end < MIN_CONDUIT_LENGTH_M:
+                    raise Exception(
+                        f"The connection point is {to_end:.2f} m from the end of the existing conduit: "
+                        f"splitting it would create a conduit shorter than {MIN_CONDUIT_LENGTH_M:g} m. "
+                        "Connect the new pipe directly to that manhole, or move the connection point."
+                    )
             if conn["distance"] > snap_tol:
                 raise Exception(
                     f"The nearest endpoint is {conn['distance']:.2f} m from the existing conduit or node, "
@@ -7640,12 +7659,23 @@ class SewerSWMMBuilderDialog(QDialog):
             # - manholes at each spacing interval defined by the user;
             # - the last manhole is ALWAYS placed on the actual end point of the alignment,
             #   even when the alignment length is not a multiple of the interval.
+            # A final stretch shorter than MIN_CONDUIT_LENGTH_M is merged into
+            # the previous one: a 0.1 m conduit made SWMM unstable (-445 %
+            # routing continuity error).
             eps = 1e-7
-            distances = [0.0]
-            d = interval
-            while d < line_len - eps:
-                distances.append(float(d))
-                d += interval
+            if interval < MIN_CONDUIT_LENGTH_M:
+                raise Exception(f"The manhole spacing must be at least {MIN_CONDUIT_LENGTH_M:g} m.")
+            if line_len < MIN_CONDUIT_LENGTH_M:
+                raise Exception(
+                    f"The alignment is {line_len:.2f} m long: conduits shorter than "
+                    f"{MIN_CONDUIT_LENGTH_M:g} m make the SWMM model unstable."
+                )
+            distances = manhole_chainages(line_len, interval)
+            if len(distances) > 1 and line_len > interval and (line_len - distances[-2]) > interval + eps:
+                self.log_msg(
+                    f"The last stretch would have been shorter than {MIN_CONDUIT_LENGTH_M:g} m: "
+                    f"it was merged into the previous one ({line_len - distances[-2]:.2f} m)."
+                )
 
             # Always append the actual final point of the geometry.
             # Even when the pipe is snapped to an existing node, the terminal node
@@ -7654,10 +7684,7 @@ class SewerSWMMBuilderDialog(QDialog):
             # the related invert elevation/depth definition.
             # Duplication in the SWMM model is avoided during input preparation by
             # aggregating manholes with the same node_id.
-            if abs(distances[-1] - line_len) <= eps:
-                distances[-1] = float(line_len)
-            else:
-                distances.append(float(line_len))
+            # (manhole_chainages() already ends exactly at line_len.)
 
             fields = QgsFields()
             fields.append(QgsField("Id", QVariant.Int))
@@ -10299,6 +10326,14 @@ class SewerSWMMBuilderDialog(QDialog):
                 # more compatible with viewers/plugins that rebuild the map.
                 "vertices": [(QgsPointXY(p).x(), QgsPointXY(p).y()) for p in line],
             })
+        too_short = short_conduits(conduits)
+        if too_short:
+            listed = ", ".join(f"{cid} ({length:.2f} m)" for cid, length in too_short[:10])
+            more = f" and {len(too_short) - 10} more" if len(too_short) > 10 else ""
+            self.log_msg(
+                f"WARNING: conduits shorter than {MIN_CONDUIT_LENGTH_M:g} m can make SWMM unstable: "
+                f"{listed}{more}. Merge them with the adjacent conduit."
+            )
         return conduits
 
     def first_polyline(self, geom):

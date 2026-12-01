@@ -1,0 +1,22 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QGIS 3.34 LTR (Ubuntu 24.04 package)
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qgis python3-qgis xvfb
+      - name: Install EPA SWMM 5.2 (swmm-toolkit) and pytest
+        run: python3 -m pip install --break-system-packages --ignore-installed packaging swmm-toolkit pytest
+      - name: Run tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: /usr/bin/python3 -m pytest tests -q

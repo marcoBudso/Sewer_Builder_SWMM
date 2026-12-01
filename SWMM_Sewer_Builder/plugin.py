@@ -4,23 +4,30 @@ import datetime
 import subprocess
 import re
 import json
+from pathlib import Path
 
-from qgis.PyQt.QtCore import Qt, QVariant, QSize
+from .scenarios import new_archive, write_manifest, read_manifest, saved_archives
+from .flow_direction import add_flow_arrow, flow_direction, peak_link_flows
+
+from qgis.PyQt import sip
+from qgis.PyQt.QtCore import Qt, QVariant, QSize, QUrl, QTimer
 from qgis.PyQt.QtWidgets import (
     QAction, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QComboBox, QDoubleSpinBox, QLineEdit, QFileDialog, QMessageBox,
     QCheckBox, QGroupBox, QTextEdit, QTableWidget, QTableWidgetItem,
     QHeaderView, QSplitter, QScrollArea, QFormLayout, QGridLayout, QTabWidget, QWidget,
-    QListWidget, QListWidgetItem, QDialogButtonBox
+    QStackedWidget,
+    QListWidget, QListWidgetItem, QDialogButtonBox, QProgressDialog,
+    QApplication, QInputDialog, QMenu
 )
-from qgis.PyQt.QtGui import QColor, QIcon
-from qgis.gui import QgsMapToolEmitPoint, QgsRubberBand, QgsVertexMarker
+from qgis.PyQt.QtGui import QColor, QIcon, QDesktopServices
+from qgis.gui import QgsFieldComboBox, QgsMapLayerComboBox, QgsMapToolEmitPoint, QgsRubberBand, QgsVertexMarker
 from qgis.core import (
     QgsProject, QgsVectorLayer, QgsWkbTypes, QgsFeature, QgsField, QgsFields,
     QgsGeometry, QgsPointXY, QgsSpatialIndex, QgsFeatureRequest,
     QgsCoordinateTransform, QgsCoordinateReferenceSystem, QgsVectorFileWriter,
     QgsProcessingFeedback, QgsRasterLayer, QgsRaster,
-    QgsGraduatedSymbolRenderer, QgsRendererRange, QgsSymbol
+    QgsGraduatedSymbolRenderer, QgsRendererRange, QgsSymbol, QgsMapLayerProxyModel, QgsFieldProxyModel
 )
 import processing
 
@@ -31,6 +38,7 @@ class BasinDrawTool(QgsMapToolEmitPoint):
         self.canvas = canvas
         self.finished_callback = finished_callback
         self.message_callback = message_callback
+        self._active = True
         self.points = []
         self.rubber = QgsRubberBand(canvas, QgsWkbTypes.PolygonGeometry)
         self.rubber.setColor(QColor(0, 120, 255, 80))
@@ -45,13 +53,15 @@ class BasinDrawTool(QgsMapToolEmitPoint):
             self.points.append(QgsPointXY(p))
             self._refresh()
             if self.message_callback:
-                self.message_callback(f"Punti bacino: {len(self.points)}. Clic destro per chiudere.")
+                self.message_callback(f"Catchment vertices: {len(self.points)}. Right-click to finish.")
         elif event.button() == Qt.RightButton:
             self.finish_polygon()
 
     def canvasMoveEvent(self, event):
         # Display the polygon being sketched in real time, including the
         # current mouse position as a temporary vertex.
+        if not getattr(self, "_active", True):
+            return
         if not self.points or self.rubber is None:
             return
         p = self.toMapCoordinates(event.pos())
@@ -93,6 +103,7 @@ class BasinDrawTool(QgsMapToolEmitPoint):
 
     def clear_drawing(self):
         """Remove the temporary RubberBand polygon from the map canvas."""
+        self._active = False
         self.points = []
         if self.rubber:
             try:
@@ -108,6 +119,10 @@ class BasinDrawTool(QgsMapToolEmitPoint):
             if self.message_callback:
                 self.message_callback('At least 3 points are required to create the catchment.')
             return
+        # Disable the one-shot tool before the callback.  The callback may
+        # switch map tool synchronously and QGIS can still dispatch a final
+        # mouse-move event while the temporary canvas items are being removed.
+        self._active = False
         geom = QgsGeometry.fromPolygonXY([self.points + [self.points[0]]])
         self.finished_callback(geom, self.canvas.mapSettings().destinationCrs())
         # After the right-click, the polygon remains stored in the plugin as
@@ -132,6 +147,7 @@ class ProjectTraceDrawTool(QgsMapToolEmitPoint):
         self.snap_layer = snap_layer
         self.snap_node_layer = snap_node_layer
         self.snap_tolerance = float(snap_tolerance or 2.0)
+        self._active = True
         self.points = []
         self.rubber = QgsRubberBand(canvas, QgsWkbTypes.LineGeometry)
         self.rubber.setColor(QColor(255, 80, 0, 180))
@@ -270,18 +286,20 @@ class ProjectTraceDrawTool(QgsMapToolEmitPoint):
             if self.snap_marker is not None:
                 self.snap_marker.hide()
 
-        if self.points:
+        if self.points and self.rubber is not None:
             self._refresh(preview_point=preview_point)
 
     def canvasPressEvent(self, event):
         if not getattr(self, "_active", True):
             return
         if event.button() == Qt.LeftButton:
+            if self.rubber is None:
+                return
             p = self.toMapCoordinates(event.pos())
             self.points.append(QgsPointXY(p))
             self._refresh()
             if self.message_callback:
-                self.message_callback(f"Punti nuovo tracciato: {len(self.points)}. Clic destro per chiudere.")
+                self.message_callback(f"New alignment vertices: {len(self.points)}. Right-click to finish.")
         elif event.button() == Qt.RightButton:
             self.finish_line()
 
@@ -308,6 +326,7 @@ class ProjectTraceDrawTool(QgsMapToolEmitPoint):
         self.canvas.refresh()
 
     def clear_drawing(self):
+        self._active = False
         self.points = []
         if self.rubber:
             try:
@@ -336,6 +355,7 @@ class ProjectTraceDrawTool(QgsMapToolEmitPoint):
             if self.message_callback:
                 self.message_callback('At least 2 points are required to create the new alignment.')
             return
+        self._active = False
         geom = QgsGeometry.fromPolylineXY(self.points)
         self.finished_callback(geom, self.canvas.mapSettings().destinationCrs())
         self.clear_drawing()
@@ -354,6 +374,7 @@ class PumpLinkDrawTool(QgsMapToolEmitPoint):
         self.snap_tolerance = float(snap_tolerance or 2.0)
         self.link_label = str(link_label or "link")
         self.extra_nodes_provider = extra_nodes_provider
+        self._active = True
         self.points = []
         self.points_layer = []
         self.nodes = []
@@ -447,10 +468,11 @@ class PumpLinkDrawTool(QgsMapToolEmitPoint):
         snap = self._nearest_node(p)
         if snap:
             ok = snap["distance"] <= self.snap_tolerance
-            self.marker.setColor(QColor(0, 90, 255, 230) if ok else QColor(220, 0, 0, 220))
-            self.marker.setCenter(snap["point_canvas"])
-            self.marker.show()
-            if self.points:
+            if self.marker is not None:
+                self.marker.setColor(QColor(0, 90, 255, 230) if ok else QColor(220, 0, 0, 220))
+                self.marker.setCenter(snap["point_canvas"])
+                self.marker.show()
+            if self.points and self.rubber is not None:
                 self.rubber.reset(QgsWkbTypes.LineGeometry)
                 for pt in self.points:
                     self.rubber.addPoint(pt, False)
@@ -458,7 +480,7 @@ class PumpLinkDrawTool(QgsMapToolEmitPoint):
                 self.rubber.show()
         elif self.marker:
             self.marker.hide()
-            if self.points:
+            if self.points and self.rubber is not None:
                 self.rubber.reset(QgsWkbTypes.LineGeometry)
                 for pt in self.points:
                     self.rubber.addPoint(pt, False)
@@ -469,11 +491,13 @@ class PumpLinkDrawTool(QgsMapToolEmitPoint):
         if not getattr(self, "_active", True):
             return
         if event.button() == Qt.LeftButton:
+            if self.rubber is None or self.marker is None:
+                return
             p = QgsPointXY(self.toMapCoordinates(event.pos()))
             snap = self._nearest_node(p)
             if not self.nodes and (not snap or snap["distance"] > self.snap_tolerance):
                 if self.message_callback:
-                    self.message_callback(f"{self.link_label.capitalize()} non inserito: il primo punto deve essere un nodo esistente.")
+                    self.message_callback(f"{self.link_label.capitalize()} was not added: the first point must be an existing node.")
                 return
 
             if not self.nodes:
@@ -482,13 +506,13 @@ class PumpLinkDrawTool(QgsMapToolEmitPoint):
                 self.points_layer.append(snap["point_layer"])
                 if self.message_callback:
                     self.message_callback(
-                        f"Nodo di monte selezionato per {self.link_label}: {snap['node_id']}. "
+                        f"Upstream node selected for {self.link_label}: {snap['node_id']}. "
                         'Now click any intermediate vertices, then click the downstream node.'
                     )
             elif snap and snap["distance"] <= self.snap_tolerance:
                 if snap["node_id"] == self.nodes[0]["node_id"]:
                     if self.message_callback:
-                        self.message_callback(f"{self.link_label.capitalize()} deve collegare due nodi distinti.")
+                        self.message_callback(f"{self.link_label.capitalize()} must connect two distinct nodes.")
                     return
                 self.nodes.append(snap)
                 self.points.append(snap["point_canvas"])
@@ -499,7 +523,7 @@ class PumpLinkDrawTool(QgsMapToolEmitPoint):
                 self.points.append(p)
                 self.points_layer.append(self._canvas_to_layer_point(p))
                 if self.message_callback:
-                    self.message_callback(f"Vertice intermedio {self.link_label} aggiunto ({len(self.points) - 1}). Clicca il nodo di valle per chiudere.")
+                    self.message_callback(f"Intermediate {self.link_label} vertex added ({len(self.points) - 1}). Click the downstream node to finish.")
 
             self.rubber.reset(QgsWkbTypes.LineGeometry)
             for pt in self.points:
@@ -515,10 +539,15 @@ class PumpLinkDrawTool(QgsMapToolEmitPoint):
             self.clear_drawing()
 
     def finish(self):
+        # Mark the tool inactive before the callback, because the callback
+        # normally calls unsetMapTool().  A late canvasMoveEvent must not touch
+        # marker/rubber items after they have been removed from the scene.
+        self._active = False
         self.finished_callback(self.nodes, self.points_layer)
         self.clear_drawing()
 
     def clear_drawing(self):
+        self._active = False
         self.points = []
         self.points_layer = []
         self.nodes = []
@@ -537,6 +566,11 @@ class PumpLinkDrawTool(QgsMapToolEmitPoint):
             self.marker = None
         self.canvas.refresh()
 
+    def deactivate(self):
+        """Stop receiving canvas events before destroying temporary items."""
+        self.clear_drawing()
+        super().deactivate()
+
 
 class ManualSWMMNodeDrawTool(QgsMapToolEmitPoint):
     """Interactive map tool used to add a manual SWMM node or outfall at the model outlet."""
@@ -547,6 +581,7 @@ class ManualSWMMNodeDrawTool(QgsMapToolEmitPoint):
         self.finished_callback = finished_callback
         self.message_callback = message_callback
         self.label = str(label or 'node')
+        self._active = True
         self.marker = QgsVertexMarker(canvas)
         self.marker.setIconType(QgsVertexMarker.ICON_CIRCLE)
         self.marker.setIconSize(18)
@@ -563,6 +598,8 @@ class ManualSWMMNodeDrawTool(QgsMapToolEmitPoint):
     def canvasMoveEvent(self, event):
         if not getattr(self, "_active", True):
             return
+        if self.marker is None:
+            return
         p = QgsPointXY(self.toMapCoordinates(event.pos()))
         self.marker.setCenter(p)
         self.marker.show()
@@ -571,13 +608,17 @@ class ManualSWMMNodeDrawTool(QgsMapToolEmitPoint):
         if not getattr(self, "_active", True):
             return
         if event.button() == Qt.LeftButton:
+            if self.marker is None:
+                return
             p_canvas = QgsPointXY(self.toMapCoordinates(event.pos()))
             canvas_crs = self.canvas.mapSettings().destinationCrs()
             p_target = self._transform_point(p_canvas, canvas_crs, self.target_crs)
+            # Disable before the callback: it unsets this tool immediately.
+            self._active = False
             self.finished_callback(p_target, self.target_crs)
             self.clear_drawing()
             if self.message_callback:
-                self.message_callback(f"{self.label.capitalize()} manuale acquisito sulla mappa.")
+                self.message_callback(f"{self.label.capitalize()} added from the map.")
         elif event.button() == Qt.RightButton:
             self.clear_drawing()
 
@@ -588,6 +629,7 @@ class ManualSWMMNodeDrawTool(QgsMapToolEmitPoint):
             self.clear_drawing()
 
     def clear_drawing(self):
+        self._active = False
         if self.marker:
             try:
                 self.canvas.scene().removeItem(self.marker)
@@ -595,6 +637,11 @@ class ManualSWMMNodeDrawTool(QgsMapToolEmitPoint):
                 pass
             self.marker = None
         self.canvas.refresh()
+
+    def deactivate(self):
+        """Stop late move events from accessing an already removed marker."""
+        self.clear_drawing()
+        super().deactivate()
 
 
 class ManualProfileNodeTool(QgsMapToolEmitPoint):
@@ -887,6 +934,234 @@ class CurvePreviewDialog(QDialog):
         layout.addWidget(buttons)
 
 
+class ExistingNetworkFieldMappingDialog(QDialog):
+    """Map arbitrary existing-network fields to Sewer Builder canonical fields."""
+
+    NODE_FIELDS = [
+        ("node_id", "Node ID", ["node_id", "id_nodo", "nodo", "id", "name", "nome"]),
+        ("ground", "Ground elevation", ["ground_elevation", "elevaz", "quota_terr", "quota_t", "elevation", "q_terr"]),
+        ("invert", "Invert level", ["invert_elevation", "q_scorr", "quota_fondo", "invert", "q_fondo"]),
+        ("depth", "Excavation depth", ["prof_scav", "excavation_depth", "max_depth", "depth", "prof"]),
+    ]
+    CONDUIT_FIELDS = [
+        ("link_id", "Conduit ID", ["cond_id", "link_id", "id_cond", "id", "name", "nome"]),
+        ("from_node", "Upstream node ID", ["id_monte", "from_node", "nodo_monte", "from", "da"]),
+        ("to_node", "Downstream node ID", ["id_valle", "to_node", "nodo_valle", "to", "a"]),
+        ("z_from", "Upstream invert", ["z_monte", "invert_up", "up_invert", "inlet_elev"]),
+        ("z_to", "Downstream invert", ["z_valle", "invert_down", "down_invert", "outlet_elev"]),
+        ("diameter", "Diameter [m]", ["diam_m", "diameter", "diametro", "geom1", "d"]),
+        ("slope", "Slope [m/m]", ["slope", "pendenza", "i"]),
+        ("length", "Length [m]", ["length", "lenght", "lunghezza", "len"]),
+        ("roughness", "Manning roughness", ["roughness", "manning", "n"]),
+        ("material", "Material", ["materiale", "material", "mat"]),
+    ]
+
+    def __init__(self, parent, node_layer, conduit_layer):
+        super().__init__(parent)
+        self.setWindowTitle("Existing network - field mapping")
+        self.resize(720, 650)
+        self.node_layer = node_layer
+        self.conduit_layer = conduit_layer
+        self.combos = {}
+        layout = QVBoxLayout(self)
+        note = QLabel(
+            "Confirm the fields used by the existing network. Leave a field on <Not available> "
+            "when the information is missing: Sewer Builder will reconstruct it where possible and record its source."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        page = QWidget()
+        page_layout = QVBoxLayout(page)
+        page_layout.addWidget(self._mapping_group("Node layer", "node", node_layer, self.NODE_FIELDS))
+        page_layout.addWidget(self._mapping_group("Conduit layer", "conduit", conduit_layer, self.CONDUIT_FIELDS))
+        page_layout.addStretch(1)
+        scroll.setWidget(page)
+        layout.addWidget(scroll)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _mapping_group(self, title, prefix, layer, definitions):
+        box = QGroupBox(title)
+        form = QFormLayout(box)
+        names = list(layer.fields().names())
+        lowered = {str(name).strip().lower(): name for name in names}
+        for key, label, aliases in definitions:
+            combo = QComboBox()
+            combo.addItem("<Not available>", "")
+            for name in names:
+                combo.addItem(name, name)
+            guessed = next((lowered[a.lower()] for a in aliases if a.lower() in lowered), "")
+            if guessed:
+                combo.setCurrentIndex(combo.findData(guessed))
+            self.combos[f"{prefix}.{key}"] = combo
+            form.addRow(label + ":", combo)
+        return box
+
+    def mapping(self):
+        return {key: str(combo.currentData() or "") for key, combo in self.combos.items()}
+
+
+class ExistingConduitEditorDialog(QDialog):
+    """Editable table for the normalized conduits of an imported network."""
+
+    COLUMNS = [
+        ("cond_id", "Conduit ID", False),
+        ("id_monte", "Upstream node", False),
+        ("id_valle", "Downstream node", False),
+        ("z_monte", "Upstream invert [m]", True),
+        ("z_valle", "Downstream invert [m]", True),
+        ("length", "Length [m]", True),
+        ("pendenza", "Slope [m/m]", True),
+        ("diam_m", "Diameter [m]", True),
+        ("roughness", "Manning n", True),
+        ("materiale", "Material", False),
+    ]
+
+    def __init__(self, parent, conduit_layer, node_layer):
+        super().__init__(parent)
+        self.conduit_layer = conduit_layer
+        self.node_ids = {
+            str(parent.attr(feature, ["node_id", "NODE_ID", "id", "ID"]))
+            for feature in node_layer.getFeatures()
+            if parent.attr(feature, ["node_id", "NODE_ID", "id", "ID"]) is not None
+        }
+        self.original_by_fid = {}
+        self.previous_manual_by_fid = {}
+        self.setWindowTitle("Existing network - edit conduit fields")
+        self.resize(1200, 620)
+        layout = QVBoxLayout(self)
+        note = QLabel(
+            "Edit the imported conduit attributes directly. Decimal commas are accepted. "
+            "Conduit IDs must be unique and the upstream/downstream IDs must exist in the verified node layer."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        self.table = QTableWidget(0, len(self.COLUMNS))
+        self.table.setHorizontalHeaderLabels([label for _field, label, _numeric in self.COLUMNS])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.table)
+        self._load_rows()
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.save_changes)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _load_rows(self):
+        features = list(self.conduit_layer.getFeatures())
+        self.table.setRowCount(len(features))
+        for row, feature in enumerate(features):
+            self.original_by_fid[int(feature.id())] = {
+                field_name: (feature[field_name] if field_name in feature.fields().names() else None)
+                for field_name, _label, _numeric in self.COLUMNS
+            }
+            previous_manual = feature["manual_fields"] if "manual_fields" in feature.fields().names() else ""
+            self.previous_manual_by_fid[int(feature.id())] = {
+                value.strip() for value in str(previous_manual or "").split(",") if value.strip()
+            }
+            for col, (field_name, _label, _numeric) in enumerate(self.COLUMNS):
+                value = feature[field_name] if field_name in feature.fields().names() else ""
+                item = QTableWidgetItem("" if value is None else str(value))
+                if col == 0:
+                    item.setData(Qt.UserRole, int(feature.id()))
+                self.table.setItem(row, col, item)
+
+    def _cell(self, row, col):
+        item = self.table.item(row, col)
+        return str(item.text()).strip() if item is not None else ""
+
+    def save_changes(self):
+        try:
+            parsed_rows = []
+            used_ids = set()
+            for row in range(self.table.rowCount()):
+                conduit_id = self._cell(row, 0)
+                from_node = self._cell(row, 1)
+                to_node = self._cell(row, 2)
+                if not conduit_id:
+                    raise Exception(f"Row {row + 1}: conduit ID is required.")
+                if conduit_id in used_ids:
+                    raise Exception(f"Duplicate conduit ID: '{conduit_id}'.")
+                used_ids.add(conduit_id)
+                if from_node not in self.node_ids:
+                    raise Exception(f"Conduit '{conduit_id}': upstream node '{from_node}' does not exist.")
+                if to_node not in self.node_ids:
+                    raise Exception(f"Conduit '{conduit_id}': downstream node '{to_node}' does not exist.")
+                if from_node == to_node:
+                    raise Exception(f"Conduit '{conduit_id}': upstream and downstream nodes cannot coincide.")
+                values = {
+                    "cond_id": conduit_id, "id_monte": from_node, "id_valle": to_node,
+                    "from_node": from_node, "to_node": to_node,
+                }
+                for col, (field_name, _label, numeric) in enumerate(self.COLUMNS[3:], start=3):
+                    text_value = self._cell(row, col)
+                    if numeric:
+                        value = _to_float(text_value, None)
+                        if text_value and value is None:
+                            raise Exception(f"Conduit '{conduit_id}': invalid numeric value in '{field_name}'.")
+                        values[field_name] = value
+                    else:
+                        values[field_name] = text_value
+                if values.get("length") is not None and values["length"] <= 0:
+                    raise Exception(f"Conduit '{conduit_id}': length must be greater than zero.")
+                if values.get("diam_m") is not None and values["diam_m"] <= 0:
+                    raise Exception(f"Conduit '{conduit_id}': diameter must be greater than zero.")
+                if values.get("roughness") is not None and values["roughness"] <= 0:
+                    raise Exception(f"Conduit '{conduit_id}': Manning roughness must be greater than zero.")
+                feature_id = int(self.table.item(row, 0).data(Qt.UserRole))
+                original = self.original_by_fid.get(feature_id, {})
+                changed_fields = []
+                for field_name, _label, numeric in self.COLUMNS:
+                    new_value = values.get(field_name)
+                    old_value = original.get(field_name)
+                    if numeric:
+                        new_number = _to_float(new_value, None)
+                        old_number = _to_float(old_value, None)
+                        if (new_number is None) != (old_number is None) or (
+                            new_number is not None and old_number is not None and abs(new_number - old_number) > 1e-12
+                        ):
+                            changed_fields.append(field_name)
+                    elif str(new_value or "").strip() != str(old_value or "").strip():
+                        changed_fields.append(field_name)
+                changed_fields = sorted(set(changed_fields) | self.previous_manual_by_fid.get(feature_id, set()))
+                parsed_rows.append((feature_id, values, changed_fields))
+
+            indexes = {
+                name: self.conduit_layer.fields().indexFromName(name)
+                for name in self.conduit_layer.fields().names()
+            }
+            self.conduit_layer.startEditing()
+            for feature_id, values, changed_fields in parsed_rows:
+                aliases = {
+                    "length": ["length", "Lenght"],
+                    "pendenza": ["pendenza", "Slope"],
+                }
+                for field_name, value in values.items():
+                    targets = aliases.get(field_name, [field_name])
+                    for target in targets:
+                        field_index = indexes.get(target, -1)
+                        if field_index >= 0:
+                            self.conduit_layer.changeAttributeValue(feature_id, field_index, value)
+                for target, value in [
+                    ("diameter_src", "manual"), ("edit_source", "manual"),
+                    ("manual_fields", ",".join(changed_fields)), ("qa_status", "MANUAL_EDIT")
+                ]:
+                    field_index = indexes.get(target, -1)
+                    if field_index >= 0:
+                        self.conduit_layer.changeAttributeValue(feature_id, field_index, value)
+            if not self.conduit_layer.commitChanges():
+                self.conduit_layer.rollBack()
+                raise Exception("The manual conduit changes could not be saved.")
+            self.conduit_layer.triggerRepaint()
+            self.accept()
+        except Exception as error:
+            QMessageBox.critical(self, "Conduit field editor", str(error))
+
+
 MATERIALI_DIAMETRI = {
     "PVC": [160, 200, 250, 315, 400, 500, 630, 800],
     "CLS": [300, 400, 500, 600, 800, 1200, 1500, 1800, 2000],
@@ -1010,7 +1285,7 @@ def _costo_scavo_stratificato(tipo_raw, prof_valle, prof_monte, lunghezza, diam_
         for a, b, costo_ml, cod in fasce:
             if a <= prof_valle <= b:
                 tot = lunghezza * costo_ml
-                return round(tot, 2), cod, f"FASCIA {a:.2f}-{b:.2f} m | L={lunghezza:.2f} m | {cod} | {lunghezza:.2f} x {costo_ml:.2f} = {tot:.2f} EUR"
+                return round(tot, 2), cod, f"DEPTH BAND {a:.2f}-{b:.2f} m | L={lunghezza:.2f} m | {cod} | {lunghezza:.2f} x {costo_ml:.2f} = {tot:.2f} EUR"
         return None, "", ""
     grad = (p1 - p0) / lunghezza
     tot = 0.0; codici = []; dettagli = []
@@ -1021,10 +1296,10 @@ def _costo_scavo_stratificato(tipo_raw, prof_valle, prof_monte, lunghezza, diam_
         li = (h1 - h0) / grad
         parz = li * costo_ml
         tot += parz; codici.append(cod)
-        dettagli.append(f"FASCIA {a:.2f}-{b:.2f} m | sviluppo={li:.2f} m | {cod} | {li:.2f} x {costo_ml:.2f} = {parz:.2f} EUR")
+        dettagli.append(f"DEPTH BAND {a:.2f}-{b:.2f} m | length={li:.2f} m | {cod} | {li:.2f} x {costo_ml:.2f} = {parz:.2f} EUR")
     if tot <= 0:
         return None, "", ""
-    return round(tot, 2), " + ".join(codici), " || ".join(dettagli) + f" || TOTALE={tot:.2f} EUR"
+    return round(tot, 2), " + ".join(codici), " || ".join(dettagli) + f" || TOTAL={tot:.2f} EUR"
 
 
 def _costo_posa(materiale, diam_m):
@@ -1048,18 +1323,21 @@ class ProfileEditorDialog(QDialog):
     downstream-to-upstream computation, invert drops, slope edits, diameter
     upgrades, undo handling, hydraulic checks, profile table, and plot.
     """
-    def __init__(self, parent_builder, point_layer, outdir, parent=None, allow_manual_nodes=True):
+    def __init__(self, parent_builder, point_layer, outdir, parent=None, allow_manual_nodes=True, profile_mode="standard"):
         super().__init__(parent)
         self.builder = parent_builder
         self.point_layer = point_layer
         self.outdir = outdir or os.path.expanduser("~")
         self.rows = []
         self.undo_stack = []
+        self.invert_drag = None
         self.output_layer = None
         self.allow_manual_nodes = True  # Keep manual GIS node insertion available in all profile editor workflows.
+        self.profile_mode = str(profile_mode or "standard")
         self.setWindowTitle('Longitudinal Profile Editor - Sewer Builder QGIS')
         self.resize(1450, 850)
         self._load_rows_from_layer()
+        self._prepare_existing_profile_mode()
         self._build_ui()
         # If the manhole layer already contains the connection invert at the downstream node
         # (for example, a proposed sewer snapped to an existing conduit), use it as Hi.
@@ -1069,6 +1347,111 @@ class ProfileEditorDialog(QDialog):
         except Exception:
             pass
         self._refresh_all()
+
+    @staticmethod
+    def _is_original_invert_source(source):
+        """Return True only for elevations supplied by the imported network."""
+        value = str(source or "").strip().lower()
+        return value in ("attribute", "conduit") or value.startswith("profile_editor")
+
+    def _prepare_existing_profile_mode(self):
+        """Preserve imported elevations and separate rebuild/assisted workflows."""
+        if self.profile_mode not in ("rebuild", "assisted", "review"):
+            return
+        for row in self.rows:
+            known = self._is_original_invert_source(row.get("invert_source"))
+            row["original_invert"] = bool(known)
+            if self.profile_mode == "rebuild":
+                row["quota_fissa"] = False
+                row["invert_elevation"] = None
+                row["profile_change_source"] = "unresolved"
+            elif known:
+                row["quota_fissa"] = True
+                row["profile_change_source"] = "original"
+            else:
+                row["quota_fissa"] = False
+                row["invert_elevation"] = None
+                row["profile_change_source"] = "unresolved"
+
+        if self.profile_mode == "rebuild":
+            self._build_complete_profile_suggestion()
+        elif self.profile_mode in ("assisted", "review"):
+            self._build_assisted_suggestions()
+
+    def _build_complete_profile_suggestion(self):
+        """Display an editable initial proposal when the branch has no invert data."""
+        if not self.rows:
+            return
+        try:
+            default_depth = float(self.builder.spn_existing_depth.value())
+        except Exception:
+            default_depth = 1.50
+        default_slope = 0.005
+        last_ground = _to_float(self.rows[-1].get("ground_elevation"), 0.0) or 0.0
+        self.rows[-1]["invert_elevation"] = last_ground - default_depth
+        self.rows[-1]["pendenza"] = default_slope
+        self.rows[-1]["profile_change_source"] = "suggested"
+        for i in range(len(self.rows) - 2, -1, -1):
+            x0 = float(self.rows[i].get("pk", 0.0) or 0.0)
+            x1 = float(self.rows[i + 1].get("pk", x0) or x0)
+            length = max(0.0, x1 - x0)
+            self.rows[i]["invert_elevation"] = float(self.rows[i + 1]["invert_elevation"]) + default_slope * length
+            self.rows[i]["pendenza"] = default_slope
+            self.rows[i]["profile_change_source"] = "suggested"
+        for row in self.rows:
+            ground = _to_float(row.get("ground_elevation"), 0.0) or 0.0
+            row["excavation_depth"] = ground - float(row["invert_elevation"])
+
+    def _build_assisted_suggestions(self):
+        """Interpolate gaps between known inverts and extend open ends."""
+        if len(self.rows) < 2:
+            return
+        anchors = [i for i, row in enumerate(self.rows) if row.get("quota_fissa") and row.get("invert_elevation") is not None]
+        if not anchors:
+            # The user may explicitly request assisted completion even for a
+            # branch without reliable constraints. Keep the editor useful by
+            # showing the same blue preliminary proposal used by full rebuild.
+            self._build_complete_profile_suggestion()
+            return
+        default_slope = 0.005
+
+        # Intervals bounded by two measured/imported elevations.
+        for left, right in zip(anchors[:-1], anchors[1:]):
+            x0 = float(self.rows[left].get("pk", 0.0) or 0.0)
+            x1 = float(self.rows[right].get("pk", x0) or x0)
+            z0 = float(self.rows[left]["invert_elevation"])
+            z1 = float(self.rows[right]["invert_elevation"])
+            length = x1 - x0
+            slope = (z0 - z1) / length if length > 0 else default_slope
+            for i in range(left + 1, right):
+                fraction = (float(self.rows[i].get("pk", x0) or x0) - x0) / length if length > 0 else 0.0
+                self.rows[i]["invert_elevation"] = z0 + (z1 - z0) * fraction
+                self.rows[i]["profile_change_source"] = "suggested"
+            for i in range(left + 1, right + 1):
+                self.rows[i]["pendenza"] = slope
+
+        # Open upstream/downstream ends use the closest valid interval slope,
+        # falling back to the project suggestion when only one anchor exists.
+        first, last = anchors[0], anchors[-1]
+        upstream_slope = _to_float(self.rows[first + 1].get("pendenza"), default_slope) if first + 1 < len(self.rows) else default_slope
+        downstream_slope = _to_float(self.rows[last].get("pendenza"), default_slope) if last > 0 else default_slope
+        upstream_slope = upstream_slope if upstream_slope is not None else default_slope
+        downstream_slope = downstream_slope if downstream_slope is not None else default_slope
+        for i in range(first - 1, -1, -1):
+            length = float(self.rows[i + 1].get("pk", 0.0) or 0.0) - float(self.rows[i].get("pk", 0.0) or 0.0)
+            self.rows[i]["invert_elevation"] = float(self.rows[i + 1]["invert_elevation"]) + upstream_slope * max(length, 0.0)
+            self.rows[i + 1]["pendenza"] = upstream_slope
+            self.rows[i]["profile_change_source"] = "suggested"
+        for i in range(last + 1, len(self.rows)):
+            length = float(self.rows[i].get("pk", 0.0) or 0.0) - float(self.rows[i - 1].get("pk", 0.0) or 0.0)
+            self.rows[i]["invert_elevation"] = float(self.rows[i - 1]["invert_elevation"]) - downstream_slope * max(length, 0.0)
+            self.rows[i]["pendenza"] = downstream_slope
+            self.rows[i]["profile_change_source"] = "suggested"
+
+        for row in self.rows:
+            if row.get("invert_elevation") is not None:
+                ground = _to_float(row.get("ground_elevation"), 0.0) or 0.0
+                row["excavation_depth"] = ground - float(row["invert_elevation"])
 
     def _attr(self, f, names, default=None):
         fs = f.fields().names()
@@ -1092,6 +1475,17 @@ class ProfileEditorDialog(QDialog):
             dist = self._attr_float(f, ["Distance", "distanza", "DISTANZA"], 0.0)
             elev = self._attr_float(f, ["ground_elevation", "elevaz", "quota_terr", "ELEVATION"], 0.0)
             nid = self._attr(f, ["node_id", "NODE_ID", "Id", "ID", "id"], str(i + 1))
+            profile_source = str(self._attr(f, ["profile_src", "profile_change_source"], "") or "").strip().lower()
+            manual_modified_fields = {
+                value.strip() for value in str(self._attr(f, ["manual_fields"], "") or "").split(",")
+                if value.strip()
+            }
+            invert_source = str(self._attr(f, ["source_invert"], "") or "").strip().lower()
+            if not profile_source:
+                if "manual" in invert_source:
+                    profile_source = "manual"
+                elif any(token in invert_source for token in ("interpol", "default", "conduit", "calculated", "automatic")):
+                    profile_source = "automatic"
             tmp.append({
                 "geometry": QgsGeometry(g), "node_id": str(nid), "pk": float(pk), "Distance": float(dist or 0.0),
                 "ground_elevation": float(elev or 0.0), "invert_elevation": self._attr_float(f, ["invert_elevation", "q_scorr", "quota_fondo"], None),
@@ -1102,6 +1496,9 @@ class ProfileEditorDialog(QDialog):
                 "larghezza_scavo": self._attr_float(f, ["larghezza_scavo", "largh_sc"], 1.0),
                 "quota_fissa": bool(int(_to_float(self._attr(f, ["quota_fissa", "q_fissa", "fixed_q"], 0), 0) or 0)),
                 "nodo_manuale": bool(int(_to_float(self._attr(f, ["nodo_man", "manuale", "manual_node"], 0), 0) or 0)),
+                "profile_change_source": profile_source,
+                "invert_source": invert_source,
+                "manual_modified_fields": manual_modified_fields,
             })
         tmp.sort(key=lambda r: r["pk"])
         # Recompute Distanza from the difference between chainages if the field is not valid.
@@ -1125,6 +1522,30 @@ class ProfileEditorDialog(QDialog):
         left_scroll.setWidget(left)
         splitter.addWidget(left_scroll)
 
+        if self.profile_mode in ("rebuild", "assisted", "review"):
+            mode_titles = {
+                "rebuild": "Complete reconstruction",
+                "assisted": "Assisted completion",
+                "review": "Profile verification and editing",
+            }
+            mode_box = QGroupBox("Existing network profile mode")
+            mode_layout = QVBoxLayout(mode_box)
+            self.lbl_profile_mode = QLabel(mode_titles[self.profile_mode])
+            self.lbl_profile_mode.setStyleSheet("font-weight: 600;")
+            self.lbl_profile_mode_help = QLabel()
+            self.lbl_profile_mode_help.setWordWrap(True)
+            if self.profile_mode == "rebuild":
+                self.lbl_profile_mode_help.setText(
+                    "No reliable invert elevation is used as a constraint. A blue preliminary profile is displayed immediately using the configured default depth and reference slope. Set the downstream elevation and slope, then compute or edit the profile as for a new network."
+                )
+            else:
+                self.lbl_profile_mode_help.setText(
+                    "Black nodes are original fixed elevations. Blue segments are suggested reconstructions between known elevations or extensions from the nearest constraint. You can edit slopes, node elevations and drops while viewing the profile."
+                )
+            mode_layout.addWidget(self.lbl_profile_mode)
+            mode_layout.addWidget(self.lbl_profile_mode_help)
+            left_layout.addWidget(mode_box)
+
         box1 = QGroupBox('1) Initial data')
         f1 = QFormLayout(box1)
         self.spn_q = QDoubleSpinBox(); self.spn_q.setRange(0.0, 1000000.0); self.spn_q.setDecimals(3); self.spn_q.setValue(10.0); self.spn_q.setSuffix(" l/s")
@@ -1143,15 +1564,35 @@ class ProfileEditorDialog(QDialog):
         box2 = QGroupBox('2) Dynamic edits')
         g = QGridLayout(box2)
         self.txt_drop_node = QLineEdit(); self.spn_drop = QDoubleSpinBox(); self.spn_drop.setRange(-10.0, 10.0); self.spn_drop.setDecimals(3); self.spn_drop.setValue(0.20)
-        self.txt_slope_node = QLineEdit(); self.spn_new_slope = QDoubleSpinBox(); self.spn_new_slope.setRange(0.00001, 1.0); self.spn_new_slope.setDecimals(5); self.spn_new_slope.setValue(0.005)
+        self.txt_slope_from_node = QLineEdit(); self.txt_slope_from_node.setPlaceholderText("first node of interval")
+        self.txt_slope_node = QLineEdit(); self.txt_slope_node.setPlaceholderText("last node of interval")
+        self.spn_new_slope = QDoubleSpinBox(); self.spn_new_slope.setRange(-1.0, 1.0); self.spn_new_slope.setDecimals(5); self.spn_new_slope.setValue(0.005)
         self.txt_diam_node = QLineEdit(); self.cmb_new_dn = QComboBox(); self.spn_new_width = QDoubleSpinBox(); self.spn_new_width.setRange(0.1, 20.0); self.spn_new_width.setDecimals(2); self.spn_new_width.setValue(1.0)
         g.addWidget(QLabel('Invert drop after node_id'), 0, 0); g.addWidget(self.txt_drop_node, 0, 1); g.addWidget(QLabel('Drop [m]'), 1, 0); g.addWidget(self.spn_drop, 1, 1)
         b_drop = QPushButton('Insert invert drop'); b_drop.clicked.connect(self.insert_drop); g.addWidget(b_drop, 2, 0, 1, 2)
-        g.addWidget(QLabel('Slope up to node_id'), 3, 0); g.addWidget(self.txt_slope_node, 3, 1); g.addWidget(QLabel('New slope'), 4, 0); g.addWidget(self.spn_new_slope, 4, 1)
-        b_sl = QPushButton('Edit slope'); b_sl.clicked.connect(self.modify_slope); g.addWidget(b_sl, 5, 0, 1, 2)
-        g.addWidget(QLabel('Diameter from node_id'), 6, 0); g.addWidget(self.txt_diam_node, 6, 1); g.addWidget(QLabel('New DN [mm]'), 7, 0); g.addWidget(self.cmb_new_dn, 7, 1)
-        g.addWidget(QLabel('New width [m]'), 8, 0); g.addWidget(self.spn_new_width, 8, 1)
-        b_dn = QPushButton('Increase diameter'); b_dn.clicked.connect(self.increase_diameter); g.addWidget(b_dn, 9, 0, 1, 2)
+        g.addWidget(QLabel('Slope from node_id'), 3, 0); g.addWidget(self.txt_slope_from_node, 3, 1)
+        g.addWidget(QLabel('Slope to node_id'), 4, 0); g.addWidget(self.txt_slope_node, 4, 1)
+        g.addWidget(QLabel('New slope'), 5, 0); g.addWidget(self.spn_new_slope, 5, 1)
+        b_sl = QPushButton('Edit slope in selected interval'); b_sl.clicked.connect(self.modify_slope); g.addWidget(b_sl, 6, 0, 1, 2)
+        self.txt_invert_node = QLineEdit()
+        self.spn_new_invert = QDoubleSpinBox(); self.spn_new_invert.setRange(-10000.0, 10000.0); self.spn_new_invert.setDecimals(3)
+        g.addWidget(QLabel('Node_id for invert elevation'), 7, 0); g.addWidget(self.txt_invert_node, 7, 1)
+        g.addWidget(QLabel('New invert elevation [m]'), 8, 0); g.addWidget(self.spn_new_invert, 8, 1)
+        b_inv = QPushButton('Set node invert elevation'); b_inv.clicked.connect(self.set_node_invert); g.addWidget(b_inv, 9, 0, 1, 2)
+        g.addWidget(QLabel('Diameter from node_id'), 10, 0); g.addWidget(self.txt_diam_node, 10, 1); g.addWidget(QLabel('New DN [mm]'), 11, 0); g.addWidget(self.cmb_new_dn, 11, 1)
+        g.addWidget(QLabel('New width [m]'), 12, 0); g.addWidget(self.spn_new_width, 12, 1)
+        b_dn = QPushButton('Increase diameter'); b_dn.clicked.connect(self.increase_diameter); g.addWidget(b_dn, 13, 0, 1, 2)
+
+        if self.profile_mode in ("assisted", "review"):
+            self.txt_slope_suggestions = QTextEdit()
+            self.txt_slope_suggestions.setReadOnly(True)
+            self.txt_slope_suggestions.setMaximumHeight(115)
+            self.txt_slope_suggestions.setPlainText(self._slope_suggestion_text())
+            g.addWidget(QLabel('Suggested slopes between fixed nodes'), 14, 0, 1, 2)
+            g.addWidget(self.txt_slope_suggestions, 15, 0, 1, 2)
+            b_accept = QPushButton('Accept reconstructed suggestions')
+            b_accept.clicked.connect(self.accept_profile_suggestions)
+            g.addWidget(b_accept, 16, 0, 1, 2)
 
         box_manual = QGroupBox('Manual node insertion from GIS')
         gm = QGridLayout(box_manual)
@@ -1181,7 +1622,7 @@ class ProfileEditorDialog(QDialog):
         gm.addWidget(self.btn_add_manual_node, 5, 0, 1, 2)
         if self.allow_manual_nodes:
             self._populate_manual_trace_combo()
-            g.addWidget(box_manual, 10, 0, 1, 2)
+            g.addWidget(box_manual, 17, 0, 1, 2)
         else:
             # Manual nodes are disabled when correcting a profile after conduits have
             # already been created. The profile could be saved, but the existing
@@ -1202,7 +1643,15 @@ class ProfileEditorDialog(QDialog):
         plot_box = QGroupBox('Real-time updated profile')
         p_layout = QVBoxLayout(plot_box)
         if MATPLOTLIB_OK:
-            self.fig = Figure(figsize=(9, 5), dpi=100); self.ax = self.fig.add_subplot(111); self.canvas_plot = FigureCanvas(self.fig); p_layout.addWidget(self.canvas_plot)
+            self.fig = Figure(figsize=(9, 5), dpi=100)
+            self.ax = self.fig.add_subplot(111)
+            self.canvas_plot = FigureCanvas(self.fig)
+            self.canvas_plot.mpl_connect("button_press_event", self._start_invert_drag)
+            self.canvas_plot.mpl_connect("motion_notify_event", self._preview_invert_drag)
+            self.canvas_plot.mpl_connect("button_release_event", self._finish_invert_drag)
+            self.canvas_plot.mpl_connect("key_press_event", self._cancel_invert_drag)
+            p_layout.addWidget(QLabel("Drag an invert marker vertically to edit its elevation. Press Esc to cancel."))
+            p_layout.addWidget(self.canvas_plot)
         else:
             self.fig = self.ax = self.canvas_plot = None
             p_layout.addWidget(QLabel('Matplotlib is not available in the QGIS Python environment: the profile can still be saved and viewed in the table.'))
@@ -1210,8 +1659,14 @@ class ProfileEditorDialog(QDialog):
 
         table_box = QGroupBox('Calculation table')
         t_layout = QVBoxLayout(table_box)
-        self.table_cols = ["node_id", "pk", "Distance", "ground_elevation", "invert_elevation", "excavation_depth", "quota_fissa", "nodo_manuale", "pendenza", "D", "Q", "Q_max_GR80", "GR", "depth", "velocity", "ok_GR80", "OK_velocity", "salto_fondo", "excavation_cost", "pipe_cost_tot"]
-        self.table = QTableWidget(0, len(self.table_cols)); self.table.setHorizontalHeaderLabels(self.table_cols); self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table_cols = ["node_id", "pk", "Distance", "ground_elevation", "invert_elevation", "excavation_depth", "profile_change_source", "quota_fissa", "nodo_manuale", "pendenza", "D", "Q", "Q_max_GR80", "GR", "depth", "velocity", "ok_GR80", "OK_velocity", "salto_fondo", "excavation_cost", "pipe_cost_tot"]
+        self.table = QTableWidget(0, len(self.table_cols))
+        display_labels = {
+            "quota_fissa": "Fixed invert", "nodo_manuale": "Manual node",
+            "pendenza": "Slope", "salto_fondo": "Invert drop",
+        }
+        self.table.setHorizontalHeaderLabels([display_labels.get(column, column) for column in self.table_cols])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         t_layout.addWidget(self.table); right.addWidget(table_box)
         self.status = QLabel('Editor ready.'); main.addWidget(self.status)
         self._update_dn_lists()
@@ -1232,7 +1687,7 @@ class ProfileEditorDialog(QDialog):
         self.undo_stack.append([dict(r) for r in self.rows])
         if len(self.undo_stack) > 20:
             self.undo_stack.pop(0)
-        self._update_undo_button(); self.status.setText(f"Stato salvato per undo: {label}")
+        self._update_undo_button(); self.status.setText(f"Saved undo state: {label}")
 
     def _update_undo_button(self):
         if hasattr(self, "btn_undo"):
@@ -1241,8 +1696,13 @@ class ProfileEditorDialog(QDialog):
     def undo(self):
         if not self.undo_stack:
             return
+        downstream_invert = self.rows[-1].get("invert_elevation") if self.rows else None
         self.rows = self.undo_stack.pop()
-        self._refresh_all(); self._update_undo_button(); self.status.setText("Undo eseguito.")
+        if self.rows and downstream_invert != self.rows[-1].get("invert_elevation"):
+            self.txt_hi_prof.setText(self._fmt(self.rows[-1].get("invert_elevation")))
+        if hasattr(self, "txt_slope_suggestions"):
+            self.txt_slope_suggestions.setPlainText(self._slope_suggestion_text())
+        self._refresh_all(); self._update_undo_button(); self.status.setText("Undo complete.")
 
     def _idx_for_node(self, node_text):
         raw = str(node_text).strip()
@@ -1258,9 +1718,9 @@ class ProfileEditorDialog(QDialog):
                     return i
             except Exception:
                 pass
-        raise ValueError(f"Nessuna riga trovata con node_id = {raw}")
+        raise ValueError(f"No row found with node_id = {raw}")
 
-    def _recalculate(self):
+    def _recalculate(self, preserve_inverts=False):
         if len(self.rows) < 2:
             raise ValueError('At least 2 nodes are required.')
         # Keep chainage and segment distance values consistent.
@@ -1268,7 +1728,9 @@ class ProfileEditorDialog(QDialog):
         for i, r in enumerate(self.rows):
             r["Distance"] = 0.0 if i == 0 else max(0.0, float(r["pk"]) - float(self.rows[i - 1]["pk"]))
             r["salto_fondo"] = _to_float(r.get("salto_fondo"), 0.0) or 0.0
-            r["pendenza"] = _to_float(r.get("pendenza"), self.spn_pendenza.value()) or self.spn_pendenza.value()
+            r["pendenza"] = _to_float(r.get("pendenza"), self.spn_pendenza.value())
+            if not preserve_inverts and not r["pendenza"]:
+                r["pendenza"] = self.spn_pendenza.value()
             r["quota_fissa"] = bool(r.get("quota_fissa", False))
             r["nodo_manuale"] = bool(r.get("nodo_manuale", False))
 
@@ -1283,12 +1745,14 @@ class ProfileEditorDialog(QDialog):
             for key in ["K", "D", "Q", "materiale", "tipo_scavo", "larghezza_scavo"]:
                 if self.rows[i].get(key) in [None, ""]:
                     self.rows[i][key] = self.rows[i + 1].get(key)
-            if self.rows[i].get("quota_fissa") and self.rows[i].get("invert_elevation") is not None:
+            if (preserve_inverts or self.rows[i].get("quota_fissa")) and self.rows[i].get("invert_elevation") is not None:
                 # Constrained node: preserve the fixed invert elevation.
                 continue
             L = _to_float(self.rows[i + 1].get("Distance"), 0.0) or 0.0
             J = _to_float(self.rows[i + 1].get("pendenza"), self.spn_pendenza.value()) or self.spn_pendenza.value()
             salto = _to_float(self.rows[i + 1].get("salto_fondo"), 0.0) or 0.0
+            if self.rows[i].get("invert_elevation") is None and str(self.rows[i + 1].get("profile_change_source") or "").lower() != "manual":
+                self.rows[i + 1]["profile_change_source"] = "automatic"
             self.rows[i]["invert_elevation"] = float(self.rows[i + 1]["invert_elevation"]) + J * L + salto
 
         for i, r in enumerate(self.rows):
@@ -1312,7 +1776,7 @@ class ProfileEditorDialog(QDialog):
 
     def calculate_initial_profile(self):
         try:
-            self._push_undo("calcolo iniziale")
+            self._push_undo("initial calculation")
             Q = self.spn_q.value() / 1000.0
             J = self.spn_pendenza.value()
             D = float(self.cmb_dn.currentText()) / 1000.0
@@ -1330,11 +1794,50 @@ class ProfileEditorDialog(QDialog):
                 r["salto_fondo"] = _to_float(r.get("salto_fondo"), 0.0) or 0.0
                 if not (r.get("quota_fissa") and r.get("invert_elevation") is not None):
                     r["invert_elevation"] = None
+                if i > 0:
+                    r["profile_change_source"] = "automatic"
             if not (self.rows[-1].get("quota_fissa") and self.rows[-1].get("invert_elevation") is not None):
                 self.rows[-1]["invert_elevation"] = hi
             self._recalculate(); self.run_checks(silent=True); self._refresh_all(); self.status.setText('Profile computed. You can insert invert drops, edit slopes or increase diameters.')
         except Exception as e:
             QMessageBox.critical(self, 'Profile computation error', str(e))
+
+    def _slope_suggestion_text(self):
+        anchors = [i for i, row in enumerate(self.rows) if row.get("quota_fissa") and row.get("invert_elevation") is not None]
+        lines = []
+        for left, right in zip(anchors[:-1], anchors[1:]):
+            length = float(self.rows[right].get("pk", 0.0) or 0.0) - float(self.rows[left].get("pk", 0.0) or 0.0)
+            if length <= 0:
+                continue
+            slope = (float(self.rows[left]["invert_elevation"]) - float(self.rows[right]["invert_elevation"])) / length
+            lines.append(f"{self.rows[left]['node_id']} → {self.rows[right]['node_id']}: i = {slope:.5f} ({slope * 100:.3f}%) over {length:.2f} m")
+        return "\n".join(lines) if lines else "Only one fixed elevation is available: open ends use the current reference slope."
+
+    def accept_profile_suggestions(self):
+        self._push_undo("accept assisted reconstruction")
+        accepted = 0
+        for row in self.rows:
+            if str(row.get("profile_change_source") or "").lower() == "suggested":
+                row["profile_change_source"] = "automatic"
+                accepted += 1
+        self._refresh_all()
+        self.status.setText(f"Accepted {accepted} reconstructed profile points.")
+
+    def set_node_invert(self):
+        try:
+            idx = self._idx_for_node(self.txt_invert_node.text())
+            self._push_undo("manual node invert")
+            self.rows[idx]["invert_elevation"] = self.spn_new_invert.value()
+            self.rows[idx]["q_scorr"] = self.spn_new_invert.value()
+            self.rows[idx]["quota_fissa"] = True
+            self.rows[idx]["profile_change_source"] = "manual"
+            self.rows[idx].setdefault("manual_modified_fields", set()).add("invert_elevation")
+            self._recalculate(); self.run_checks(silent=True); self._refresh_all()
+            if hasattr(self, "txt_slope_suggestions"):
+                self.txt_slope_suggestions.setPlainText(self._slope_suggestion_text())
+            self.status.setText(f"Invert elevation fixed manually at node {self.rows[idx]['node_id']}.")
+        except Exception as e:
+            QMessageBox.critical(self, 'Invert elevation error', str(e))
 
 
     def _next_manual_node_id(self):
@@ -1358,9 +1861,12 @@ class ProfileEditorDialog(QDialog):
             return
         current = self.cmb_manual_trace.currentData()
         builder_trace_id = None
+        imported_conduit_id = None
         try:
             if hasattr(self.builder, "cmb_tracciato"):
                 builder_trace_id = self.builder.cmb_tracciato.currentData()
+            if str(self.point_layer.customProperty("sewerbuilder/existing_branch", "") or ""):
+                imported_conduit_id = getattr(self.builder, "imported_existing_conduit_layer_id", None)
         except Exception:
             builder_trace_id = None
 
@@ -1377,7 +1883,7 @@ class ProfileEditorDialog(QDialog):
 
         # Preserve the previous selection; otherwise propose the active alignment
         # from tab 2 when available.
-        for wanted in [current, builder_trace_id]:
+        for wanted in [current, imported_conduit_id, builder_trace_id]:
             if wanted:
                 idx = self.cmb_manual_trace.findData(wanted)
                 if idx >= 0:
@@ -1453,15 +1959,96 @@ class ProfileEditorDialog(QDialog):
             pk = None
             node_geom = geom_point
             if trace_layer and QgsWkbTypes.geometryType(trace_layer.wkbType()) == QgsWkbTypes.LineGeometry:
-                line_feat = self.builder.first_selected_or_single_line(trace_layer)
-                line_geom = line_feat.geometry()
+                # A verified existing network normally contains many conduit
+                # features. Use the only selected conduit when available;
+                # otherwise resolve the conduit nearest to the snapped click.
+                selected = list(trace_layer.selectedFeatures())
+                candidates = selected if len(selected) == 1 else list(trace_layer.getFeatures())
+                if not candidates:
+                    raise Exception("The selected reference alignment contains no valid line features.")
                 p_trace = QgsPointXY(point_canvas)
                 if canvas_crs != trace_layer.crs():
                     tr = QgsCoordinateTransform(canvas_crs, trace_layer.crs(), QgsProject.instance())
                     p_trace = tr.transform(QgsPointXY(point_canvas))
                 p_geom_trace = QgsGeometry.fromPointXY(p_trace)
-                pk = float(line_geom.lineLocatePoint(p_geom_trace))
-                node_geom = line_geom.interpolate(pk)
+                valid_candidates = [
+                    feature for feature in candidates
+                    if feature.geometry() and not feature.geometry().isEmpty()
+                ]
+                if not valid_candidates:
+                    raise Exception("The selected reference alignment contains no valid line geometry.")
+                line_feat = min(
+                    valid_candidates,
+                    key=lambda feature: feature.geometry().distance(p_geom_trace),
+                )
+                line_geom = line_feat.geometry()
+                local_pk = float(line_geom.lineLocatePoint(p_geom_trace))
+                node_geom = line_geom.interpolate(local_pk)
+
+                # Convert the local distance along the selected conduit to the
+                # global chainage of the currently edited profile branch.
+                row_by_node = {str(row.get("node_id")): row for row in self.rows}
+                from_node = self.builder.attr(
+                    line_feat, ["id_monte", "ID_MONTE", "id_mont", "ID_MONT", "from_node", "FROM_NODE", "Da", "nodo_monte", "from"]
+                )
+                to_node = self.builder.attr(
+                    line_feat, ["id_valle", "ID_VALLE", "id_vall", "ID_VALL", "to_node", "TO_NODE", "A", "nodo_valle", "to"]
+                )
+                from_row = row_by_node.get(str(from_node)) if from_node is not None else None
+                to_row = row_by_node.get(str(to_node)) if to_node is not None else None
+                line_length = float(line_geom.length())
+                fraction = max(0.0, min(1.0, local_pk / line_length)) if line_length > 0 else 0.0
+
+                def row_point_in_trace_crs(row):
+                    """Return a profile-node point in the conduit layer CRS."""
+                    geom = row.get("geometry") if row else None
+                    if not geom or geom.isEmpty():
+                        return None
+                    geom = QgsGeometry(geom)
+                    if self.point_layer.crs() != trace_layer.crs():
+                        geom.transform(QgsCoordinateTransform(
+                            self.point_layer.crs(), trace_layer.crs(), QgsProject.instance()
+                        ))
+                    return geom
+
+                start_geom = line_geom.interpolate(0.0)
+                end_geom = line_geom.interpolate(line_length)
+                if from_row is not None and to_row is not None and line_geom.length() > 0:
+                    # The feature geometry is not necessarily digitised from the
+                    # upstream node to the downstream node. Reverse the local
+                    # fraction when its end is closer to the declared from-node.
+                    from_geom = row_point_in_trace_crs(from_row)
+                    if from_geom is not None and end_geom.distance(from_geom) < start_geom.distance(from_geom):
+                        fraction = 1.0 - fraction
+                    pk_from = float(_to_float(from_row.get("pk"), 0.0) or 0.0)
+                    pk_to = float(_to_float(to_row.get("pk"), pk_from) or pk_from)
+                    pk = pk_from + fraction * (pk_to - pk_from)
+                else:
+                    # Empty/partially populated shapefiles may have no usable
+                    # topology fields. Associate both geometric endpoints with
+                    # the current branch and interpolate between their global
+                    # chainages. A local distance alone is not a valid global PK
+                    # in a layer containing several conduit features.
+                    row_geometries = []
+                    for row in self.rows:
+                        row_geom = row_point_in_trace_crs(row)
+                        if row_geom is not None:
+                            row_geometries.append((row, row_geom))
+                    if len(row_geometries) < 2 or line_length <= 0:
+                        raise Exception("Unable to determine the global chainage of the new node on the selected branch.")
+                    start_row = min(row_geometries, key=lambda item: start_geom.distance(item[1]))[0]
+                    end_candidates = [item for item in row_geometries if item[0] is not start_row]
+                    end_row = min(end_candidates, key=lambda item: end_geom.distance(item[1]))[0]
+                    pk_start = float(_to_float(start_row.get("pk"), 0.0) or 0.0)
+                    pk_end = float(_to_float(end_row.get("pk"), pk_start) or pk_start)
+                    pk = pk_start + fraction * (pk_end - pk_start)
+
+                # Profile rows use the point-layer CRS. Keep the newly created
+                # geometry consistent even when the conduit layer differs.
+                if trace_layer.crs() != self.point_layer.crs():
+                    node_geom.transform(QgsCoordinateTransform(
+                        trace_layer.crs(), self.point_layer.crs(), QgsProject.instance()
+                    ))
             else:
                 # Fallback: use the nearest available chainage, appended at the end of the list.
                 pk = max([_to_float(r.get("pk"), 0.0) or 0.0 for r in self.rows] + [0.0])
@@ -1471,7 +2058,9 @@ class ProfileEditorDialog(QDialog):
             try:
                 if dtm_layer and isinstance(dtm_layer, QgsRasterLayer):
                     pt_for_sample = QgsPointXY(node_geom.asPoint())
-                    src_crs = trace_layer.crs() if trace_layer else canvas_crs
+                    # node_geom has already been converted to the profile point
+                    # layer CRS above; use that CRS for the DTM transformation.
+                    src_crs = self.point_layer.crs()
                     if src_crs != dtm_layer.crs():
                         tr = QgsCoordinateTransform(src_crs, dtm_layer.crs(), QgsProject.instance())
                         pt_for_sample = tr.transform(pt_for_sample)
@@ -1511,6 +2100,7 @@ class ProfileEditorDialog(QDialog):
                 "materiale": ref.get("materiale", ""), "tipo_scavo": ref.get("tipo_scavo", "A"),
                 "salto_fondo": 0.0, "larghezza_scavo": ref.get("larghezza_scavo", 1.0),
                 "quota_fissa": bool(fixed), "nodo_manuale": True,
+                "profile_change_source": "manual",
             }
             self.rows.append(new_row)
             self.rows.sort(key=lambda r: (float(r.get("pk", 0.0)), str(r.get("node_id", ""))))
@@ -1557,28 +2147,49 @@ class ProfileEditorDialog(QDialog):
             # altezza=None; otherwise _recalculate() would replace it with ground - 1 m
             # and the connection node depth would be wrong.
             old_h = _to_float(self.rows[idx].get("invert_elevation"), None)
+            was_fixed = bool(self.rows[idx].get("quota_fissa")) and old_h is not None
+            drop_value = float(self.spn_drop.value())
             new_row = dict(self.rows[idx])
             new_row["Distance"] = 0.0
-            new_row["salto_fondo"] = self.spn_drop.value()
-            if idx == len(self.rows) - 1 and old_h is not None:
+            new_row["salto_fondo"] = drop_value
+            new_row["profile_change_source"] = "manual"
+            if idx > 0:
+                self.rows[idx]["profile_change_source"] = "manual"
+            if was_fixed:
+                # In an imported network the fixed invert belongs to the node
+                # bottom. Preserve it on the downstream copy and raise the
+                # incoming conduit invert by the requested drop.
+                self.rows[idx]["invert_elevation"] = old_h + drop_value
+                self.rows[idx]["q_scorr"] = old_h + drop_value
+                self.rows[idx]["quota_fissa"] = True
+                new_row["invert_elevation"] = old_h
+                new_row["q_scorr"] = old_h
+                new_row["quota_fissa"] = True
+            elif idx == len(self.rows) - 1 and old_h is not None:
                 new_row["invert_elevation"] = old_h
                 new_row["q_scorr"] = old_h
             else:
                 new_row["invert_elevation"] = None
             self.rows.insert(idx + 1, new_row)
-            self._recalculate(); self.run_checks(silent=True); self._refresh_all(); self.status.setText(f"Inserito salto dopo node_id {self.rows[idx]['node_id']}.")
+            self._recalculate(); self.run_checks(silent=True); self._refresh_all(); self.status.setText(f"Inserted an invert drop after node {self.rows[idx]['node_id']}.")
         except Exception as e:
             QMessageBox.critical(self, 'Drop error', str(e))
 
     def modify_slope(self):
         try:
-            idx = self._idx_for_node(self.txt_slope_node.text())
-            if idx < 1:
-                raise ValueError('The selected node is the first one: no conduit segment to edit.')
+            idx_to = self._idx_for_node(self.txt_slope_node.text())
+            idx_from = self._idx_for_node(self.txt_slope_from_node.text()) if self.txt_slope_from_node.text().strip() else 0
+            if idx_from == idx_to:
+                raise ValueError('Select two different nodes to define the slope interval.')
+            first, last = sorted((idx_from, idx_to))
             self._push_undo('slope change')
-            for i in range(1, idx + 1):
+            for i in range(first + 1, last + 1):
                 self.rows[i]["pendenza"] = self.spn_new_slope.value()
-            self._recalculate(); self.run_checks(silent=True); self._refresh_all(); self.status.setText(f"Slope modified up to node_id {self.rows[idx]['node_id']}.")
+                self.rows[i]["profile_change_source"] = "manual"
+            self._recalculate(); self.run_checks(silent=True); self._refresh_all()
+            self.status.setText(
+                f"Slope modified between node {self.rows[first]['node_id']} and node {self.rows[last]['node_id']}."
+            )
         except Exception as e:
             QMessageBox.critical(self, 'Slope error', str(e))
 
@@ -1589,9 +2200,11 @@ class ProfileEditorDialog(QDialog):
             curD = _to_float(self.rows[idx].get("D"), 0.0) or 0.0
             if newD <= curD:
                 raise ValueError('The new diameter must be greater than the current one.')
-            self._push_undo('aumento diameter')
+            self._push_undo('increase diameter')
             for i in range(idx, len(self.rows)):
                 self.rows[i]["D"] = newD; self.rows[i]["diam_m"] = newD; self.rows[i]["larghezza_scavo"] = self.spn_new_width.value()
+                if i > 0:
+                    self.rows[i]["profile_change_source"] = "manual"
             self._recalculate(); self.run_checks(silent=True); self._refresh_all(); self.status.setText(f"Diameter increased from node_id {self.rows[idx]['node_id']}.")
         except Exception as e:
             QMessageBox.critical(self, 'Diameter error', str(e))
@@ -1614,17 +2227,106 @@ class ProfileEditorDialog(QDialog):
                 v = r.get(c)
                 if c in ["ok_GR80", "OK_velocity", "ver_scorrimento", "quota_fissa", "nodo_manuale"]:
                     txt = "" if v is None else str(bool(v))
-                elif c in ["node_id", "materiale", "tipo_scavo"]:
+                elif c in ["node_id", "materiale", "tipo_scavo", "profile_change_source"]:
                     txt = str(v if v is not None else "")
                 elif c in ["pendenza", "D", "Q", "velocity", "GR", "h_rel_reale"]:
                     txt = self._fmt(v, 4)
                 else:
                     txt = self._fmt(v, 3)
-                self.table.setItem(i, j, QTableWidgetItem(txt))
+                item = QTableWidgetItem(txt)
+                if c in set(r.get("manual_modified_fields") or set()):
+                    item.setForeground(QColor(210, 0, 0))
+                self.table.setItem(i, j, item)
+
+    def _start_invert_drag(self, event):
+        if event.button != 1 or event.inaxes is not self.ax or len(self.rows) < 2 or self.invert_drag:
+            return
+        closest = None
+        for index, row in enumerate(self.rows):
+            elevation = row.get("invert_elevation")
+            if elevation is None or not math.isfinite(elevation):
+                continue
+            x, y = self.ax.transData.transform((row["pk"], elevation))
+            distance = math.hypot(x - event.x, y - event.y)
+            if distance <= self.fig.dpi * 8 / 72 and (closest is None or distance < closest[0]):
+                closest = (distance, index)
+        if closest is None:
+            return
+        index = closest[1]
+        row = self.rows[index]
+        # Keep the view limits steady during the preview.
+        preview, = self.ax.plot([], [], "o--", color="#d52323", zorder=8, scalex=False, scaley=False)
+        self.invert_drag = (index, row["invert_elevation"] - event.ydata, preview)
+        self._preview_invert_drag(event)
+
+    def _preview_invert_drag(self, event):
+        if self.invert_drag is None or event.inaxes is not self.ax:
+            return
+        index, offset, preview = self.invert_drag
+        elevation = event.ydata + offset
+        indices = range(max(0, index - 1), min(len(self.rows), index + 2))
+        preview.set_data(
+            [self.rows[i]["pk"] for i in indices],
+            [elevation if i == index else self.rows[i].get("invert_elevation") for i in indices],
+        )
+        self.status.setText(f"Node {self.rows[index]['node_id']}: invert {elevation:.3f} m")
+        self.canvas_plot.draw_idle()
+
+    def _cancel_invert_drag(self, event):
+        if self.invert_drag is not None and event.key == "escape":
+            self._refresh_plot()
+            self.status.setText("Invert edit cancelled.")
+
+    def _finish_invert_drag(self, event):
+        if self.invert_drag is None or event.button != 1:
+            return
+        index, offset, _preview = self.invert_drag
+        self.invert_drag = None
+        if event.inaxes is not self.ax:
+            self._refresh_plot()
+            self.status.setText("Invert edit cancelled.")
+            return
+        row = self.rows[index]
+        elevation = round(event.ydata + offset, 3)
+        if not math.isfinite(elevation) or abs(row["invert_elevation"] - elevation) < 0.0005:
+            self._refresh_plot()
+            return
+
+        self._push_undo("drag node invert")
+        row["invert_elevation"] = elevation
+        row["quota_fissa"] = True
+        row["profile_change_source"] = "manual"
+        row["manual_modified_fields"] = set(row.get("manual_modified_fields") or ()) | {"invert_elevation"}
+        for downstream in (index, index + 1):
+            if not 0 < downstream < len(self.rows):
+                continue
+            upstream, segment = self.rows[downstream - 1:downstream + 1]
+            if upstream.get("invert_elevation") is None or segment.get("invert_elevation") is None:
+                continue
+            length = segment["pk"] - upstream["pk"]
+            difference = upstream["invert_elevation"] - segment["invert_elevation"]
+            if length > 0:
+                drop = _to_float(segment.get("salto_fondo"), 0.0)
+                field = "pendenza"
+                segment[field] = (difference - drop) / length
+            else:
+                field = "salto_fondo"
+                segment[field] = difference
+            segment["profile_change_source"] = "manual"
+            segment["manual_modified_fields"] = set(segment.get("manual_modified_fields") or ()) | {field}
+        if index == len(self.rows) - 1:
+            self.txt_hi_prof.setText(self._fmt(elevation))
+        self._recalculate(preserve_inverts=True)
+        self.run_checks(silent=True)
+        self._refresh_all()
+        if hasattr(self, "txt_slope_suggestions"):
+            self.txt_slope_suggestions.setPlainText(self._slope_suggestion_text())
+        self.status.setText(f"Node {row['node_id']}: invert set to {elevation:.3f} m.")
 
     def _refresh_plot(self):
         if not MATPLOTLIB_OK or self.ax is None:
             return
+        self.invert_drag = None
         self.ax.clear()
         if not self.rows:
             self.canvas_plot.draw_idle(); return
@@ -1632,14 +2334,51 @@ class ProfileEditorDialog(QDialog):
         ground = [_to_float(r.get("ground_elevation"), None) for r in self.rows]
         H = [_to_float(r.get("invert_elevation"), None) for r in self.rows]
         if any(v is not None for v in ground):
-            self.ax.plot(xs, ground, marker="o", linewidth=1.2, label="Terreno")
+            self.ax.plot(xs, ground, color="#27843b", marker="o", linewidth=1.2, label="Ground level")
+
+        material_colors = {
+            "pvc": ("PVC", "#e87516"),
+            "cls": ("CLS", "#72777e"),
+            "gres": ("GRES", "#854721"),
+            "polietilene strutturato": ("Structured polyethylene", "#000000"),
+            "polietilene strutturato ad": ("Structured polyethylene", "#000000"),
+            "structured polyethylene": ("Structured polyethylene", "#000000"),
+        }
+        source_styles = {
+            "suggested": ("--", "Suggested reconstruction"),
+            "automatic": ("-.", "Confirmed reconstruction"),
+            "manual": (":", "Manual edit"),
+            "original": ("-", "Original data"),
+        }
+        used_materials = {}
+        used_sources = set()
+        capacity_warnings = []
         for i in range(1, len(self.rows)):
-            if H[i-1] is None or H[i] is None:
+            if H[i - 1] is None or H[i] is None:
                 continue
-            color = "red" if self.rows[i].get("ok_GR80") is False else "blue"
-            self.ax.plot([xs[i-1], xs[i]], [H[i-1], H[i]], linewidth=2.2, color=color)
+            row = self.rows[i]
+            material = " ".join(str(row.get("materiale") or "").casefold().split())
+            material_name, color = material_colors.get(material, ("Other / unspecified material", "#667c91"))
+            source = str(row.get("profile_change_source") or "").lower()
+            linestyle, _label = source_styles.get(source, ("-", ""))
+            self.ax.plot([xs[i - 1], xs[i]], [H[i - 1], H[i]],
+                         linewidth=2.8, color=color, linestyle=linestyle)
+            used_materials[material_name] = color
+            if source in source_styles:
+                used_sources.add(source)
+            elif row.get("ok_GR80") is False:
+                capacity_warnings.append(((xs[i - 1] + xs[i]) / 2, (H[i - 1] + H[i]) / 2))
+        for material_name, color in used_materials.items():
+            self.ax.plot([], [], color=color, linewidth=2.8, label=material_name)
+        for source, (linestyle, label) in source_styles.items():
+            if source in used_sources:
+                self.ax.plot([], [], color="#414651", linestyle=linestyle, linewidth=2.8, label=label)
+        if capacity_warnings:
+            warning_x, warning_y = zip(*capacity_warnings)
+            self.ax.scatter(warning_x, warning_y, color="#b62638", marker="x", label="80% capacity check failed")
+
         if any(v is not None for v in H):
-            self.ax.scatter(xs, H, s=25, label="Q. scorrimento")
+            self.ax.scatter(xs, H, s=25, label="Invert level")
         water = []
         okw = False
         for r in self.rows:
@@ -1649,7 +2388,7 @@ class ProfileEditorDialog(QDialog):
             else:
                 water.append(None)
         if okw:
-            self.ax.plot(xs, water, linestyle="--", marker="x", linewidth=1.1, label="Acqua 80% D")
+            self.ax.plot(xs, water, color="#4bb9e7", linestyle="--", marker="x", linewidth=1.4, label="Water level at 80% diameter")
         # Highlight manual and fixed-invert nodes with different markers.
         try:
             fixed_x = [float(r.get("pk")) for r in self.rows if r.get("quota_fissa") and r.get("invert_elevation") is not None]
@@ -1680,6 +2419,7 @@ class ProfileEditorDialog(QDialog):
             ("pendenza", QVariant.Double), ("diam_m", QVariant.Double), ("D", QVariant.Double), ("materiale", QVariant.String), ("tipo_scavo", QVariant.String),
             ("Q", QVariant.Double), ("K", QVariant.Double), ("salto_fondo", QVariant.Double), ("salto_f", QVariant.Double), ("larg_scav", QVariant.Double),
             ("quota_fissa", QVariant.Int), ("nodo_man", QVariant.Int),
+            ("profile_src", QVariant.String), ("manual_fields", QVariant.String),
             ("estradosso", QVariant.Double), ("Q_max_GR80", QVariant.Double), ("sat80", QVariant.Double), ("tir_reale", QVariant.Double), ("h_rel", QVariant.Double),
             ("velocity", QVariant.Double), ("ok80", QVariant.Int), ("ok_vel", QVariant.Int), ("ver_scorr", QVariant.Int),
             ("c_scavo", QVariant.Double), ("cod_scavo", QVariant.String), ("det_scavo", QVariant.String), ("c_posa", QVariant.Double), ("cod_posa", QVariant.String), ("c_posa_t", QVariant.Double)
@@ -1696,6 +2436,8 @@ class ProfileEditorDialog(QDialog):
                 "pendenza": r.get("pendenza"), "diam_m": r.get("D"), "D": r.get("D"), "materiale": r.get("materiale"), "tipo_scavo": r.get("tipo_scavo"),
                 "Q": r.get("Q"), "K": r.get("K"), "salto_fondo": r.get("salto_fondo"), "salto_f": r.get("salto_fondo"), "larg_scav": r.get("larghezza_scavo"),
                 "quota_fissa": 1 if r.get("quota_fissa") else 0, "nodo_man": 1 if r.get("nodo_manuale") else 0,
+                "profile_src": r.get("profile_change_source"),
+                "manual_fields": ",".join(sorted(set(r.get("manual_modified_fields") or set()))),
                 "estradosso": r.get("estradosso"), "Q_max_GR80": r.get("Q_max_GR80"), "sat80": r.get("GR"), "tir_reale": r.get("depth"), "h_rel": r.get("h_rel_reale"),
                 "velocity": r.get("velocity"), "ok80": 1 if r.get("ok_GR80") else 0, "ok_vel": 1 if r.get("OK_velocity") else 0, "ver_scorr": 1 if r.get("ver_scorrimento") else 0,
                 "c_scavo": r.get("excavation_cost"), "cod_scavo": r.get("excavation_code"), "det_scavo": str(r.get("excavation_detail") or "")[:254],
@@ -1828,8 +2570,16 @@ class ProfileEditorDialog(QDialog):
             base = os.path.splitext(out_path)[0]
             self._write_csv(base + "_calcoli.csv")
             self._write_simple_dxf(base + "_profilo.dxf")
-            QMessageBox.information(self, "Output salvati", f"Creati:\n{out_path}\n{base}_calcoli.csv\n{base}_profilo.dxf")
-            self.status.setText('Profile outputs saved and layer loaded into the QGIS project.')
+            branch_id = str(self.point_layer.customProperty("sewerbuilder/existing_branch", "") or "")
+            if branch_id and hasattr(self.builder, "apply_imported_branch_profile"):
+                self.builder.apply_imported_branch_profile(self.rows, branch_id)
+            QMessageBox.information(self, "Outputs saved", f"Created:\n{out_path}\n{base}_calcoli.csv\n{base}_profilo.dxf")
+            if branch_id:
+                self.status.setText(
+                    f"Profile {branch_id} saved and applied to the complete verified existing network."
+                )
+            else:
+                self.status.setText('Profile outputs saved and layer loaded into the QGIS project.')
         except Exception as e:
             QMessageBox.critical(self, 'Save error', str(e))
 
@@ -1937,7 +2687,7 @@ class MergeSwmmInputsDialog(QDialog):
 
         form = QFormLayout()
         self.txt_outdir = QLineEdit(outdir or os.path.expanduser("~"))
-        btn = QPushButton("Sfoglia")
+        btn = QPushButton("Browse")
         r = QHBoxLayout(); r.addWidget(self.txt_outdir); r.addWidget(btn)
         btn.clicked.connect(self._choose_outdir)
         form.addRow('Output folder:', r)
@@ -1981,10 +2731,117 @@ class MergeSwmmInputsDialog(QDialog):
         return self.txt_points_name.text().strip() or "input_swmm_pozzetti.gpkg"
 
 
+class SWMMOptimizationDialog(QDialog):
+    """Collect settings for the historical 1.2.4 network optimiser."""
+
+    def __init__(self, default_dir, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Automatic SWMM network optimization")
+        self.resize(650, 430)
+        layout = QVBoxLayout(self)
+        note = QLabel(
+            "Select the simulation report for the network to optimize. The matching INP file "
+            "is suggested automatically. Each alternative is simulated, and the "
+            "original model is kept intact. The optimizer uses "
+            "the classic 1.2.4 algorithm to check conduits from upstream to downstream."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        form = QFormLayout()
+        self.txt_rpt = QLineEdit()
+        self.txt_inp = QLineEdit()
+        self.txt_output = QLineEdit(os.path.join(default_dir, "ottimizzazione_swmm_rete_124"))
+        for label, widget, callback in (
+            ("Results report (.rpt):", self.txt_rpt, self.choose_rpt),
+            ("Input model (.inp):", self.txt_inp, self.choose_inp),
+            ("Trial output folder:", self.txt_output, self.choose_output),
+        ):
+            row = QHBoxLayout()
+            row.addWidget(widget)
+            button = QPushButton("Browse")
+            button.clicked.connect(callback)
+            row.addWidget(button)
+            form.addRow(label, row)
+
+        self.spn_fill = QDoubleSpinBox()
+        self.spn_fill.setRange(1.0, 200.0)
+        self.spn_fill.setValue(80.0)
+        self.spn_fill.setSuffix(" %")
+        form.addRow("Maximum allowable filling:", self.spn_fill)
+        self.spn_flood = QDoubleSpinBox()
+        self.spn_flood.setRange(0.0, 1000000000.0)
+        self.spn_flood.setDecimals(3)
+        self.spn_flood.setSuffix(" m³/node")
+        form.addRow("Allowable flooding:", self.spn_flood)
+        self.txt_diameters = QLineEdit("0.20, 0.25, 0.30, 0.40, 0.50, 0.60, 0.80, 1.00, 1.20, 1.50, 2.00, 2.50")
+        self.txt_diameters.setToolTip("Enter available internal diameters in metres, separated by commas.")
+        form.addRow("Diameter catalogue [m]:", self.txt_diameters)
+        conduit_note = QLabel(
+            "The algorithm automatically selects critical conduits and checks them "
+            "from upstream to downstream using the available diameter catalogue.")
+        conduit_note.setWordWrap(True)
+        form.addRow(conduit_note)
+        self.chk_load_final_results = QCheckBox("Rerun the optimized model and load final results into QGIS")
+        self.chk_load_final_results.setChecked(True)
+        self.chk_load_final_results.setToolTip(
+            "Runs a final simulation with the best INP and creates result layers using the selected node and conduit layers."
+        )
+        form.addRow(self.chk_load_final_results)
+        layout.addLayout(form)
+
+        warning = QLabel(
+            "The classic 1.2.4 algorithm retains the original diameter increment rules. "
+            "The designer must verify elevations, cover, velocities, freeboard, constructability "
+            "and the operation of special structures."
+        )
+        warning.setWordWrap(True)
+        layout.addWidget(warning)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("OK")
+        buttons.button(QDialogButtonBox.Cancel).setText("Cancel")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def choose_rpt(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select SWMM report", os.path.dirname(self.txt_rpt.text()), "SWMM report (*.rpt);;All files (*)")
+        if path:
+            self.txt_rpt.setText(path)
+            matching_inp = os.path.splitext(path)[0] + ".inp"
+            if os.path.exists(matching_inp) and not self.txt_inp.text().strip():
+                self.txt_inp.setText(matching_inp)
+
+    def choose_inp(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select SWMM model", os.path.dirname(self.txt_inp.text()), "SWMM input (*.inp);;All files (*)")
+        if path:
+            self.txt_inp.setText(path)
+
+    def choose_output(self):
+        path = QFileDialog.getExistingDirectory(self, "Optimization folder", self.txt_output.text())
+        if path:
+            self.txt_output.setText(path)
+
+    def settings(self):
+        from .legacy_optimizer import OptimizerSettings
+        raw = self.txt_diameters.text().replace(";", ",")
+        diameters = tuple(sorted(set(float(value.strip().replace(",", ".")) for value in raw.split(",") if value.strip())))
+        if not diameters:
+            raise ValueError("Enter at least one available diameter.")
+        return OptimizerSettings(
+            max_fill_pct=self.spn_fill.value(),
+            max_flood_m3=self.spn_flood.value(), diameters_m=diameters,
+        )
+
+
 class SewerSWMMBuilderDialog(QDialog):
     def __init__(self, iface, plugin_dir, parent=None):
         super().__init__(parent)
         self.iface = iface
+        self.temporal_source = None
+        self.temporal_dock = None
+        self.active_revision = None
+        self.optimized_result = None
         self.plugin_dir = plugin_dir
         self.canvas = iface.mapCanvas()
         self.basin_geom = None
@@ -1998,7 +2855,16 @@ class SewerSWMMBuilderDialog(QDialog):
         self.orifice_definitions = []
         self.weir_definitions = []
         self.pump_definitions = []
+        self.pump_edit_index = None
+        self.storage_definitions = []
+        self.storage_edit_index = None
         self.manual_link_definitions = []
+        self.additional_preview_items = []
+        self.existing_branch_highlight_items = []
+        self.imported_existing_node_layer_id = ""
+        self.imported_existing_conduit_layer_id = ""
+        self.imported_existing_is_branched = False
+        self.imported_existing_branches = []
         self.subcatch_layer = None
         self.trace_nodes_layer = None
         self.profile_nodes_layer = None
@@ -2008,6 +2874,7 @@ class SewerSWMMBuilderDialog(QDialog):
         self.resize(760, 650)
         self._build_ui()
         self.refresh_layers()
+        self.applied_additions = self._capture_additions()
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -2027,10 +2894,10 @@ class SewerSWMMBuilderDialog(QDialog):
             self.tabs.addTab(scroll, title)
             return page_layout
 
-        tab_input = make_scroll_tab("1 - Impostazioni")
+        tab_input = make_scroll_tab("1 - Settings")
         tab_sewer = make_scroll_tab("2 - Sewer Builder")
         tab_swmm = make_scroll_tab('3 - Catchment / SWMM')
-        tab_output = make_scroll_tab("4 - Input SWMM / Output / Log")
+        tab_output = make_scroll_tab("4 - Run && Results")
 
         intro = QLabel('Set the main working folder. All files generated by the plugin are saved automatically in this folder, without intermediate save dialogs.')
         intro.setWordWrap(True)
@@ -2042,7 +2909,7 @@ class SewerSWMMBuilderDialog(QDialog):
         row_main_out.addWidget(QLabel('Output folder:'))
         self.txt_outdir = QLineEdit(os.path.expanduser("~"))
         row_main_out.addWidget(self.txt_outdir)
-        btn_main_out = QPushButton("Sfoglia")
+        btn_main_out = QPushButton("Browse")
         btn_main_out.clicked.connect(self.choose_outdir)
         row_main_out.addWidget(btn_main_out)
         l_workdir.addLayout(row_main_out)
@@ -2052,37 +2919,47 @@ class SewerSWMMBuilderDialog(QDialog):
         tab_input.addWidget(box_workdir)
         tab_input.addStretch(1)
 
-        box_layers = QGroupBox('SWMM input for .INP generation')
+        box_layers = QGroupBox("Network")
         l_layers = QVBoxLayout(box_layers)
-        note_swmm_layers = QLabel(
-            "These layers are used only to create the SWMM .INP file. "
-            "To connect new pipes, use the 'Existing conduits to connect to' field in tab 2."
-        )
-        note_swmm_layers.setWordWrap(True)
-        l_layers.addWidget(note_swmm_layers)
-
-        row_cond = QHBoxLayout()
-        row_cond.addWidget(QLabel('Conduit/link input layer for SWMM:'))
-        self.cmb_condotte = QComboBox()
-        row_cond.addWidget(self.cmb_condotte)
-        l_layers.addLayout(row_cond)
-
-        row_nodi = QHBoxLayout()
-        row_nodi.addWidget(QLabel('Node/manhole input layer for SWMM:'))
+        network_fields = QFormLayout()
         self.cmb_nodi = QComboBox()
-        row_nodi.addWidget(self.cmb_nodi)
-        l_layers.addLayout(row_nodi)
+        self.cmb_condotte = QComboBox()
+        network_fields.addRow("Node layer", self.cmb_nodi)
+        network_fields.addRow("Conduit layer", self.cmb_condotte)
+        l_layers.addLayout(network_fields)
 
-        btn_refresh = QPushButton('Refresh layer list')
-        btn_refresh.clicked.connect(self.refresh_layers)
-        l_layers.addWidget(btn_refresh)
-
-        # Tab 4 is dedicated only to SWMM inputs and INP/RPT/OUT model generation.
-        # The old generic manhole creation function is no longer exposed here to avoid confusion
-        # with the guided workflow in tab 2.
-
-        box_sewer = QGroupBox('Sewer Builder - network design from alignment + DEM')
+        box_sewer = QGroupBox('Sewer Builder')
         l_sewer = QVBoxLayout(box_sewer)
+
+        workflow_selector = QGroupBox('Choose the operation')
+        workflow_selector_layout = QHBoxLayout(workflow_selector)
+        self.btn_mode_create_network = QPushButton('Create a new network')
+        self.btn_mode_create_network.setCheckable(True)
+        self.btn_mode_create_network.setMinimumHeight(42)
+        self.btn_mode_create_network.setToolTip('Show the guided workflow for creating the main pipe and additional pipes.')
+        self.btn_mode_verify_network = QPushButton('Verify existing shapefiles / GeoPackages')
+        self.btn_mode_verify_network.setCheckable(True)
+        self.btn_mode_verify_network.setMinimumHeight(42)
+        self.btn_mode_verify_network.setToolTip('Show only the workflow for importing, correcting and validating an existing network.')
+        workflow_selector_layout.addWidget(self.btn_mode_create_network)
+        workflow_selector_layout.addWidget(self.btn_mode_verify_network)
+        l_sewer.addWidget(workflow_selector)
+
+        self.sewer_workflow_stack = QStackedWidget()
+        self.page_create_network = QWidget()
+        self.layout_create_network = QVBoxLayout(self.page_create_network)
+        self.layout_create_network.setContentsMargins(0, 4, 0, 0)
+        self.layout_create_network.setSpacing(8)
+        self.page_verify_network = QWidget()
+        self.layout_verify_network = QVBoxLayout(self.page_verify_network)
+        self.layout_verify_network.setContentsMargins(0, 4, 0, 0)
+        self.layout_verify_network.setSpacing(8)
+        self.sewer_workflow_stack.addWidget(self.page_create_network)
+        self.sewer_workflow_stack.addWidget(self.page_verify_network)
+        l_sewer.addWidget(self.sewer_workflow_stack)
+        self.btn_mode_create_network.clicked.connect(lambda _checked: self._switch_sewer_builder_mode(0))
+        self.btn_mode_verify_network.clicked.connect(lambda _checked: self._switch_sewer_builder_mode(1))
+        self._switch_sewer_builder_mode(0)
 
         intro_sewer = QLabel(
             'This tab is organized in two phases: first create the <b>main pipe</b>, '
@@ -2090,7 +2967,7 @@ class SewerSWMMBuilderDialog(QDialog):
             "Steps <b>1 → 2 → 3</b> are always required to produce layers usable in SWMM."
         )
         intro_sewer.setWordWrap(True)
-        l_sewer.addWidget(intro_sewer)
+        self.layout_create_network.addWidget(intro_sewer)
 
         box_active_trace = QGroupBox('Active alignment to process')
         l_active_trace = QVBoxLayout(box_active_trace)
@@ -2118,7 +2995,7 @@ class SewerSWMMBuilderDialog(QDialog):
         self.spn_node_interval.setValue(50.0)
         row_dtm.addWidget(self.spn_node_interval)
         l_active_trace.addLayout(row_dtm)
-        l_sewer.addWidget(box_active_trace)
+        self.layout_create_network.addWidget(box_active_trace)
 
         # Profile design parameters are no longer exposed in the Sewer Builder tab:
         # downstream invert Hi, flow rate, slope, diameter, material and excavation type
@@ -2131,7 +3008,7 @@ class SewerSWMMBuilderDialog(QDialog):
             'are set and edited only in the manhole profile editor.'
         )
         note_profile_params.setWordWrap(True)
-        l_sewer.addWidget(note_profile_params)
+        self.layout_create_network.addWidget(note_profile_params)
 
         self.box_main_workflow = QGroupBox("A) Step 1 - Main pipe (to be completed only once)")
         l_main_workflow = QVBoxLayout(self.box_main_workflow)
@@ -2189,7 +3066,7 @@ class SewerSWMMBuilderDialog(QDialog):
         row_main_edit.addWidget(self.btn_main_regen_segments)
         l_main_edit.addLayout(row_main_edit)
         l_main_workflow.addWidget(box_main_edit)
-        l_sewer.addWidget(self.box_main_workflow)
+        self.layout_create_network.addWidget(self.box_main_workflow)
 
         box_add = QGroupBox("B) Step 2 - Additional pipes")
         l_add = QVBoxLayout(box_add)
@@ -2280,7 +3157,114 @@ class SewerSWMMBuilderDialog(QDialog):
         row_branch_edit.addWidget(self.btn_branch_regen_segments)
         l_branch_edit.addLayout(row_branch_edit)
         l_add.addWidget(box_branch_edit)
-        l_sewer.addWidget(box_add)
+        self.layout_create_network.addWidget(box_add)
+
+        box_existing = QGroupBox("C) Verify and complete an existing network")
+        l_existing = QVBoxLayout(box_existing)
+        note_existing = QLabel(
+            "Import existing node and conduit layers from the QGIS project. Sewer Builder creates a new normalized GeoPackage, "
+            "reconstructs missing topology and elevations where possible, then uses the resulting layers in the usual catchment and SWMM workflow. "
+            "Original layers are never modified."
+        )
+        note_existing.setWordWrap(True)
+        l_existing.addWidget(note_existing)
+
+        existing_grid = QGridLayout()
+        existing_grid.addWidget(QLabel("Existing node layer:"), 0, 0)
+        self.cmb_existing_nodes = QComboBox()
+        existing_grid.addWidget(self.cmb_existing_nodes, 0, 1)
+        existing_grid.addWidget(QLabel("Existing conduit layer:"), 1, 0)
+        self.cmb_existing_conduits = QComboBox()
+        existing_grid.addWidget(self.cmb_existing_conduits, 1, 1)
+        existing_grid.addWidget(QLabel("DTM for missing ground elevations:"), 2, 0)
+        self.cmb_existing_dtm = QComboBox()
+        self.cmb_existing_dtm.addItem("No DTM", "")
+        existing_grid.addWidget(self.cmb_existing_dtm, 2, 1)
+        l_existing.addLayout(existing_grid)
+
+        defaults_row = QHBoxLayout()
+        defaults_row.addWidget(QLabel("Snap tolerance [m]:"))
+        self.spn_existing_snap = QDoubleSpinBox()
+        self.spn_existing_snap.setRange(0.01, 100.0)
+        self.spn_existing_snap.setDecimals(2)
+        self.spn_existing_snap.setValue(2.0)
+        defaults_row.addWidget(self.spn_existing_snap)
+        defaults_row.addWidget(QLabel("Default depth [m]:"))
+        self.spn_existing_depth = QDoubleSpinBox()
+        self.spn_existing_depth.setRange(0.10, 20.0)
+        self.spn_existing_depth.setDecimals(2)
+        self.spn_existing_depth.setValue(1.50)
+        defaults_row.addWidget(self.spn_existing_depth)
+        diameter_rule = QLabel(
+            "Missing diameter: use the larger value between the immediately upstream and downstream conduits."
+        )
+        diameter_rule.setWordWrap(True)
+        defaults_row.addWidget(diameter_rule, 1)
+        l_existing.addLayout(defaults_row)
+
+        existing_buttons = QHBoxLayout()
+        self.btn_import_existing_network = QPushButton("1) Import, map fields and verify network")
+        self.btn_import_existing_network.clicked.connect(self.import_existing_network)
+        existing_buttons.addWidget(self.btn_import_existing_network)
+        self.btn_edit_imported_profile = QPushButton("2) Open selected branch profile")
+        self.btn_edit_imported_profile.setEnabled(False)
+        self.btn_edit_imported_profile.clicked.connect(self.open_imported_network_profile)
+        existing_buttons.addWidget(self.btn_edit_imported_profile)
+        l_existing.addLayout(existing_buttons)
+        branch_row = QHBoxLayout()
+        branch_row.addWidget(QLabel("Profile branch to correct:"))
+        self.cmb_existing_branch = QComboBox()
+        self.cmb_existing_branch.setEnabled(False)
+        self.cmb_existing_branch.setToolTip(
+            "Branches are continuous topological paths between upstream ends, junctions, splits and terminal nodes."
+        )
+        self.cmb_existing_branch.currentIndexChanged.connect(self._update_existing_branch_profile_mode)
+        branch_row.addWidget(self.cmb_existing_branch, 1)
+        l_existing.addLayout(branch_row)
+
+        profile_mode_row = QHBoxLayout()
+        profile_mode_row.addWidget(QLabel("Profile editing mode:"))
+        self.cmb_existing_profile_mode = QComboBox()
+        self.cmb_existing_profile_mode.addItem("Automatic (recommended from available data)", "auto")
+        self.cmb_existing_profile_mode.addItem("Complete reconstruction - no invert data", "rebuild")
+        self.cmb_existing_profile_mode.addItem("Assisted completion - partial invert data", "assisted")
+        self.cmb_existing_profile_mode.addItem("Verify/edit - complete invert data", "review")
+        self.cmb_existing_profile_mode.currentIndexChanged.connect(self._update_existing_branch_profile_mode)
+        profile_mode_row.addWidget(self.cmb_existing_profile_mode, 1)
+        l_existing.addLayout(profile_mode_row)
+        self.lbl_existing_profile_mode = QLabel(
+            "Import the network and select a branch: Sewer Builder will analyse only that branch."
+        )
+        self.lbl_existing_profile_mode.setWordWrap(True)
+        self.lbl_existing_profile_mode.setStyleSheet(
+            "QLabel { background: #eef5fb; border: 1px solid #b8d2e8; border-radius: 4px; padding: 6px; }"
+        )
+        l_existing.addWidget(self.lbl_existing_profile_mode)
+
+        box_existing_conduits = QGroupBox("3) Create/update conduits for SWMM simulation")
+        existing_conduits_layout = QVBoxLayout(box_existing_conduits)
+        existing_conduits_note = QLabel(
+            "After saving the corrected profiles, rebuild the hydraulic attributes of all verified conduits. "
+            "The command updates endpoints, invert elevations, lengths, slopes and diameters, then selects the complete network as the SWMM input."
+        )
+        existing_conduits_note.setWordWrap(True)
+        existing_conduits_layout.addWidget(existing_conduits_note)
+        self.btn_build_existing_conduits = QPushButton("3) Create/update verified conduits")
+        self.btn_build_existing_conduits.setEnabled(False)
+        self.btn_build_existing_conduits.clicked.connect(self.create_or_update_imported_network_conduits)
+        existing_conduits_layout.addWidget(self.btn_build_existing_conduits)
+        self.btn_edit_existing_conduit_fields = QPushButton("Edit imported conduit fields manually")
+        self.btn_edit_existing_conduit_fields.setEnabled(False)
+        self.btn_edit_existing_conduit_fields.clicked.connect(self.open_imported_conduit_editor)
+        existing_conduits_layout.addWidget(self.btn_edit_existing_conduit_fields)
+        l_existing.addWidget(box_existing_conduits)
+
+        self.lbl_existing_network_status = QLabel("No existing network imported in this session.")
+        self.lbl_existing_network_status.setWordWrap(True)
+        l_existing.addWidget(self.lbl_existing_network_status)
+        self.layout_verify_network.addWidget(box_existing)
+        self.layout_create_network.addStretch(1)
+        self.layout_verify_network.addStretch(1)
 
         tab_sewer.addWidget(box_sewer)
         tab_sewer.addStretch(1)
@@ -2289,6 +3273,20 @@ class SewerSWMMBuilderDialog(QDialog):
         l_basin = QVBoxLayout(box_basin)
         self.lbl_basin = QLabel('No polygon acquired.')
         l_basin.addWidget(self.lbl_basin)
+        row_basin_layer = QHBoxLayout()
+        row_basin_layer.addWidget(QLabel('Existing catchment polygon layer:'))
+        self.cmb_basin_layer = QComboBox()
+        self.cmb_basin_layer.addItem('Use polygon drawn on map', "")
+        self.cmb_basin_layer.setToolTip(
+            'Optional polygon layer used as the catchment boundary. If features are selected, '
+            'only the selected polygons are used; otherwise all layer polygons are dissolved.'
+        )
+        self.cmb_basin_layer.currentIndexChanged.connect(self._update_basin_source_label)
+        row_basin_layer.addWidget(self.cmb_basin_layer)
+        self.btn_refresh_basin_layers = QPushButton('Refresh layers')
+        self.btn_refresh_basin_layers.clicked.connect(self.refresh_layers)
+        row_basin_layer.addWidget(self.btn_refresh_basin_layers)
+        l_basin.addLayout(row_basin_layer)
         row_basin = QHBoxLayout()
         self.btn_draw = QPushButton('Draw catchment polygon on map')
         self.btn_draw.clicked.connect(self.start_draw_basin)
@@ -2307,7 +3305,7 @@ class SewerSWMMBuilderDialog(QDialog):
         box_hydro = QGroupBox('Subcatchment hydrologic parameters')
         l_hydro = QVBoxLayout(box_hydro)
         row_imp_mode = QHBoxLayout()
-        row_imp_mode.addWidget(QLabel("Metodo % impervious:"))
+        row_imp_mode.addWidget(QLabel("Imperviousness method:"))
         self.cmb_imperv_mode = QComboBox()
         self.cmb_imperv_mode.addItems(['Manual', 'Compute from roofs/roads'])
         self.cmb_imperv_mode.setToolTip(
@@ -2328,6 +3326,54 @@ class SewerSWMMBuilderDialog(QDialog):
         row_imp.addWidget(self.spn_imperv)
         l_hydro.addLayout(row_imp)
 
+        box_pervious = QGroupBox("Pervious area runoff")
+        l_pervious = QGridLayout(box_pervious)
+        self.cmb_pervious_runoff = QComboBox()
+        self.cmb_pervious_runoff.addItems([
+            "Impervious areas only", "Manual Curve Number", "Curve Number from polygon layer"
+        ])
+        l_pervious.addWidget(self.cmb_pervious_runoff, 0, 0, 1, 2)
+
+        self.spn_curve_number = QDoubleSpinBox()
+        self.spn_curve_number.setRange(1, 100)
+        self.spn_curve_number.setDecimals(1)
+        self.spn_curve_number.setValue(75)
+        self.spn_curve_number.setToolTip(
+            "CN for the pervious fraction. In layer mode, it is used when there are no valid intersections."
+        )
+        l_pervious.addWidget(QLabel("Curve Number (pervious area)"), 1, 0)
+        l_pervious.addWidget(self.spn_curve_number, 1, 1)
+
+        self.spn_cn_drying_days = QDoubleSpinBox()
+        self.spn_cn_drying_days.setRange(0.1, 365)
+        self.spn_cn_drying_days.setDecimals(1)
+        self.spn_cn_drying_days.setValue(7)
+        l_pervious.addWidget(QLabel("Soil drying time [days]"), 2, 0)
+        l_pervious.addWidget(self.spn_cn_drying_days, 2, 1)
+
+        self.spn_curve_number.setEnabled(False)
+        self.spn_cn_drying_days.setEnabled(False)
+        self.cmb_pervious_runoff.currentIndexChanged.connect(self.spn_curve_number.setEnabled)
+        self.cmb_pervious_runoff.currentIndexChanged.connect(self.spn_cn_drying_days.setEnabled)
+        self.cmb_cn_layer = QgsMapLayerComboBox()
+        self.cmb_cn_layer.setFilters(QgsMapLayerProxyModel.PolygonLayer)
+        self.cmb_cn_layer.setAllowEmptyLayer(True)
+        self.cmb_cn_layer.setLayer(None)
+        l_pervious.addWidget(QLabel("CN polygon layer"), 3, 0)
+        l_pervious.addWidget(self.cmb_cn_layer, 3, 1)
+
+        self.cmb_cn_field = QgsFieldComboBox()
+        self.cmb_cn_field.setFilters(QgsFieldProxyModel.Numeric)
+        self.cmb_cn_layer.layerChanged.connect(self.cmb_cn_field.setLayer)
+        l_pervious.addWidget(QLabel("Numeric CN field"), 4, 0)
+        l_pervious.addWidget(self.cmb_cn_field, 4, 1)
+        for widget in (self.cmb_cn_layer, self.cmb_cn_field):
+            widget.setEnabled(False)
+            self.cmb_pervious_runoff.currentIndexChanged.connect(
+                lambda index, widget=widget: widget.setEnabled(index == 2)
+            )
+        l_hydro.addWidget(box_pervious)
+
         box_imperv_layers = QGroupBox("Imperviousness calculation from surfaces")
         l_imp_layers = QGridLayout(box_imperv_layers)
 
@@ -2336,7 +3382,7 @@ class SewerSWMMBuilderDialog(QDialog):
         self.cmb_imperv_roofs.addItem('No roof layer', "")
         self.cmb_imperv_roofs.setToolTip('Polygon layer of roofs/building covers. It will be intersected with the subcatchments.')
         l_imp_layers.addWidget(self.cmb_imperv_roofs, 0, 1)
-        l_imp_layers.addWidget(QLabel("Coeff. afflusso tetti:"), 0, 2)
+        l_imp_layers.addWidget(QLabel("Roof runoff coefficient:"), 0, 2)
         self.spn_coeff_roofs = QDoubleSpinBox()
         self.spn_coeff_roofs.setRange(0.0, 1.0)
         self.spn_coeff_roofs.setDecimals(3)
@@ -2349,7 +3395,7 @@ class SewerSWMMBuilderDialog(QDialog):
         self.cmb_imperv_roads.addItem('No road layer', "")
         self.cmb_imperv_roads.setToolTip('Polygon layer of road/paved areas. It will be intersected with the subcatchments.')
         l_imp_layers.addWidget(self.cmb_imperv_roads, 1, 1)
-        l_imp_layers.addWidget(QLabel("Coeff. afflusso strade:"), 1, 2)
+        l_imp_layers.addWidget(QLabel("Road runoff coefficient:"), 1, 2)
         self.spn_coeff_roads = QDoubleSpinBox()
         self.spn_coeff_roads.setRange(0.0, 1.0)
         self.spn_coeff_roads.setDecimals(3)
@@ -2385,7 +3431,7 @@ class SewerSWMMBuilderDialog(QDialog):
 
         lbl_slope_dtm_note = QLabel(
             "DEM slope: lightweight sampling at vertices and centroid; output is always in m/m, "
-            "poi convertito in % nel file INP."
+            "then converted to percent in the INP file."
         )
         lbl_slope_dtm_note.setWordWrap(True)
         l_hydro.addWidget(lbl_slope_dtm_note)
@@ -2397,10 +3443,10 @@ class SewerSWMMBuilderDialog(QDialog):
         row_rain_type = QHBoxLayout()
         row_rain_type.addWidget(QLabel('Storm type:'))
         self.cmb_rain_type = QComboBox()
-        self.cmb_rain_type.addItems(["Rettangolare", "Chicago"])
+        self.cmb_rain_type.addItems(["Rectangular", "Chicago"])
         self.cmb_rain_type.setToolTip('Rectangular = constant average intensity computed from IDF h=a·t^n. Chicago = Keifer-Chu from IDF, with internal peak and before/after peak formulas.')
         row_rain_type.addWidget(self.cmb_rain_type)
-        row_rain_type.addWidget(QLabel("Intervallo temporale [min]:"))
+        row_rain_type.addWidget(QLabel("Time interval [min]:"))
         self.spn_rain_step = QDoubleSpinBox()
         self.spn_rain_step.setRange(1, 60)
         self.spn_rain_step.setDecimals(0)
@@ -2418,13 +3464,27 @@ class SewerSWMMBuilderDialog(QDialog):
         self.spn_rain.setEnabled(False)
         self.spn_rain.setToolTip('Value no longer entered manually: the rectangular rainfall is computed with h=a·t^n and i=h/D.')
         row_rain.addWidget(self.spn_rain)
-        row_rain.addWidget(QLabel("Durata evento [min]:"))
+        row_rain.addWidget(QLabel("Storm duration [min]:"))
         self.spn_duration = QDoubleSpinBox()
         self.spn_duration.setRange(5, 1440)
         self.spn_duration.setDecimals(0)
         self.spn_duration.setValue(60)
         row_rain.addWidget(self.spn_duration)
         l_rain_box.addLayout(row_rain)
+
+        row_recession = QHBoxLayout()
+        row_recession.addWidget(QLabel("Post-rainfall simulation time [h]:"))
+        self.spn_post_rain_hours = QDoubleSpinBox()
+        self.spn_post_rain_hours.setRange(0, 8760)
+        self.spn_post_rain_hours.setDecimals(2)
+        self.spn_post_rain_hours.setSingleStep(0.5)
+        self.spn_post_rain_hours.setValue(1.0)
+        self.spn_post_rain_hours.setToolTip(
+            "Simulation hours added after the final zero-rainfall point in the hyetograph."
+        )
+        row_recession.addWidget(self.spn_post_rain_hours)
+        row_recession.addStretch()
+        l_rain_box.addLayout(row_recession)
 
         box_chicago = QGroupBox("Chicago from IDF/LSPP")
         l_chicago = QGridLayout(box_chicago)
@@ -2435,7 +3495,7 @@ class SewerSWMMBuilderDialog(QDialog):
         self.spn_ch_a.setValue(46.0)
         self.spn_ch_a.setToolTip('Parameter a of the IDF curve h = a · t^n. With t in hours, h is in mm. Used for both rectangular and Chicago storms.')
         l_chicago.addWidget(self.spn_ch_a, 0, 1)
-        l_chicago.addWidget(QLabel("TR [anni]"), 0, 2)
+        l_chicago.addWidget(QLabel("Return period [years]"), 0, 2)
         self.spn_ch_b = QDoubleSpinBox()
         self.spn_ch_b.setRange(1.0, 500.0)
         self.spn_ch_b.setDecimals(0)
@@ -2449,7 +3509,7 @@ class SewerSWMMBuilderDialog(QDialog):
         self.spn_ch_n.setSingleStep(0.01)
         self.spn_ch_n.setValue(0.487)
         l_chicago.addWidget(self.spn_ch_n, 1, 1)
-        l_chicago.addWidget(QLabel("Picco r [-]"), 1, 2)
+        l_chicago.addWidget(QLabel("Peak position r [-]"), 1, 2)
         self.spn_ch_r = QDoubleSpinBox()
         self.spn_ch_r.setRange(0.05, 0.95)
         self.spn_ch_r.setDecimals(2)
@@ -2488,47 +3548,65 @@ class SewerSWMMBuilderDialog(QDialog):
         tab_swmm.addWidget(box_params)
         tab_swmm.addStretch(1)
 
-        box_out = QGroupBox("Output and simulation")
+        self.txt_outfall = QLineEdit()
+        self.txt_outfall.setPlaceholderText("Automatic for a single terminal node")
+        self.txt_outfall.setToolTip("Enter an ID to override automatic selection. Leave blank to use configured manual outfalls.")
+        network_fields.addRow("Outfall node", self.txt_outfall)
+        self.lbl_outfall_resolved = QLabel()
+        self.lbl_outfall_resolved.hide()
+        network_fields.addRow("", self.lbl_outfall_resolved)
+        self.txt_outfall.textChanged.connect(self.lbl_outfall_resolved.hide)
+        self.cmb_nodi.currentIndexChanged.connect(self.lbl_outfall_resolved.hide)
+        self.cmb_condotte.currentIndexChanged.connect(self.lbl_outfall_resolved.hide)
+
+        box_out = QGroupBox("Simulation")
         l_out = QVBoxLayout(box_out)
-        row_outfall = QHBoxLayout()
-        row_outfall.addWidget(QLabel('Final outfall node:'))
-        self.txt_outfall = QLineEdit("")
-        self.txt_outfall.setPlaceholderText("e.g. N123 or terminal manhole ID")
-        row_outfall.addWidget(self.txt_outfall)
-        l_out.addLayout(row_outfall)
-
-        row_outfall_stage = QHBoxLayout()
-        row_outfall_stage.addWidget(QLabel('Fixed outfall stage [absolute elevation m]:'))
-        self.txt_outfall_fixed_stage = QLineEdit("")
-        self.txt_outfall_fixed_stage.setPlaceholderText("Lascia vuoto = FREE; es. 28.35 = FIXED")
-        self.txt_outfall_fixed_stage.setToolTip(
-            "If you enter an absolute water level elevation, the outfall is written as FIXED. "
-            "If left empty, the outfall remains FREE."
-        )
-        row_outfall_stage.addWidget(self.txt_outfall_fixed_stage)
-        l_out.addLayout(row_outfall_stage)
-
-        note_outfall_stage = QLabel(
-            'Boundary condition: empty = FREE outfall; elevation filled in = FIXED outfall with assigned water level.'
-        )
-        note_outfall_stage.setWordWrap(True)
-        l_out.addWidget(note_outfall_stage)
+        form_scenario = QFormLayout()
+        stage_row = QHBoxLayout()
+        self.cmb_main_outfall_mode = QComboBox()
+        self.cmb_main_outfall_mode.addItems(["FREE", "FIXED"])
+        stage_row.addWidget(self.cmb_main_outfall_mode)
+        self.lbl_downstream_level = QLabel("Downstream level [m]")
+        stage_row.addWidget(self.lbl_downstream_level)
+        self.txt_outfall_fixed_stage = QLineEdit()
+        self.txt_outfall_fixed_stage.setPlaceholderText("Downstream level [m]")
+        self.txt_outfall_fixed_stage.setToolTip("Absolute downstream water elevation in metres.")
+        self.txt_outfall_fixed_stage.hide()
+        stage_row.addWidget(self.txt_outfall_fixed_stage, 1)
+        form_scenario.addRow("Outfall condition", stage_row)
+        self.txt_simulation_name = QLineEdit()
+        form_scenario.addRow("Scenario name", self.txt_simulation_name)
+        l_out.addLayout(form_scenario)
+        self.lbl_simulation_summary = QLabel()
+        self.lbl_simulation_summary.setWordWrap(True)
+        l_out.addWidget(self.lbl_simulation_summary)
 
         box_manual_swmm = QGroupBox('Final manual additions: nodes, outfalls and conduits')
         l_manual_swmm = QVBoxLayout(box_manual_swmm)
         note_manual_swmm = QLabel(
             'Optional: add new SWMM junctions, outfalls and conduits at the end of the model. '
-            "Elements can be edited manually in the tables and are written to the INP as if they were already present in the Sewer Builder inputs."
+            "Elements can be edited manually in the tables and are written to the INP as if they were already present in the Sewer Builder inputs. "
+            "A coloured preview remains visible on the map until the final additional-element layers are generated."
         )
         note_manual_swmm.setWordWrap(True)
         l_manual_swmm.addWidget(note_manual_swmm)
+        preview_legend = QLabel(
+            'Preview colours: green = node, red = outfall, blue = conduit, '
+            'yellow = storage, purple = pump, orange = orifice, cyan = weir.'
+        )
+        preview_legend.setWordWrap(True)
+        l_manual_swmm.addWidget(preview_legend)
+
+        box_extra_nodes = QGroupBox('Manual nodes / junctions')
+        l_extra_nodes = QVBoxLayout(box_extra_nodes)
 
         self.tbl_extra_nodes = QTableWidget(0, 6)
         self.tbl_extra_nodes.setHorizontalHeaderLabels(["Node ID", "Ground elev.", "Invert elev.", "MaxDepth", "X", "Y"])
         self.tbl_extra_nodes.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.tbl_extra_nodes.setMinimumHeight(105)
-        l_manual_swmm.addWidget(QLabel('New nodes / junctions'))
-        l_manual_swmm.addWidget(self.tbl_extra_nodes)
+        self.tbl_extra_nodes.cellChanged.connect(lambda _row, _col: self._refresh_additional_previews())
+        l_extra_nodes.addWidget(QLabel('New nodes / junctions'))
+        l_extra_nodes.addWidget(self.tbl_extra_nodes)
         row_extra_nodes = QHBoxLayout()
         self.btn_draw_extra_node = QPushButton('Draw new node')
         self.btn_draw_extra_node.clicked.connect(lambda: self.start_draw_extra_swmm_node("node"))
@@ -2539,14 +3617,18 @@ class SewerSWMMBuilderDialog(QDialog):
         self.btn_remove_extra_node = QPushButton('Remove selected node')
         self.btn_remove_extra_node.clicked.connect(lambda: self.remove_selected_extra_row(self.tbl_extra_nodes))
         row_extra_nodes.addWidget(self.btn_remove_extra_node)
-        l_manual_swmm.addLayout(row_extra_nodes)
+        l_extra_nodes.addLayout(row_extra_nodes)
 
-        self.tbl_extra_outfalls = QTableWidget(0, 6)
-        self.tbl_extra_outfalls.setHorizontalHeaderLabels(["Outfall ID", "Invert elev.", "Fixed stage", "Gated", "X", "Y"])
+        box_extra_outfalls = QGroupBox('Manual outfalls')
+        l_extra_outfalls = QVBoxLayout(box_extra_outfalls)
+
+        self.tbl_extra_outfalls = QTableWidget(0, 7)
+        self.tbl_extra_outfalls.setHorizontalHeaderLabels(["Outfall ID", "Invert elev.", "Fixed stage", "Gated", "X", "Y", "Source"])
         self.tbl_extra_outfalls.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.tbl_extra_outfalls.setMinimumHeight(105)
-        l_manual_swmm.addWidget(QLabel("New outfalls"))
-        l_manual_swmm.addWidget(self.tbl_extra_outfalls)
+        self.tbl_extra_outfalls.cellChanged.connect(lambda _row, _col: self._refresh_additional_previews())
+        l_extra_outfalls.addWidget(QLabel("New outfalls"))
+        l_extra_outfalls.addWidget(self.tbl_extra_outfalls)
         row_extra_outfalls = QHBoxLayout()
         self.btn_draw_extra_outfall = QPushButton('Draw new outfall')
         self.btn_draw_extra_outfall.clicked.connect(lambda: self.start_draw_extra_swmm_node("outfall"))
@@ -2557,13 +3639,31 @@ class SewerSWMMBuilderDialog(QDialog):
         self.btn_remove_extra_outfall = QPushButton("Remove selected outfall")
         self.btn_remove_extra_outfall.clicked.connect(lambda: self.remove_selected_extra_row(self.tbl_extra_outfalls))
         row_extra_outfalls.addWidget(self.btn_remove_extra_outfall)
-        l_manual_swmm.addLayout(row_extra_outfalls)
+        l_extra_outfalls.addLayout(row_extra_outfalls)
+        existing_outfall = QFormLayout()
+        self.txt_existing_outfall_node = QLineEdit()
+        self.txt_existing_outfall_node.setPlaceholderText("ID from the selected SWMM node layer")
+        existing_outfall.addRow("Existing node ID", self.txt_existing_outfall_node)
+        self.txt_existing_outfall_stage = QLineEdit()
+        self.txt_existing_outfall_stage.setPlaceholderText("Leave blank for FREE")
+        existing_outfall.addRow("Fixed stage [m]", self.txt_existing_outfall_stage)
+        self.chk_existing_outfall_gated = QCheckBox("Prevent reverse flow")
+        existing_outfall.addRow("", self.chk_existing_outfall_gated)
+        self.btn_convert_outfall = QPushButton("Add / update outfall")
+        self.btn_convert_outfall.clicked.connect(self.add_or_update_existing_outfall)
+        existing_outfall.addRow("", self.btn_convert_outfall)
+        l_extra_outfalls.addLayout(existing_outfall)
+
+
+        box_extra_conduits = QGroupBox('Manual conduits')
+        l_extra_conduits = QVBoxLayout(box_extra_conduits)
 
         self.tbl_extra_links = QTableWidget(0, 11)
         self.tbl_extra_links.setHorizontalHeaderLabels(["Link ID", "From", "To", "Shape", "Geom1 / H / D [m]", "Geom2 / W [m]", "Roughness", "InOffset", "OutOffset", "Length [m]", "Source"])
         self.tbl_extra_links.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.tbl_extra_links.setMinimumHeight(115)
-        l_manual_swmm.addWidget(QLabel('New conduits / links between two existing nodes'))
+        self.tbl_extra_links.cellChanged.connect(lambda _row, _col: self._refresh_additional_previews())
+        l_extra_conduits.addWidget(QLabel('New conduits / links between two existing nodes'))
         row_extra_link_shape = QHBoxLayout()
         row_extra_link_shape.addWidget(QLabel('New conduit shape:'))
         self.cmb_extra_link_shape = QComboBox()
@@ -2575,14 +3675,14 @@ class SewerSWMMBuilderDialog(QDialog):
         self.spn_extra_link_geom1.setDecimals(3)
         self.spn_extra_link_geom1.setValue(0.300)
         row_extra_link_shape.addWidget(self.spn_extra_link_geom1)
-        row_extra_link_shape.addWidget(QLabel("Geom2 / larghezza [m]:"))
+        row_extra_link_shape.addWidget(QLabel("Geom2 / width [m]:"))
         self.spn_extra_link_geom2 = QDoubleSpinBox()
         self.spn_extra_link_geom2.setRange(0.0, 100.0)
         self.spn_extra_link_geom2.setDecimals(3)
         self.spn_extra_link_geom2.setValue(0.000)
         row_extra_link_shape.addWidget(self.spn_extra_link_geom2)
-        l_manual_swmm.addLayout(row_extra_link_shape)
-        l_manual_swmm.addWidget(self.tbl_extra_links)
+        l_extra_conduits.addLayout(row_extra_link_shape)
+        l_extra_conduits.addWidget(self.tbl_extra_links)
         row_extra_links = QHBoxLayout()
         self.btn_draw_extra_link = QPushButton('Draw new conduit between two nodes')
         self.btn_draw_extra_link.clicked.connect(self.start_draw_extra_conduit_link)
@@ -2593,17 +3693,17 @@ class SewerSWMMBuilderDialog(QDialog):
         self.btn_remove_extra_link = QPushButton('Remove selected conduit')
         self.btn_remove_extra_link.clicked.connect(self.remove_selected_extra_link)
         row_extra_links.addWidget(self.btn_remove_extra_link)
-        l_manual_swmm.addLayout(row_extra_links)
+        l_extra_conduits.addLayout(row_extra_links)
         note_extra_link = QLabel('For drawn conduits, you can click intermediate vertices before selecting the downstream node; vertices are written to [VERTICES]. For RECT_CLOSED use Geom1 = height and Geom2 = width; for CIRCULAR/EGG/ARCH mainly use Geom1.')
         note_extra_link.setWordWrap(True)
-        l_manual_swmm.addWidget(note_extra_link)
+        l_extra_conduits.addWidget(note_extra_link)
 
-        l_manual_swmm.addWidget(QLabel('Edit shape/dimensions of existing conduits'))
+        l_extra_conduits.addWidget(QLabel('Edit shape/dimensions of existing conduits'))
         self.tbl_conduit_shape_overrides = QTableWidget(0, 4)
         self.tbl_conduit_shape_overrides.setHorizontalHeaderLabels(['Conduit ID', "Shape", "Geom1 / H / D [m]", "Geom2 / W [m]"])
         self.tbl_conduit_shape_overrides.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.tbl_conduit_shape_overrides.setMinimumHeight(105)
-        l_manual_swmm.addWidget(self.tbl_conduit_shape_overrides)
+        l_extra_conduits.addWidget(self.tbl_conduit_shape_overrides)
         row_shape_override = QHBoxLayout()
         self.btn_add_conduit_shape_override = QPushButton('Add shape edit')
         self.btn_add_conduit_shape_override.clicked.connect(self.add_conduit_shape_override_row)
@@ -2614,19 +3714,16 @@ class SewerSWMMBuilderDialog(QDialog):
         self.btn_remove_conduit_shape_override = QPushButton("Remove selected edit")
         self.btn_remove_conduit_shape_override.clicked.connect(lambda: self.remove_selected_extra_row(self.tbl_conduit_shape_overrides))
         row_shape_override.addWidget(self.btn_remove_conduit_shape_override)
-        l_manual_swmm.addLayout(row_shape_override)
+        l_extra_conduits.addLayout(row_shape_override)
         note_shape_override = QLabel('The edit affects only the [XSECTIONS] section of the INP file: conduit geometry, upstream/downstream nodes, length, roughness and offsets remain unchanged.')
         note_shape_override.setWordWrap(True)
-        l_manual_swmm.addWidget(note_shape_override)
+        l_extra_conduits.addWidget(note_shape_override)
 
-        l_out.addWidget(box_manual_swmm)
-        self.make_group_collapsible(box_manual_swmm, checked=False)
-
-        box_storage = QGroupBox("Storage node")
+        box_storage = QGroupBox("Storage nodes")
         l_storage = QVBoxLayout(box_storage)
         note_storage = QLabel(
-            "Optional: enter the ID of a node to convert into a storage node. "
-            'The selected node will be written to the [STORAGE] section instead of [JUNCTIONS].'
+            "Optional: configure one or more nodes to convert into storage nodes. "
+            'Every saved node will be written to [STORAGE] instead of [JUNCTIONS].'
         )
         note_storage.setWordWrap(True)
         l_storage.addWidget(note_storage)
@@ -2637,6 +3734,30 @@ class SewerSWMMBuilderDialog(QDialog):
         self.txt_storage_node.setPlaceholderText('e.g. N45; leave blank = no storage')
         row_storage_node.addWidget(self.txt_storage_node)
         l_storage.addLayout(row_storage_node)
+
+        self.tbl_storage_definitions = QTableWidget(0, 4)
+        self.tbl_storage_definitions.setHorizontalHeaderLabels(
+            ["Storage node", "Curve", "Points", "Maximum area [m²]"])
+        self.tbl_storage_definitions.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.tbl_storage_definitions.setMinimumHeight(105)
+        self.tbl_storage_definitions.doubleClicked.connect(self.load_selected_storage_definition)
+        l_storage.addWidget(QLabel('Configured storage nodes'))
+        l_storage.addWidget(self.tbl_storage_definitions)
+
+        row_storage_manage = QHBoxLayout()
+        self.btn_storage_save = QPushButton('Add / update storage')
+        self.btn_storage_save.clicked.connect(self.save_storage_definition)
+        row_storage_manage.addWidget(self.btn_storage_save)
+        self.btn_storage_load = QPushButton('Edit selected storage')
+        self.btn_storage_load.clicked.connect(self.load_selected_storage_definition)
+        row_storage_manage.addWidget(self.btn_storage_load)
+        self.btn_storage_remove = QPushButton('Remove selected storage')
+        self.btn_storage_remove.clicked.connect(self.remove_selected_storage_definition)
+        row_storage_manage.addWidget(self.btn_storage_remove)
+        self.btn_storage_new = QPushButton('New storage')
+        self.btn_storage_new.clicked.connect(self.clear_storage_editor)
+        row_storage_manage.addWidget(self.btn_storage_new)
+        l_storage.addLayout(row_storage_manage)
 
         self.tbl_storage_curve = QTableWidget(0, 2)
         self.tbl_storage_curve.setHorizontalHeaderLabels(["Depth [m]", "Area [m²]"])
@@ -2657,13 +3778,11 @@ class SewerSWMMBuilderDialog(QDialog):
         l_storage.addLayout(row_storage_buttons)
 
         note_storage_curve = QLabel(
-            "Storage curve editor: inserisci coppie Depth/Area. "
+            "Storage curve editor: enter depth and area pairs. "
             'The curve must contain at least two points; starting from depth = 0 is recommended.'
         )
         note_storage_curve.setWordWrap(True)
         l_storage.addWidget(note_storage_curve)
-        l_out.addWidget(box_storage)
-        self.make_group_collapsible(box_storage, checked=False)
 
         box_orifice = QGroupBox("Orifice link")
         l_orifice = QVBoxLayout(box_orifice)
@@ -2729,6 +3848,22 @@ class SewerSWMMBuilderDialog(QDialog):
         row_orifice_coeff.addWidget(self.spn_orifice_coeff)
         l_orifice.addLayout(row_orifice_coeff)
 
+        row_orifice_flow = QHBoxLayout()
+        row_orifice_flow.addWidget(QLabel("Max outlet flow [l/s] (0 = manual diameter):"))
+        self.spn_orifice_qmax = QDoubleSpinBox()
+        self.spn_orifice_qmax.setRange(0.0, 1000000.0)
+        self.spn_orifice_qmax.setDecimals(3)
+        self.spn_orifice_qmax.setValue(0.0)
+        row_orifice_flow.addWidget(self.spn_orifice_qmax)
+        l_orifice.addLayout(row_orifice_flow)
+        note_orifice_flow = QLabel(
+            "For detention storage outlets, enter the maximum admissible flow. The entered diameter is used as the initial value; "
+            "after each simulation the plugin reads the peak flow obtained with the timestep-varying head in the upstream storage, "
+            "updates the circular diameter and reruns SWMM until the flow constraint converges. Cd remains fixed."
+        )
+        note_orifice_flow.setWordWrap(True)
+        l_orifice.addWidget(note_orifice_flow)
+
         note_rules = QLabel(
             "Optional control rules: write complete SWMM rules, for example "
             "RULE R1 / IF NODE N1 DEPTH > 1.00 / THEN ORIFICE O1 SETTING = 0.50."
@@ -2757,13 +3892,14 @@ class SewerSWMMBuilderDialog(QDialog):
         row_orifice_buttons.addWidget(self.btn_remove_orifice)
         l_orifice.addLayout(row_orifice_buttons)
 
-        self.tbl_orifices = QTableWidget(0, 9)
-        self.tbl_orifices.setHorizontalHeaderLabels(["Orifice ID", "From", "To", "Type", "Shape", "Offset", "Height", "Width", "Source"])
+        self.tbl_orifices = QTableWidget(0, 11)
+        self.tbl_orifices.setHorizontalHeaderLabels([
+            "Orifice ID", "From", "To", "Type", "Shape", "Offset", "Height / diameter", "Width", "Source",
+            "Qmax [l/s]", "Cd"
+        ])
         self.tbl_orifices.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.tbl_orifices.setMinimumHeight(110)
         l_orifice.addWidget(self.tbl_orifices)
-        l_out.addWidget(box_orifice)
-        self.make_group_collapsible(box_orifice, checked=False)
 
         box_weirs = QGroupBox("Weir links")
         l_weirs = QVBoxLayout(box_weirs)
@@ -2867,14 +4003,12 @@ class SewerSWMMBuilderDialog(QDialog):
         self.tbl_weirs.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.tbl_weirs.setMinimumHeight(110)
         l_weirs.addWidget(self.tbl_weirs)
-        l_out.addWidget(box_weirs)
-        self.make_group_collapsible(box_weirs, checked=False)
 
         box_pumps = QGroupBox("Pump links")
         l_pumps = QVBoxLayout(box_pumps)
         note_pumps = QLabel(
             'You can convert an existing conduit into a pump or draw a new pump between two existing nodes. '
-            "Pumps will be written to [PUMPS] and the curve to [CURVES]."
+            "Each pump stores its own independent curve and writes it to [CURVES]."
         )
         note_pumps.setWordWrap(True)
         l_pumps.addWidget(note_pumps)
@@ -2927,11 +4061,24 @@ class SewerSWMMBuilderDialog(QDialog):
         row_pump_buttons.addWidget(self.btn_remove_pump)
         l_pumps.addLayout(row_pump_buttons)
 
-        self.tbl_pumps = QTableWidget(0, 9)
-        self.tbl_pumps.setHorizontalHeaderLabels(["Pump ID", "From", "To", "Curve", "Type", "Startup", "Shutoff", "Status", "Source"])
+        self.tbl_pumps = QTableWidget(0, 10)
+        self.tbl_pumps.setHorizontalHeaderLabels(["Pump ID", "From", "To", "Curve", "Type", "Points", "Startup", "Shutoff", "Status", "Source"])
         self.tbl_pumps.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.tbl_pumps.setMinimumHeight(120)
+        self.tbl_pumps.doubleClicked.connect(self.load_selected_pump_definition)
         l_pumps.addWidget(self.tbl_pumps)
+
+        row_pump_edit_buttons = QHBoxLayout()
+        self.btn_load_pump = QPushButton('Edit selected pump and curve')
+        self.btn_load_pump.clicked.connect(self.load_selected_pump_definition)
+        row_pump_edit_buttons.addWidget(self.btn_load_pump)
+        self.btn_update_pump = QPushButton('Update selected pump')
+        self.btn_update_pump.clicked.connect(self.update_selected_pump_definition)
+        row_pump_edit_buttons.addWidget(self.btn_update_pump)
+        self.btn_new_pump_settings = QPushButton('New pump settings')
+        self.btn_new_pump_settings.clicked.connect(self.clear_pump_editor)
+        row_pump_edit_buttons.addWidget(self.btn_new_pump_settings)
+        l_pumps.addLayout(row_pump_edit_buttons)
 
         self.lbl_pump_curve_note = QLabel(
             'Pump curve editor: choose the curve type. The plugin enables only the columns required by SWMM '
@@ -2961,7 +4108,7 @@ class SewerSWMMBuilderDialog(QDialog):
 
         note_pump_rules = QLabel(
             "Optional pump control rules: you can define ON/OFF logic based on water level changes, "
-            "ad esempio IF NODE S1 DEPTH > 1.20 THEN PUMP P1 STATUS = ON."
+            "for example, IF NODE S1 DEPTH > 1.20 THEN PUMP P1 STATUS = ON."
         )
         note_pump_rules.setWordWrap(True)
         l_pumps.addWidget(note_pump_rules)
@@ -2974,59 +4121,459 @@ class SewerSWMMBuilderDialog(QDialog):
         )
         self.txt_pump_control_rules.setMinimumHeight(100)
         l_pumps.addWidget(self.txt_pump_control_rules)
-        l_out.addWidget(box_pumps)
-        self.make_group_collapsible(box_pumps, checked=False)
-
-        row_out_note = QHBoxLayout()
-        row_out_note.addWidget(QLabel('Output folder set in tab 1:'))
-        self.lbl_outdir_ref = QLabel(self.txt_outdir.text())
-        self.lbl_outdir_ref.setWordWrap(True)
-        self.txt_outdir.textChanged.connect(self.lbl_outdir_ref.setText)
-        row_out_note.addWidget(self.lbl_outdir_ref)
-        l_out.addLayout(row_out_note)
-
-        note_py = QLabel(
-            "The simulation is run using the internal QGIS Python environment. "
-            'swmm-toolkit must be installed in the QGIS Python environment.'
+        self.btn_manual_additions = QPushButton('Manual additions…')
+        self.btn_manual_additions.setToolTip(
+            'Open the editors for nodes, outfalls, conduits and special SWMM elements.'
         )
-        note_py.setWordWrap(True)
-        l_out.addWidget(note_py)
+        self.btn_manual_additions.clicked.connect(self._open_manual_additions)
 
-        self.chk_run = QCheckBox('Run SWMM simulation after INP creation')
-        self.chk_run.setChecked(True)
-        l_out.addWidget(self.chk_run)
+        self.manual_additions_dialog = QDialog(self)
+        self.manual_additions_dialog.setWindowTitle('Manual SWMM additions')
+        self.manual_additions_dialog.setModal(False)
+        self.manual_additions_dialog.resize(950, 620)
+        self.finished.connect(self.manual_additions_dialog.close)
+        manual_dialog_layout = QVBoxLayout(self.manual_additions_dialog)
+        manual_body = QHBoxLayout()
+        manual_body.setSpacing(10)
 
-        self.chk_load_results = QCheckBox('Load maximum results into the QGIS project')
-        self.chk_load_results.setChecked(True)
-        l_out.addWidget(self.chk_load_results)
-        self.btn_prepare_inputs = QPushButton('Prepare SWMM input: merge manholes and conduits')
-        self.btn_prepare_inputs.setToolTip('Opens a dialog to merge all manhole_calculated and pipe_calculated layers into two consolidated files to be used for SWMM model generation.')
+        self.lst_manual_additions = QListWidget()
+        self.lst_manual_additions.setFixedWidth(180)
+        self.lst_manual_additions.setIconSize(QSize(28, 28))
+        self.lst_manual_additions.setSpacing(3)
+        self.lst_manual_additions.setStyleSheet(
+            'QListWidget { border: 1px solid #b8c4d0; border-radius: 6px; padding: 4px; background: #f7f9fb; }'
+            'QListWidget::item { min-height: 40px; padding: 4px; border-radius: 4px; }'
+            'QListWidget::item:selected { background: #2f80c9; color: white; }'
+        )
+        self.stack_manual_additions = QStackedWidget()
+
+        manual_pages = [
+            ('Nodes', 'node.svg', box_extra_nodes),
+            ('Outfalls', 'outfall.svg', box_extra_outfalls),
+            ('Conduits', 'conduit.svg', box_extra_conduits),
+            ('Storage', 'storage.svg', box_storage),
+            ('Pumps', 'pump.svg', box_pumps),
+            ('Orifices', 'orifice.svg', box_orifice),
+            ('Weirs', 'weir.svg', box_weirs),
+        ]
+        for title, icon_file, page in manual_pages:
+            icon_path = os.path.join(self.plugin_dir, 'icons', icon_file)
+            item = QListWidgetItem(QIcon(icon_path), title)
+            item.setToolTip(f'Open the {title.lower()} editor')
+            self.lst_manual_additions.addItem(item)
+            editor_scroll = QScrollArea()
+            editor_scroll.setWidgetResizable(True)
+            editor_scroll.setWidget(page)
+            self.stack_manual_additions.addWidget(editor_scroll)
+        self.lst_manual_additions.currentRowChanged.connect(self.stack_manual_additions.setCurrentIndex)
+        self.lst_manual_additions.setCurrentRow(0)
+
+        manual_body.addWidget(self.lst_manual_additions, 0)
+        manual_body.addWidget(self.stack_manual_additions, 1)
+        manual_dialog_layout.addLayout(manual_body, 1)
+        apply_note = QLabel("Add or update the element in its editor, then use Apply to save a revision.")
+        apply_note.setWordWrap(True)
+        manual_dialog_layout.addWidget(apply_note)
+        revision_row = QHBoxLayout()
+        revision_row.addWidget(QLabel("Active revision"))
+        self.lbl_active_revision = QLabel("Baseline")
+        self.lbl_active_revision.setWordWrap(True)
+        revision_row.addWidget(self.lbl_active_revision, 1)
+        restore = QPushButton("Restore revision…")
+        restore.clicked.connect(self._choose_revision)
+        revision_row.addWidget(restore)
+        manual_dialog_layout.addLayout(revision_row)
+        manual_buttons = QDialogButtonBox(QDialogButtonBox.Apply | QDialogButtonBox.Cancel | QDialogButtonBox.Close)
+        manual_buttons.button(QDialogButtonBox.Apply).clicked.connect(self._apply_revision)
+        manual_buttons.button(QDialogButtonBox.Cancel).clicked.connect(self._discard_additions)
+        manual_buttons.button(QDialogButtonBox.Close).clicked.connect(self.manual_additions_dialog.close)
+        manual_dialog_layout.addWidget(manual_buttons)
+        # Pending state is based on configured elements, including table edits.
+        for name in self._addition_tables + self._definition_tables:
+            model = getattr(self, name).model()
+            for signal in (model.dataChanged, model.rowsInserted, model.rowsRemoved, model.modelReset):
+                signal.connect(self._queue_revision_status)
+        for name in self._rule_fields:
+            getattr(self, name).textChanged.connect(self._queue_revision_status)
+
+        network_actions = QHBoxLayout()
+        self.btn_prepare_inputs = QPushButton("Prepare SWMM input…")
         self.btn_prepare_inputs.clicked.connect(self.prepare_swmm_inputs_dialog)
-        tab_output.addWidget(self.btn_prepare_inputs)
-
-        # After preparing the merged files, the user selects the actual layers
-        # to be used for INP model generation. This group remains above the
-        # generation button to keep the workflow clear: prepare -> select inputs -> generate.
+        network_actions.addWidget(self.btn_prepare_inputs)
+        network_actions.addWidget(self.btn_manual_additions)
+        refresh = QPushButton("Refresh layers")
+        refresh.clicked.connect(self.refresh_layers)
+        network_actions.addWidget(refresh)
+        network_actions.addStretch()
+        l_layers.addLayout(network_actions)
+        self.lbl_network_revision = QLabel("Active revision: Baseline")
+        self.lbl_network_revision.setWordWrap(True)
+        l_layers.addWidget(self.lbl_network_revision)
         tab_output.addWidget(box_layers)
+
+        simulation_actions = QHBoxLayout()
+        self.btn_generate = QPushButton("Run SWMM")
+        self.btn_generate.setDefault(True)
+        self.btn_generate.setStyleSheet(
+            "QPushButton { background: #1765a8; color: white; font-weight: bold; padding: 5px 13px; border-radius: 3px; }"
+            "QPushButton:hover { background: #124f85; }"
+            "QPushButton:focus { border: 1px solid #0b2940; }"
+        )
+        self.btn_generate.clicked.connect(self.generate_model)
+        simulation_actions.addWidget(self.btn_generate)
+        more = QPushButton("More actions")
+        self.run_more_menu = QMenu(more)
+        duplicate = self.run_more_menu.addAction("Duplicate scenario…")
+        duplicate.triggered.connect(self._duplicate_scenario)
+        self.action_export_inp = self.run_more_menu.addAction("Export INP only…")
+        self.action_export_inp.triggered.connect(lambda: self.generate_model(run_simulation=False))
+        self.btn_optimize = self.run_more_menu.addAction("Load results and optimize network…")
+        self.btn_optimize.triggered.connect(self.optimize_existing_model)
+        self.run_more_menu.addSeparator()
+        self.chk_load_results = self.run_more_menu.addAction("Load maximum results into QGIS")
+        self.chk_load_results.setCheckable(True)
+        self.chk_load_results.setChecked(True)
+        more.setMenu(self.run_more_menu)
+        simulation_actions.addWidget(more)
+        simulation_actions.addStretch()
+        l_out.addLayout(simulation_actions)
         tab_output.addWidget(box_out)
 
-        row_btn = QHBoxLayout()
-        self.btn_generate = QPushButton("Generate SWMM model")
-        self.btn_generate.clicked.connect(self.generate_model)
-        row_btn.addWidget(self.btn_generate)
-        self.btn_close = QPushButton('Close')
-        self.btn_close.clicked.connect(self.close)
-        row_btn.addWidget(self.btn_close)
-        tab_output.addLayout(row_btn)
+        box_results = QGroupBox("Results")
+        results = QVBoxLayout(box_results)
+        self.cmb_simulation_results = QComboBox()
+        self.cmb_simulation_results.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_simulation_results.setMinimumContentsLength(24)
+        self.cmb_simulation_results.currentIndexChanged.connect(self._update_result_actions)
+        results.addWidget(self.cmb_simulation_results)
 
+        result_actions = QHBoxLayout()
+        self.btn_temporal_map = QPushButton("Open temporal map")
+        self.btn_temporal_map.clicked.connect(self.open_temporal_swmm_map)
+        result_actions.addWidget(self.btn_temporal_map)
+        self.btn_result_folder = QPushButton("Open results folder")
+        self.btn_result_folder.clicked.connect(self._open_results_folder)
+        result_actions.addWidget(self.btn_result_folder)
+        self.btn_show_run_log = QPushButton("Show log")
+        self.btn_show_run_log.setCheckable(True)
+        self.btn_show_run_log.toggled.connect(self._toggle_run_log)
+        result_actions.addWidget(self.btn_show_run_log)
+        result_actions.addStretch()
+        results.addLayout(result_actions)
         self.log = QTextEdit()
         self.log.setReadOnly(True)
-        self.log.setMinimumHeight(230)
-        tab_output.addWidget(self.log)
+        self.log.setMinimumHeight(150)
+        self.log.hide()
+        results.addWidget(self.log)
+        tab_output.addWidget(box_results)
         tab_output.addStretch(1)
+
+        self.cmb_main_outfall_mode.currentTextChanged.connect(self._update_simulation_summary)
+        self.txt_outfall_fixed_stage.textChanged.connect(self._update_simulation_summary)
+        self.cmb_rain_type.currentTextChanged.connect(self._update_simulation_summary)
+        self.cmb_pervious_runoff.currentTextChanged.connect(self._update_simulation_summary)
+        self.spn_duration.valueChanged.connect(self._update_simulation_summary)
+        self.spn_post_rain_hours.valueChanged.connect(self._update_simulation_summary)
+        self.tabs.currentChanged.connect(lambda index: self._refresh_simulation_results() if index == 3 else None)
+        self.txt_outdir.textChanged.connect(self._change_results_folder)
+        self._update_simulation_summary()
+        self._refresh_simulation_results()
+
+    def _default_scenario_name(self):
+        if self.cmb_main_outfall_mode.currentText() == "FREE":
+            return "Outfall FREE"
+        stage = _to_float(self.txt_outfall_fixed_stage.text(), None)
+        return f"Outfall FIXED {stage:g} m" if stage is not None and math.isfinite(stage) else "Outfall FIXED"
+
+    def _update_simulation_summary(self, *_args):
+        fixed = self.cmb_main_outfall_mode.currentText() == "FIXED"
+        self.lbl_downstream_level.setVisible(fixed)
+        self.txt_outfall_fixed_stage.setVisible(fixed)
+        self.txt_simulation_name.setPlaceholderText(self._default_scenario_name())
+        self.lbl_simulation_summary.setText(
+            f"{self.cmb_rain_type.currentText()} · {self.spn_duration.value():g} min · "
+            f"{self.cmb_pervious_runoff.currentText()} · +{self.spn_post_rain_hours.value():g} h after rainfall"
+        )
+
+    def _toggle_run_log(self, visible):
+        self.log.setVisible(visible)
+        self.btn_show_run_log.setText("Hide log" if visible else "Show log")
+
+    def _show_run_error(self):
+        self.btn_show_run_log.setChecked(True)
+        if self.tabs.currentIndex() == 3:
+            self.tabs.widget(3).ensureWidgetVisible(self.log)
+
+    def _change_results_folder(self):
+        self.optimized_result = None
+        self._set_temporal_source()
+        self._refresh_simulation_results()
+
+    def _refresh_simulation_results(self, preferred=None):
+        combo = self.cmb_simulation_results
+        previous = combo.currentData()
+        previous_path = previous[0] if previous else None
+        root = self.txt_outdir.text().strip()
+        records = saved_archives(root, "Simulations", "simulation.json") if root else []
+        records.sort(key=lambda pair: pair[1].get("completed_at") or pair[0].name[:17], reverse=True)
+        if self.optimized_result is not None:
+            records.insert(0, self.optimized_result)
+        combo.blockSignals(True)
+        combo.clear()
+        selected = 0
+        for folder, record in records:
+            if not all((folder / record.get(kind, "")).is_file() for kind in ("inp", "out")):
+                continue
+            label = record["name"]
+            if re.match(r"^\d{4}-\d{2}-\d{2}_\d{6}__", folder.name):
+                stamp = datetime.datetime.strptime(folder.name[:17], "%Y-%m-%d_%H%M%S")
+                label += f" · {stamp:%Y-%m-%d %H:%M:%S}"
+            combo.addItem(label, (folder, record))
+            if folder == (preferred or previous_path):
+                selected = combo.count() - 1
+        if combo.count() == 0:
+            combo.addItem("No completed simulations", None)
+        combo.setCurrentIndex(selected)
+        combo.blockSignals(False)
+        self._update_result_actions()
+
+    def _update_result_actions(self, *_args):
+        available = self.cmb_simulation_results.currentData() is not None or self.temporal_source is not None
+        self.btn_temporal_map.setEnabled(available)
+        self.btn_result_folder.setEnabled(available)
 
     def log_msg(self, msg):
         self.log.append(str(msg))
+
+    _addition_tables = ("tbl_extra_nodes", "tbl_extra_outfalls", "tbl_extra_links", "tbl_conduit_shape_overrides")
+    _rule_fields = ("txt_control_rules", "txt_weir_control_rules", "txt_pump_control_rules")
+    _definition_tables = ("tbl_storage_definitions", "tbl_orifices", "tbl_weirs", "tbl_pumps")
+    _addition_lists = ("storage_definitions", "orifice_definitions", "weir_definitions",
+                       "pump_definitions", "manual_link_definitions")
+    _scenario_numbers = ("spn_duration", "spn_rain_step", "spn_post_rain_hours", "spn_ch_a",
+                         "spn_ch_b", "spn_ch_n", "spn_ch_r", "spn_imperv", "spn_slope",
+                         "spn_coeff_roofs", "spn_coeff_roads", "spn_curve_number",
+                         "spn_cn_drying_days", "spn_roughness")
+    _scenario_modes = ("cmb_rain_type", "cmb_pervious_runoff", "cmb_imperv_mode")
+    _scenario_layers = ("cmb_condotte", "cmb_nodi", "cmb_dtm", "cmb_basin_layer",
+                        "cmb_imperv_roofs", "cmb_imperv_roads")
+
+    def _capture_additions(self):
+        tables = {}
+        for name in self._addition_tables + ("tbl_orifices",):
+            widget = getattr(self, name)
+            tables[name] = [[widget.item(row, col).text() if widget.item(row, col) else None
+                             for col in range(widget.columnCount())] for row in range(widget.rowCount())]
+            if name == "tbl_extra_outfalls":
+                for row in tables[name]:
+                    if row[-1] is None:
+                        row.pop()
+        # Normalize tuples and detach the saved state from mutable editor lists.
+        definitions = json.loads(json.dumps({name: getattr(self, name) for name in self._addition_lists}))
+        return {"tables": tables, "definitions": definitions,
+                "rules": {name: getattr(self, name).toPlainText() for name in self._rule_fields}}
+
+    def _restore_additions(self, state):
+        for name in self._addition_lists:
+            setattr(self, name, json.loads(json.dumps(state["definitions"][name])))
+        for name in self._addition_tables:
+            widget = getattr(self, name)
+            widget.blockSignals(True)
+            try:
+                rows = state["tables"][name]
+                widget.setRowCount(0)
+                widget.setRowCount(len(rows))
+                for row, values in enumerate(rows):
+                    for col, value in enumerate(values):
+                        if value is not None:
+                            widget.setItem(row, col, QTableWidgetItem(value))
+            finally:
+                widget.blockSignals(False)
+        for name in self._rule_fields:
+            getattr(self, name).setPlainText(state["rules"][name])
+        for row in range(self.tbl_extra_outfalls.rowCount()):
+            self._lock_outfall_source(row)
+        self.txt_orifice_link.clear()
+        self.txt_weir_link.clear()
+        self.clear_storage_editor()
+        self.clear_pump_editor()
+        self._refresh_storage_definitions_table()
+        self._refresh_orifice_table()
+        self._refresh_weir_table()
+        self._refresh_pump_table()
+        self._refresh_additional_previews()
+        self._update_revision_status()
+
+    def _queue_revision_status(self, *_args):
+        QTimer.singleShot(0, self._update_revision_status)
+
+    def _update_revision_status(self):
+        if hasattr(self, "applied_additions"):
+            label = self.active_revision.name if self.active_revision else "Baseline"
+            if self._capture_additions() != self.applied_additions:
+                label += " · Unapplied changes"
+            self.lbl_active_revision.setText(label)
+            self.lbl_network_revision.setText("Active revision: " + label)
+
+    def _save_revision(self):
+        state = self._capture_additions()
+        if state == self.applied_additions and self.active_revision:
+            return
+        root = self.txt_outdir.text().strip()
+        if not root:
+            raise ValueError("Select an output folder first.")
+        changes = []
+        for section in ("tables", "definitions"):
+            for key, value in state[section].items():
+                if value != self.applied_additions[section][key]:
+                    changes.append(key.removeprefix("tbl_").replace("_", " "))
+        if state["rules"] != self.applied_additions["rules"]:
+            changes.append("control rules")
+        if not changes:
+            return
+        # Existing element editors validate their parameters when adding or updating.
+        for rows in state["tables"].values():
+            ids = [str(row[0] or "").strip().casefold() for row in rows]
+            if any(not key for key in ids) or len(ids) != len(set(ids)):
+                raise ValueError("Each manual table must have unique, non-empty element IDs.")
+        if state["tables"]["tbl_orifices"] != self.applied_additions["tables"]["tbl_orifices"]:
+            original = self.orifice_definitions
+            self.orifice_definitions = json.loads(json.dumps(original))
+            try:
+                self._sync_orifice_table_into_definitions()
+                state = self._capture_additions()
+            except Exception as error:
+                self.orifice_definitions = original
+                raise ValueError(str(error)) from error
+        parent = str(self.active_revision.resolve()) if self.active_revision else None
+        folder = new_archive(root, "Revisions", changes[0])
+        write_manifest(folder, "revision.json", {"schema": 1, "name": ", ".join(changes),
+                       "parent": parent, "changes": changes, "additions": state, "settings": self._scenario_settings()})
+        self.active_revision = folder
+        self.applied_additions = state
+        self._restore_additions(state)
+        self.log_msg(f"Revision saved: {folder}")
+
+    def _apply_revision(self):
+        try:
+            self._save_revision()
+        except (ValueError, OSError) as error:
+            QMessageBox.warning(self, "Apply revision", str(error))
+
+    def _discard_additions(self):
+        self._restore_additions(self.applied_additions)
+        self.manual_additions_dialog.close()
+
+    def _confirm_additions(self):
+        if self._capture_additions() == self.applied_additions:
+            return True
+        dialog = QMessageBox(QMessageBox.Question, "Unapplied changes",
+                             "Choose how to handle the changes to manual additions.", parent=self)
+        apply_button = dialog.addButton("Apply and run", QMessageBox.AcceptRole)
+        discard = dialog.addButton("Discard changes and run", QMessageBox.DestructiveRole)
+        dialog.addButton(QMessageBox.Cancel)
+        dialog.exec_()
+        if dialog.clickedButton() is apply_button:
+            self._save_revision()
+            return True
+        if dialog.clickedButton() is discard:
+            self._discard_additions()
+            return True
+        return False
+
+    def _choose_saved_archive(self, collection, manifest, title):
+        root = self.txt_outdir.text().strip()
+        records = saved_archives(root, collection, manifest) if root else []
+        if not records:
+            QMessageBox.information(self, title, f"No saved {collection.lower()} in the output folder.")
+            return None
+        options = [f"{record['name']} · {folder.name}" for folder, record in records]
+        choice, accepted = QInputDialog.getItem(self, title, "Saved configuration", options, 0, False)
+        return records[options.index(choice)] if accepted else None
+
+    def _choose_revision(self):
+        choice = self._choose_saved_archive("Revisions", "revision.json", "Restore revision")
+        if choice is None:
+            return
+        if self._capture_additions() != self.applied_additions:
+            if QMessageBox.question(self, "Restore revision", "Discard unapplied changes?",
+                                    QMessageBox.Yes | QMessageBox.Cancel) != QMessageBox.Yes:
+                return
+        folder, record = choice
+        self.active_revision = folder
+        self.applied_additions = record["additions"]
+        self._restore_additions(self.applied_additions)
+
+    def _scenario_settings(self):
+        settings = {key: getattr(self, key).value() for key in self._scenario_numbers}
+        settings.update({key: getattr(self, key).currentIndex() for key in self._scenario_modes})
+        settings.update({key: getattr(self, key).currentData() for key in self._scenario_layers})
+        cn_layer = self.cmb_cn_layer.currentLayer()
+        settings.update(outfall=self.txt_outfall.text(), stage_mode=self.cmb_main_outfall_mode.currentText(),
+                        stage=self.txt_outfall_fixed_stage.text(), slope_dtm=self.chk_slope_dtm.isChecked(),
+                        cn_layer=cn_layer.id() if cn_layer else None, cn_field=self.cmb_cn_field.currentField(),
+                        basin_wkt=self.basin_geom.asWkt() if self.basin_geom else None,
+                        basin_crs=self.basin_crs.toWkt() if self.basin_crs else None)
+        return settings
+
+    def _duplicate_scenario(self):
+        choice = self._choose_saved_archive("Simulations", "simulation.json", "Duplicate scenario")
+        if choice is None:
+            return
+        _folder, record = choice
+        if self._capture_additions() != self.applied_additions:
+            if QMessageBox.question(self, "Duplicate scenario", "Discard unapplied changes?",
+                                    QMessageBox.Yes | QMessageBox.Cancel) != QMessageBox.Yes:
+                return
+        settings = record["settings"]
+        missing = []
+        for key in self._scenario_layers:
+            layer_id = settings.get(key)
+            combo = getattr(self, key)
+            index = combo.findData(layer_id)
+            combo.setCurrentIndex(index)
+            if layer_id and index < 0:
+                missing.append(key.removeprefix("cmb_"))
+        for key in self._scenario_numbers:
+            getattr(self, key).setValue(settings[key])
+        for key in self._scenario_modes:
+            getattr(self, key).setCurrentIndex(settings[key])
+        self.txt_simulation_name.clear()
+        self.txt_outfall.setText(settings["outfall"])
+        self.cmb_main_outfall_mode.setCurrentText(settings["stage_mode"])
+        self.txt_outfall_fixed_stage.setText(settings["stage"])
+        self.chk_slope_dtm.setChecked(settings["slope_dtm"])
+        project = QgsProject.instance()
+        cn_layer = project.mapLayer(settings["cn_layer"]) if settings["cn_layer"] else None
+        self.cmb_cn_layer.setLayer(cn_layer)
+        self.cmb_cn_field.setField(settings["cn_field"])
+        if settings["cn_layer"] and not cn_layer:
+            missing.append("CN layer")
+        self.basin_geom = QgsGeometry.fromWkt(settings["basin_wkt"]) if settings["basin_wkt"] else None
+        self.basin_crs = None
+        if settings["basin_crs"]:
+            self.basin_crs = QgsCoordinateReferenceSystem()
+            self.basin_crs.createFromWkt(settings["basin_crs"])
+        self._update_basin_source_label()
+        self.active_revision = Path(record["revision"]) if record["revision"] else None
+        self.applied_additions = record["additions"]
+        self._restore_additions(self.applied_additions)
+        if missing:
+            QMessageBox.warning(self, "Duplicate scenario", "Reselect missing layers: " + ", ".join(missing))
+
+    def _open_results_folder(self):
+        selected = self.cmb_simulation_results.currentData()
+        folder = selected[0] if selected else Path(self.temporal_source[1]).parent if self.temporal_source else None
+        if folder is None or not folder.is_dir():
+            self._refresh_simulation_results()
+            QMessageBox.warning(self, "Open results folder", "The selected results folder no longer exists.")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder.resolve())))
+
+    def _open_manual_additions(self):
+        self.manual_additions_dialog.showNormal()
+        self.manual_additions_dialog.raise_()
+        self.manual_additions_dialog.activateWindow()
 
     def _set_layout_visible(self, layout, visible):
         if layout is None:
@@ -3081,19 +4628,75 @@ class SewerSWMMBuilderDialog(QDialog):
             table.setItem(row, col, QTableWidgetItem(str(val)))
         return row
 
+    def _is_existing_outfall(self, row):
+        return self._table_text(self.tbl_extra_outfalls, row, 6) == "Existing node"
+
+    def _lock_outfall_source(self, row):
+        table = self.tbl_extra_outfalls
+        columns = (0, 1, 4, 5, 6) if self._is_existing_outfall(row) else (6,)
+        for col in columns:
+            item = table.item(row, col)
+            if item is not None:
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+
+    def add_or_update_existing_outfall(self):
+        try:
+            layer = self.get_layer(self.cmb_nodi)
+            requested = self.txt_existing_outfall_node.text().strip()
+            if layer is None or not requested:
+                raise ValueError("Select the SWMM node layer and enter an existing node ID.")
+            matches = []
+            for feature in layer.getFeatures():
+                node_id = str(self.attr(feature, ["node_id", "NODE_ID", "id", "Id", "ID", "nome", "Name"], f"N{feature.id()}"))
+                if node_id.casefold() == requested.casefold():
+                    matches.append((node_id, feature))
+            if len(matches) != 1:
+                raise ValueError(f"Node ID '{requested}' must identify exactly one node in the selected layer.")
+            node_id, feature = matches[0]
+            geom = feature.geometry()
+            if geom.isEmpty() or geom.isMultipart():
+                raise ValueError(f"Node '{node_id}' must have a single point geometry.")
+            point = geom.asPoint()
+            ground = self.attr_float(feature, ["elevaz", "quota_terr", "Quota_T", "ground_elevation", "ELEVATION", "q_terr"], 0.0)
+            invert = self.attr_float(feature, ["q_scorr", "quota_fondo", "invert", "invert_elevation", "q_fondo"], ground - 2)
+            stage_text = self.txt_existing_outfall_stage.text().strip()
+            if stage_text:
+                stage = _to_float(stage_text, None)
+                if stage is None or not math.isfinite(stage):
+                    raise ValueError("Enter a finite fixed stage or leave the field blank for FREE.")
+            table = self.tbl_extra_outfalls
+            row = next((i for i in range(table.rowCount())
+                        if self._table_text(table, i, 0).casefold() == node_id.casefold()), None)
+            if row is not None and not self._is_existing_outfall(row):
+                raise ValueError(f"A manually created outfall already uses ID '{node_id}'.")
+            values = [node_id, f"{invert:.6f}", stage_text, "YES" if self.chk_existing_outfall_gated.isChecked() else "NO",
+                      f"{point.x():.6f}", f"{point.y():.6f}", "Existing node"]
+            if row is None:
+                row = self._set_table_row_values(table, values)
+            else:
+                for col, value in enumerate(values):
+                    table.setItem(row, col, QTableWidgetItem(value))
+            self._lock_outfall_source(row)
+            table.selectRow(row)
+            self._refresh_additional_previews()
+        except (ValueError, TypeError) as error:
+            QMessageBox.warning(self.manual_additions_dialog, "Add / update outfall", str(error))
+
     def add_extra_node_row(self, kind="node", point=None):
         if kind == "outfall":
             table = self.tbl_extra_outfalls
             node_id = self._next_id_from_table(table, "OUT_")
             x = point.x() if point else 0.0
             y = point.y() if point else 0.0
-            self._set_table_row_values(table, [node_id, "0.000", "", "NO", f"{x:.3f}", f"{y:.3f}"])
+            row = self._set_table_row_values(table, [node_id, "0.000", "", "NO", f"{x:.3f}", f"{y:.3f}", "New node"])
+            self._lock_outfall_source(row)
         else:
             table = self.tbl_extra_nodes
             node_id = self._next_id_from_table(table, "J_")
             x = point.x() if point else 0.0
             y = point.y() if point else 0.0
             self._set_table_row_values(table, [node_id, "0.000", "-2.000", "2.000", f"{x:.3f}", f"{y:.3f}"])
+        self._refresh_additional_previews()
 
     def remove_selected_extra_row(self, table):
         if table is None:
@@ -3103,6 +4706,7 @@ class SewerSWMMBuilderDialog(QDialog):
             rows = [table.currentRow()]
         for row in rows:
             table.removeRow(row)
+        self._refresh_additional_previews()
 
     def start_draw_extra_swmm_node(self, kind="node"):
         try:
@@ -3121,9 +4725,9 @@ class SewerSWMMBuilderDialog(QDialog):
                 label,
             )
             self.canvas.setMapTool(self.extra_node_draw_tool)
-            self.log_msg(f"Strumento {label} manuale attivo: clicca sulla mappa per aggiungere il punto.")
+            self.log_msg(f"Manual {label} tool active: click the map to add the point.")
         except Exception as e:
-            QMessageBox.critical(self, "Aggiunte manuali", str(e))
+            QMessageBox.critical(self, "Manual additions", str(e))
 
     def on_extra_swmm_node_drawn(self, kind, point, crs):
         self.add_extra_node_row(kind=kind, point=point)
@@ -3140,6 +4744,8 @@ class SewerSWMMBuilderDialog(QDialog):
             if table is None:
                 continue
             for r in range(table.rowCount()):
+                if table is self.tbl_extra_outfalls and self._is_existing_outfall(r):
+                    continue
                 try:
                     node_id = table.item(r, 0).text().strip() if table.item(r, 0) else ""
                     if not node_id:
@@ -3155,6 +4761,136 @@ class SewerSWMMBuilderDialog(QDialog):
                     pass
         return items
 
+    def _clear_additional_previews(self):
+        """Remove temporary map previews for the final manual additions."""
+        for item in list(getattr(self, "additional_preview_items", []) or []):
+            try:
+                self.canvas.scene().removeItem(item)
+            except Exception:
+                try:
+                    item.hide()
+                except Exception:
+                    pass
+        self.additional_preview_items = []
+        try:
+            self.canvas.refresh()
+        except Exception:
+            pass
+
+    def _preview_canvas_point(self, x, y, source_crs):
+        point = QgsPointXY(float(x), float(y))
+        canvas_crs = self.canvas.mapSettings().destinationCrs()
+        if source_crs and source_crs.isValid() and canvas_crs.isValid() and source_crs != canvas_crs:
+            point = QgsCoordinateTransform(source_crs, canvas_crs, QgsProject.instance()).transform(point)
+        return QgsPointXY(point)
+
+    def _preview_node_lookup(self):
+        """Return input and manual node coordinates in the input-node CRS."""
+        result = {}
+        node_layer = self.get_layer(self.cmb_nodi) if hasattr(self, "cmb_nodi") else None
+        source_crs = node_layer.crs() if node_layer is not None else self._node_input_crs()
+        if node_layer is not None:
+            for feature in node_layer.getFeatures():
+                try:
+                    node_id = self.attr(feature, ["node_id", "NODE_ID", "id", "Id", "ID", "nome", "Name"])
+                    geom = feature.geometry()
+                    if node_id is None or geom is None or geom.isEmpty():
+                        continue
+                    point = geom.asMultiPoint()[0] if geom.isMultipart() else geom.asPoint()
+                    result[str(node_id)] = (float(point.x()), float(point.y()))
+                except Exception:
+                    continue
+        for item in self._extra_node_snap_items():
+            result[str(item["node_id"])] = (float(item["x"]), float(item["y"]))
+        return result, source_crs
+
+    def _add_point_preview(self, x, y, source_crs, color, icon_type, size=18):
+        try:
+            marker = QgsVertexMarker(self.canvas)
+            marker.setIconType(icon_type)
+            marker.setIconSize(size)
+            marker.setPenWidth(4)
+            marker.setColor(color)
+            marker.setCenter(self._preview_canvas_point(x, y, source_crs))
+            marker.show()
+            self.additional_preview_items.append(marker)
+        except Exception:
+            pass
+
+    def _add_line_preview(self, vertices, source_crs, color, width=4):
+        if not vertices or len(vertices) < 2:
+            return
+        try:
+            rubber = QgsRubberBand(self.canvas, QgsWkbTypes.LineGeometry)
+            rubber.setColor(color)
+            rubber.setWidth(width)
+            for x, y in vertices:
+                rubber.addPoint(self._preview_canvas_point(x, y, source_crs), False)
+            rubber.show()
+            self.additional_preview_items.append(rubber)
+        except Exception:
+            pass
+
+    def _refresh_additional_previews(self):
+        """Rebuild persistent previews from the current window-4 definitions."""
+        if not hasattr(self, "canvas"):
+            return
+        self._clear_additional_previews()
+        try:
+            node_lookup, node_crs = self._preview_node_lookup()
+        except Exception:
+            return
+
+        outfall_ids = {
+            self._table_text(self.tbl_extra_outfalls, row, 0, "")
+            for row in range(self.tbl_extra_outfalls.rowCount())
+        }
+        for item in self._extra_node_snap_items():
+            is_outfall = str(item.get("node_id", "")) in outfall_ids
+            color = QColor(220, 45, 45, 230) if is_outfall else QColor(0, 155, 90, 230)
+            icon = QgsVertexMarker.ICON_BOX if is_outfall else QgsVertexMarker.ICON_CIRCLE
+            self._add_point_preview(item["x"], item["y"], item.get("crs") or node_crs, color, icon, 20)
+
+        for definition in getattr(self, "storage_definitions", ()):
+            point = node_lookup.get(str(definition.get("node_id", "")))
+            if point:
+                self._add_point_preview(
+                    point[0], point[1], node_crs, QColor(235, 185, 0, 235),
+                    QgsVertexMarker.ICON_BOX, 24)
+
+        table = getattr(self, "tbl_extra_links", None)
+        if table is not None:
+            for row in range(table.rowCount()):
+                vertices = []
+                if row < len(self.manual_link_definitions):
+                    vertices = list(self.manual_link_definitions[row].get("vertices") or [])
+                if len(vertices) < 2:
+                    start = node_lookup.get(self._table_text(table, row, 1, ""))
+                    end = node_lookup.get(self._table_text(table, row, 2, ""))
+                    if start and end:
+                        vertices = [start, end]
+                self._add_line_preview(vertices, node_crs, QColor(0, 105, 210, 210), 4)
+
+        special_sets = (
+            (self.pump_definitions, QColor(170, 0, 190, 220)),
+            (self.orifice_definitions, QColor(245, 125, 0, 230)),
+            (self.weir_definitions, QColor(0, 170, 190, 230)),
+        )
+        conduit_layer = self.get_layer(self.cmb_condotte) if hasattr(self, "cmb_condotte") else None
+        for definitions, color in special_sets:
+            for definition in definitions:
+                vertices = list(definition.get("vertices") or [])
+                if len(vertices) < 2:
+                    start = node_lookup.get(str(definition.get("from_node", "")))
+                    end = node_lookup.get(str(definition.get("to_node", "")))
+                    if start and end:
+                        vertices = [start, end]
+                source_crs = (conduit_layer.crs() if
+                              definition.get("source") == "conduit" and conduit_layer is not None
+                              else node_crs)
+                self._add_line_preview(vertices, source_crs, color, 5)
+        self.canvas.refresh()
+
     def _current_extra_link_shape_values(self):
         shape = self.cmb_extra_link_shape.currentText().strip() if hasattr(self, "cmb_extra_link_shape") else "CIRCULAR"
         geom1 = float(self.spn_extra_link_geom1.value()) if hasattr(self, "spn_extra_link_geom1") else 0.300
@@ -3167,6 +4903,7 @@ class SewerSWMMBuilderDialog(QDialog):
         shape, geom1, geom2 = self._current_extra_link_shape_values()
         self.manual_link_definitions.append({"vertices": []})
         self._set_table_row_values(table, [link_id, "", "", shape, f"{geom1:.3f}", f"{geom2:.3f}", f"{self.spn_roughness.value():.5f}", "0.000", "0.000", "1.000", "manual"])
+        self._refresh_additional_previews()
 
     def start_draw_extra_conduit_link(self):
         try:
@@ -3221,6 +4958,7 @@ class SewerSWMMBuilderDialog(QDialog):
                 f"{max(length, 0.1):.3f}",
                 "drawn",
             ])
+            self._refresh_additional_previews()
             try:
                 self.canvas.unsetMapTool(self.manual_link_draw_tool)
             except Exception:
@@ -3240,6 +4978,7 @@ class SewerSWMMBuilderDialog(QDialog):
             table.removeRow(row)
             if 0 <= row < len(self.manual_link_definitions):
                 self.manual_link_definitions.pop(row)
+        self._refresh_additional_previews()
 
     def _table_text(self, table, row, col, default=""):
         if table is None:
@@ -3265,7 +5004,7 @@ class SewerSWMMBuilderDialog(QDialog):
             if not node_id:
                 raise Exception('A manual node/outfall has no ID value.')
             if node_id in used_ids:
-                raise Exception(f"ID nodo/outfall manuale duplicato o già presente nel modello: {node_id}.")
+                raise Exception(f"Duplicate manual node or outfall ID, or ID already used in the model: {node_id}.")
             used_ids.add(node_id)
             f = QgsFeature(nodi_layer.fields())
             f.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(float(x), float(y))))
@@ -3319,18 +5058,25 @@ class SewerSWMMBuilderDialog(QDialog):
                 stage_raw = self._table_text(table, r, 2, "").replace(",", ".")
                 stage = _to_float(stage_raw, None) if stage_raw else None
                 gated = (self._table_text(table, r, 3, "NO") or "NO").upper()
+                if stage_raw and (stage is None or not math.isfinite(stage)):
+                    raise ValueError(f"Outfall '{node_id}': enter a finite fixed stage or leave it blank for FREE.")
                 if gated not in ("YES", "NO"):
                     gated = "NO"
+                if self._is_existing_outfall(r):
+                    if str(node_id) not in nodi or nodi[str(node_id)].get("manual"):
+                        raise ValueError(f"Existing outfall '{node_id}' is missing from the SWMM model. Check the node layer and catchment.")
+                    outfall_defs.append({"node_id": str(node_id), "stage": stage, "gated": gated, "existing": True})
+                    continue
                 x = _to_float(self._table_text(table, r, 4, "").replace(",", "."), None)
                 y = _to_float(self._table_text(table, r, 5, "").replace(",", "."), None)
                 if None in (invert, x, y):
-                    raise Exception(f"Outfall manuale riga {r+1}: compila valori numerici validi.")
+                    raise Exception(f"Manual outfall row {r+1}: enter valid numeric values.")
                 add_node_to_model(str(node_id), x, y, invert, invert, 0.0)
                 outfall_defs.append({"node_id": str(node_id), "stage": stage, "gated": gated})
 
         return outfall_defs
 
-    def export_manual_nodes_outfalls_to_gpkg(self, outdir, crs):
+    def export_manual_nodes_outfalls_to_gpkg(self, outdir, crs, nodi=None):
         """Save manually defined nodes and outfalls to a GeoPackage and load them into QGIS."""
         try:
             if not outdir:
@@ -3396,6 +5142,9 @@ class SewerSWMMBuilderDialog(QDialog):
                     gated = (self._table_text(table, r, 3, "NO") or "NO").upper()
                     x = _to_float(self._table_text(table, r, 4, "").replace(",", "."), None)
                     y = _to_float(self._table_text(table, r, 5, "").replace(",", "."), None)
+                    if self._is_existing_outfall(r) and nodi and node_id in nodi:
+                        n = nodi[node_id]
+                        invert, x, y = n["quota_fondo"], n["x"], n["y"]
                     if None in (invert, x, y):
                         continue
                     add_feat("OUTFALL", node_id, invert, invert, 0.0, stage, gated, x, y)
@@ -3418,7 +5167,7 @@ class SewerSWMMBuilderDialog(QDialog):
             else:
                 err_code = err
             if err_code not in (0, QgsVectorFileWriter.NoError):
-                self.log_msg(f"ATTENZIONE: salvataggio layer nodi/outfall manuali non riuscito. Codice: {err_code}")
+                self.log_msg(f"Warning: could not save the manual node and outfall layer. Code: {err_code}")
                 return None
 
             # Remove any previous copies of the same layer from the legend, then load the updated one.
@@ -3435,13 +5184,13 @@ class SewerSWMMBuilderDialog(QDialog):
             out_layer = QgsVectorLayer(gpkg_path, "nodi_outfall_manuali_swmm", "ogr")
             if out_layer.isValid():
                 QgsProject.instance().addMapLayer(out_layer)
-                self.log_msg(f"Layer nodi/outfall manuali salvato e caricato in mappa: {gpkg_path}")
+                self.log_msg(f"Manual node and outfall layer saved and added to the map: {gpkg_path}")
                 return out_layer
             else:
-                self.log_msg(f"Layer nodi/outfall manuali salvato ma non caricato: {gpkg_path}")
+                self.log_msg(f"Manual node and outfall layer saved, but could not be added to the map: {gpkg_path}")
                 return None
         except Exception as e:
-            self.log_msg(f"ATTENZIONE: errore nel salvataggio del layer nodi/outfall manuali: {e}")
+            self.log_msg(f"Warning: could not save the manual node and outfall layer: {e}")
             return None
 
 
@@ -3510,7 +5259,7 @@ class SewerSWMMBuilderDialog(QDialog):
                 return None
         return None
 
-    def export_added_elements_to_gpkg(self, outdir, crs, nodi, storage_def=None, orifice_defs=None, weir_defs=None, pump_defs=None, manual_conduits=None):
+    def export_added_elements_to_gpkg(self, outdir, crs, nodi, storage_defs=None, orifice_defs=None, weir_defs=None, pump_defs=None, manual_conduits=None):
         """Create a summary GeoPackage with all elements added or converted downstream of the model generation step."""
         try:
             if not outdir:
@@ -3638,11 +5387,16 @@ class SewerSWMMBuilderDialog(QDialog):
                     gated = (self._table_text(table, r, 3, "NO") or "NO").upper()
                     x = _to_float(self._table_text(table, r, 4, "").replace(",", "."), None)
                     y = _to_float(self._table_text(table, r, 5, "").replace(",", "."), None)
+                    if self._is_existing_outfall(r) and nodi and node_id in nodi:
+                        n = nodi[node_id]
+                        invert, x, y = n["quota_fondo"], n["x"], n["y"]
                     if None not in (x, y):
-                        add_point("OUTFALL", node_id, x, y, "manual_panel", invert, invert, 0.0, stage, gated)
+                        add_point("OUTFALL", node_id, x, y, "transformed_node" if self._is_existing_outfall(r) else "manual_panel", invert, invert, 0.0, stage, gated)
 
-            # Storage unit: existing node converted.
-            if storage_def:
+            # Storage units: existing nodes converted.
+            if isinstance(storage_defs, dict):
+                storage_defs = [storage_defs]
+            for storage_def in (storage_defs or []):
                 sid = str(storage_def.get("node_id", ""))
                 if sid in nodi:
                     n = nodi[sid]
@@ -3694,10 +5448,10 @@ class SewerSWMMBuilderDialog(QDialog):
                         QgsProject.instance().addMapLayer(lyr)
                 except Exception:
                     pass
-            self.log_msg(f"GeoPackage elementi aggiunti salvato: {gpkg_path}")
+            self.log_msg(f"GeoPackage of added elements saved: {gpkg_path}")
             return gpkg_path
         except Exception as e:
-            self.log_msg(f"ATTENZIONE: errore nel salvataggio del GeoPackage elementi aggiunti: {e}")
+            self.log_msg(f"Warning: could not save the GeoPackage of added elements: {e}")
             return None
 
     def get_manual_conduit_definitions(self, nodi):
@@ -3712,12 +5466,12 @@ class SewerSWMMBuilderDialog(QDialog):
             if not link_id:
                 continue
             if link_id in seen:
-                raise Exception(f"Condotta manuale duplicata: {link_id}.")
+                raise Exception(f"Duplicate manual conduit: {link_id}.")
             seen.add(link_id)
             from_node = self._table_text(table, r, 1)
             to_node = self._table_text(table, r, 2)
             if from_node not in node_ids or to_node not in node_ids:
-                raise Exception(f"Condotta manuale '{link_id}': nodo monte/valle non presente nel modello.")
+                raise Exception(f"Manual conduit '{link_id}': upstream or downstream node is missing from the model.")
             shape = self._table_text(table, r, 3, "CIRCULAR").upper()
             geom1 = _to_float(self._table_text(table, r, 4, "0.300").replace(",", "."), None)
             geom2 = _to_float(self._table_text(table, r, 5, "0").replace(",", "."), None)
@@ -3728,9 +5482,9 @@ class SewerSWMMBuilderDialog(QDialog):
             try:
                 shape, geom1, geom2 = self._normalize_xsection_values(shape, geom1, geom2)
             except Exception as e:
-                raise Exception(f"Condotta manuale '{link_id}': {e}")
+                raise Exception(f"Manual conduit '{link_id}': {e}")
             if None in (rough, inoff, outoff, length) or rough <= 0 or length <= 0:
-                raise Exception(f"Condotta manuale '{link_id}': roughness e lunghezza devono essere numerici e positivi.")
+                raise Exception(f"Manual conduit '{link_id}': roughness and length must be positive numbers.")
             verts = []
             if r < len(self.manual_link_definitions):
                 verts = list(self.manual_link_definitions[r].get("vertices") or [])
@@ -3772,7 +5526,7 @@ class SewerSWMMBuilderDialog(QDialog):
         shape = aliases.get(shape, shape)
         allowed = {"CIRCULAR", "RECT_CLOSED", "EGG", "ARCH"}
         if shape not in allowed:
-            raise Exception(f"Shape '{shape}' non supportata. Usa CIRCULAR, RECT_CLOSED, EGG oppure ARCH.")
+            raise Exception(f"Unsupported shape '{shape}'. Use CIRCULAR, RECT_CLOSED, EGG or ARCH.")
         geom1 = _to_float(str(geom1).replace(",", "."), None)
         geom2 = _to_float(str(geom2).replace(",", "."), 0.0)
         geom3 = _to_float(str(geom3).replace(",", "."), 0.0)
@@ -3846,16 +5600,16 @@ class SewerSWMMBuilderDialog(QDialog):
             if not cid:
                 continue
             if cid not in conduit_ids:
-                raise Exception(f"Modifica forma condotta riga {r+1}: la condotta '{cid}' non è presente nel modello.")
+                raise Exception(f"Conduit shape override row {r+1}: conduit '{cid}' is missing from the model.")
             if cid in overrides:
-                raise Exception(f"Modifica forma condotta duplicata per '{cid}'.")
+                raise Exception(f"Duplicate conduit shape override for '{cid}'.")
             shape = self._table_text(table, r, 1, "CIRCULAR").upper()
             geom1 = _to_float(self._table_text(table, r, 2, "0.300").replace(",", "."), None)
             geom2 = _to_float(self._table_text(table, r, 3, "0").replace(",", "."), None)
             try:
                 shape, geom1, geom2 = self._normalize_xsection_values(shape, geom1, geom2)
             except Exception as e:
-                raise Exception(f"Modifica forma condotta '{cid}': {e}")
+                raise Exception(f"Conduit shape override for '{cid}': {e}")
             overrides[cid] = {"shape": shape, "geom1": geom1, "geom2": geom2, "geom3": 0.0, "geom4": 0.0}
         return overrides
 
@@ -3905,12 +5659,12 @@ class SewerSWMMBuilderDialog(QDialog):
             area = _to_float(area_raw, None)
             if depth is None or area is None:
                 if require_complete:
-                    raise Exception(f"Curva storage non valida alla riga {row + 1}: inserisci Depth e Area numerici.")
+                    raise Exception(f"Invalid storage curve at row {row + 1}: enter numeric Depth and Area values.")
                 continue
             if depth < 0:
-                raise Exception(f"Curva storage non valida alla riga {row + 1}: Depth non può essere negativo.")
+                raise Exception(f"Invalid storage curve at row {row + 1}: Depth must be non-negative.")
             if area < 0:
-                raise Exception(f"Curva storage non valida alla riga {row + 1}: Area non può essere negativa.")
+                raise Exception(f"Invalid storage curve at row {row + 1}: Area must be non-negative.")
             curve.append((float(depth), float(area)))
         curve.sort(key=lambda p: p[0])
         return curve
@@ -3931,23 +5685,11 @@ class SewerSWMMBuilderDialog(QDialog):
         except Exception as e:
             QMessageBox.warning(self, 'Storage chart', str(e))
 
-    def get_storage_definition(self, nodi, outfall_node):
-        storage_node = ""
-        if hasattr(self, "txt_storage_node"):
-            storage_node = self.txt_storage_node.text().strip()
+    def _validated_storage_draft(self):
+        storage_node = self.txt_storage_node.text().strip() if hasattr(self, "txt_storage_node") else ""
         if not storage_node:
-            return None
-        outfall_set = set(outfall_node) if isinstance(outfall_node, (set, list, tuple)) else {str(outfall_node)}
-        if storage_node in outfall_set:
-            raise Exception('The storage node cannot be the same as an outfall node.')
-        if storage_node not in nodi:
-            raise Exception(
-                f"Il nodo storage '{storage_node}' non è presente tra i nodi interni letti dal layer nodi. "
-                "Check the node ID or the catchment boundary."
-            )
-
+            raise Exception('Enter the node ID for the storage.')
         curve = self._read_storage_curve_points(require_complete=True)
-
         if len(curve) < 2:
             raise Exception('The storage curve must contain at least two Depth/Area points.')
         curve.sort(key=lambda p: p[0])
@@ -3956,12 +5698,125 @@ class SewerSWMMBuilderDialog(QDialog):
                 raise Exception('The storage curve must have increasing, non-duplicated Depth values.')
         if max(area for _depth, area in curve) <= 0:
             raise Exception('The storage curve must contain at least one Area value greater than zero.')
-
         return {
             "node_id": storage_node,
             "curve_name": f"STOR_{re.sub(r'[^A-Za-z0-9_]', '_', storage_node)}",
             "curve": curve,
         }
+
+    def _refresh_storage_definitions_table(self):
+        table = getattr(self, "tbl_storage_definitions", None)
+        if table is None:
+            return
+        table.setRowCount(len(self.storage_definitions))
+        for row, definition in enumerate(self.storage_definitions):
+            curve = list(definition.get("curve") or [])
+            values = [
+                definition.get("node_id", ""),
+                definition.get("curve_name", ""),
+                len(curve),
+                max((area for _depth, area in curve), default=0.0),
+            ]
+            for col, value in enumerate(values):
+                text = f"{float(value):.3f}" if col == 3 else str(value)
+                table.setItem(row, col, QTableWidgetItem(text))
+
+    def clear_storage_editor(self):
+        self.storage_edit_index = None
+        if hasattr(self, "txt_storage_node"):
+            self.txt_storage_node.clear()
+        table = getattr(self, "tbl_storage_curve", None)
+        if table is not None:
+            table.setRowCount(0)
+
+    def save_storage_definition(self):
+        try:
+            definition = self._validated_storage_draft()
+            duplicate = next((i for i, item in enumerate(self.storage_definitions)
+                              if str(item.get("node_id")) == definition["node_id"]), None)
+            index = self.storage_edit_index if self.storage_edit_index is not None else duplicate
+            if index is not None and 0 <= index < len(self.storage_definitions):
+                self.storage_definitions[index] = definition
+            else:
+                self.storage_definitions.append(definition)
+            self.storage_edit_index = None
+            self._refresh_storage_definitions_table()
+            self._refresh_additional_previews()
+            self.log_msg(
+                "Storage {} saved with {} curve points.".format(
+                    definition["node_id"], len(definition["curve"])))
+            self.clear_storage_editor()
+        except Exception as error:
+            QMessageBox.critical(self, 'Storage', str(error))
+
+    def load_selected_storage_definition(self):
+        table = getattr(self, "tbl_storage_definitions", None)
+        row = table.currentRow() if table is not None else -1
+        if row < 0 or row >= len(self.storage_definitions):
+            QMessageBox.warning(self, 'Storage', 'Select a storage node to edit.')
+            return
+        definition = self.storage_definitions[row]
+        self.storage_edit_index = row
+        self.txt_storage_node.setText(str(definition.get("node_id", "")))
+        self.tbl_storage_curve.setRowCount(0)
+        for depth, area in definition.get("curve", ()):
+            self.add_storage_curve_row(depth, area)
+
+    def remove_selected_storage_definition(self):
+        table = getattr(self, "tbl_storage_definitions", None)
+        if table is None:
+            return
+        rows = sorted({index.row() for index in table.selectedIndexes()}, reverse=True)
+        if not rows and table.currentRow() >= 0:
+            rows = [table.currentRow()]
+        for row in rows:
+            if 0 <= row < len(self.storage_definitions):
+                self.storage_definitions.pop(row)
+        self.storage_edit_index = None
+        self._refresh_storage_definitions_table()
+        self._refresh_additional_previews()
+
+    def get_storage_definitions(self, nodi, outfall_node):
+        definitions = [dict(item) for item in self.storage_definitions]
+        # Backward compatibility: an unsaved editor value is accepted exactly
+        # like the single-storage field used by previous plugin versions.
+        draft_node = self.txt_storage_node.text().strip() if hasattr(self, "txt_storage_node") else ""
+        if draft_node:
+            draft = self._validated_storage_draft()
+            match = next((i for i, item in enumerate(definitions)
+                          if str(item.get("node_id")) == draft_node), None)
+            if match is None:
+                definitions.append(draft)
+            else:
+                definitions[match] = draft
+        outfall_set = set(outfall_node) if isinstance(outfall_node, (set, list, tuple)) else {str(outfall_node)}
+        seen = set()
+        curve_names = set()
+        for definition in definitions:
+            storage_node = str(definition["node_id"])
+            if storage_node in seen:
+                raise Exception(f"Storage node duplicated: '{storage_node}'.")
+            seen.add(storage_node)
+            curve_name = str(definition["curve_name"])
+            if curve_name in curve_names:
+                raise Exception(
+                    f"Storage curve name duplicated: '{curve_name}'. "
+                    "Use storage node IDs that remain distinct after replacing special characters."
+                )
+            curve_names.add(curve_name)
+            if storage_node in outfall_set:
+                raise Exception(f"Storage node '{storage_node}' cannot also be an outfall.")
+            if storage_node not in nodi:
+                raise Exception(
+                    f"Storage node '{storage_node}' is missing from the internal nodes read from the node layer. "
+                    "Check the node ID or the catchment boundary."
+                )
+        return definitions
+
+    def get_storage_definition(self, nodi, outfall_node):
+        """Compatibility wrapper retained for callers expecting one storage."""
+        definitions = self.get_storage_definitions(nodi, outfall_node)
+        return definitions[0] if definitions else None
 
     def get_orifice_definition(self, conduits):
         orifice_id = ""
@@ -3980,7 +5835,7 @@ class SewerSWMMBuilderDialog(QDialog):
         conduit_by_id = {str(c.get("cond_id")): c for c in conduits}
         if orifice_id not in conduit_by_id:
             raise Exception(
-                f"La condotta/orifizio '{orifice_id}' non è presente tra le condotte lette dal modello. "
+                f"Conduit or orifice '{orifice_id}' is missing from the conduits read from the model. "
                 "Check the conduit ID."
             )
 
@@ -4030,6 +5885,10 @@ class SewerSWMMBuilderDialog(QDialog):
         width = float(self.spn_orifice_width.value()) if hasattr(self, "spn_orifice_width") else height
         coeff = float(self.spn_orifice_coeff.value()) if hasattr(self, "spn_orifice_coeff") else 0.65
         offset = float(self.spn_orifice_offset.value()) if hasattr(self, "spn_orifice_offset") else 0.0
+        qmax_lps = float(self.spn_orifice_qmax.value()) if hasattr(self, "spn_orifice_qmax") else 0.0
+        if qmax_lps > 0:
+            shape = "CIRCULAR"
+            width = 0.0
         if shape == "CIRCULAR":
             width = 0.0
         if height <= 0 or (shape != "CIRCULAR" and width <= 0):
@@ -4038,31 +5897,38 @@ class SewerSWMMBuilderDialog(QDialog):
             raise Exception('The orifice discharge coefficient must be greater than zero.')
         if offset < 0:
             raise Exception('The orifice inlet offset cannot be negative.')
-        return {"type": orifice_type, "shape": shape, "height": height, "width": width, "coeff": coeff, "offset": offset}
+        return {
+            "type": orifice_type, "shape": shape, "height": height, "width": width,
+            "coeff": coeff, "offset": offset, "qmax_lps": qmax_lps,
+        }
 
     def _refresh_orifice_table(self):
         table = getattr(self, "tbl_orifices", None)
         if table is None:
             return
         table.setRowCount(len(self.orifice_definitions))
-        cols = ["link_id", "from_node", "to_node", "type", "shape", "offset", "height", "width", "source"]
+        cols = [
+            "link_id", "from_node", "to_node", "type", "shape", "offset", "height", "width", "source",
+            "qmax_lps", "coeff"
+        ]
         for r, item in enumerate(self.orifice_definitions):
             for c, key in enumerate(cols):
                 v = item.get(key, "")
-                if key in ("offset", "height", "width"):
+                if key in ("offset", "height", "width", "qmax_lps", "coeff"):
                     v = f"{float(v):.3f}"
                 table.setItem(r, c, QTableWidgetItem(str(v)))
 
     def _add_orifice_definition(self, item):
         link_id = str(item["link_id"])
         if any(str(o.get("link_id")) == link_id for o in self.orifice_definitions):
-            raise Exception(f"Esiste già un orifizio con ID '{link_id}'.")
+            raise Exception(f"An orifice already uses ID '{link_id}'.")
         if any(str(p.get("pump_id")) == link_id for p in self.pump_definitions):
-            raise Exception(f"Esiste già una pompa con ID '{link_id}'.")
+            raise Exception(f"A pump already uses ID '{link_id}'.")
         if any(str(w.get("link_id")) == link_id for w in self.weir_definitions):
-            raise Exception(f"Esiste già un weir con ID '{link_id}'.")
+            raise Exception(f"A weir already uses ID '{link_id}'.")
         self.orifice_definitions.append(item)
         self._refresh_orifice_table()
+        self._refresh_additional_previews()
         self.log_msg(f"Orifice added: {link_id} ({item['from_node']} -> {item['to_node']}).")
 
     def add_orifice_from_conduit(self):
@@ -4088,7 +5954,7 @@ class SewerSWMMBuilderDialog(QDialog):
                 d.update({"link_id": link_id, "from_node": str(from_node), "to_node": str(to_node), "source": "conduit", "replace_link": link_id, "vertices": self._line_vertices_from_feature(f)})
                 self._add_orifice_definition(d)
                 return
-            raise Exception(f"Condotta '{link_id}' non trovata nel layer condotte.")
+            raise Exception(f"Conduit '{link_id}' was not found in the conduit layer.")
         except Exception as e:
             QMessageBox.critical(self, 'Orifice', str(e))
 
@@ -4143,6 +6009,7 @@ class SewerSWMMBuilderDialog(QDialog):
             if 0 <= row < len(self.orifice_definitions):
                 self.orifice_definitions.pop(row)
         self._refresh_orifice_table()
+        self._refresh_additional_previews()
 
     def _current_weir_template(self):
         weir_type = self.cmb_weir_type.currentText().strip() if hasattr(self, "cmb_weir_type") else "TRANSVERSE"
@@ -4163,25 +6030,29 @@ class SewerSWMMBuilderDialog(QDialog):
         if table is None:
             return
         table.setRowCount(len(self.weir_definitions))
-        cols = ["link_id", "from_node", "to_node", "type", "shape", "offset", "height", "width", "source"]
+        cols = [
+            "link_id", "from_node", "to_node", "type", "shape", "offset", "height", "width", "source",
+            "qmax_lps", "coeff"
+        ]
         for r, item in enumerate(self.weir_definitions):
             for c, key in enumerate(cols):
                 v = item.get(key, "")
-                if key in ("offset", "height", "width"):
+                if key in ("offset", "height", "width", "qmax_lps", "coeff"):
                     v = f"{float(v):.3f}"
                 table.setItem(r, c, QTableWidgetItem(str(v)))
 
     def _add_weir_definition(self, item):
         link_id = str(item["link_id"])
         if any(str(w.get("link_id")) == link_id for w in self.weir_definitions):
-            raise Exception(f"Esiste già un weir con ID '{link_id}'.")
+            raise Exception(f"A weir already uses ID '{link_id}'.")
         if any(str(o.get("link_id")) == link_id for o in self.orifice_definitions):
-            raise Exception(f"Esiste già un orifizio con ID '{link_id}'.")
+            raise Exception(f"An orifice already uses ID '{link_id}'.")
         if any(str(p.get("pump_id")) == link_id for p in self.pump_definitions):
-            raise Exception(f"Esiste già una pompa con ID '{link_id}'.")
+            raise Exception(f"A pump already uses ID '{link_id}'.")
         self.weir_definitions.append(item)
         self._refresh_weir_table()
-        self.log_msg(f"Weir aggiunto: {link_id} ({item['from_node']} -> {item['to_node']}).")
+        self._refresh_additional_previews()
+        self.log_msg(f"Weir added: {link_id} ({item['from_node']} -> {item['to_node']}).")
 
     def add_weir_from_conduit(self):
         try:
@@ -4206,7 +6077,7 @@ class SewerSWMMBuilderDialog(QDialog):
                 d.update({"link_id": link_id, "from_node": str(from_node), "to_node": str(to_node), "source": "conduit", "replace_link": link_id, "vertices": self._line_vertices_from_feature(f)})
                 self._add_weir_definition(d)
                 return
-            raise Exception(f"Condotta '{link_id}' non trovata nel layer condotte.")
+            raise Exception(f"Conduit '{link_id}' was not found in the conduit layer.")
         except Exception as e:
             QMessageBox.critical(self, "Weir", str(e))
 
@@ -4261,6 +6132,7 @@ class SewerSWMMBuilderDialog(QDialog):
             if 0 <= row < len(self.weir_definitions):
                 self.weir_definitions.pop(row)
         self._refresh_weir_table()
+        self._refresh_additional_previews()
 
     def _sync_orifice_table_into_definitions(self):
         """Synchronize edits made directly in the orifice table.
@@ -4287,7 +6159,7 @@ class SewerSWMMBuilderDialog(QDialog):
                         try:
                             item[key] = float(txt.replace(",", "."))
                         except Exception:
-                            raise Exception(f"Valore non numerico nella tabella orifices, riga {r + 1}, colonna {key}.")
+                            raise Exception(f"Non-numeric value in the orifice table, row {r + 1}, column {key}.")
                 elif key in ("type", "shape") and txt:
                     item[key] = txt.upper()
                 elif key in ("link_id", "from_node", "to_node", "source") and txt:
@@ -4312,14 +6184,12 @@ class SewerSWMMBuilderDialog(QDialog):
                 item.update(template)
 
     def get_orifice_definitions(self, conduits, nodi):
-        # Backward compatible: if the text field is filled and not already added, add it now.
-        link_id = self.txt_orifice_link.text().strip() if hasattr(self, "txt_orifice_link") else ""
-        if link_id and not any(str(o.get("link_id")) == link_id or str(o.get("replace_link")) == link_id for o in self.orifice_definitions):
-            self.add_orifice_from_conduit()
-        # Before writing the INP file, synchronize any user-edited values,
-        # in particolare l'Inlet offset dell'orifice.
         self._sync_orifice_table_into_definitions()
-        self._update_existing_orifice_from_current_fields()
+        for item in self.orifice_definitions:
+            qmax_lps = float(item.get("qmax_lps", 0.0) or 0.0)
+            if qmax_lps > 0:
+                item["shape"] = "CIRCULAR"
+                item["width"] = 0.0
         self._refresh_orifice_table()
         rules_text = self.txt_control_rules.toPlainText().strip() if hasattr(self, "txt_control_rules") else ""
         node_ids = set(nodi.keys())
@@ -4327,9 +6197,9 @@ class SewerSWMMBuilderDialog(QDialog):
         validated = []
         for o in self.orifice_definitions:
             if o.get("replace_link") and str(o["replace_link"]) not in conduit_ids:
-                raise Exception(f"La condotta da trasformare in orifizio '{o['replace_link']}' non è presente nel modello.")
+                raise Exception(f"Conduit '{o['replace_link']}' to be replaced by an orifice is missing from the model.")
             if str(o.get("from_node")) not in node_ids or str(o.get("to_node")) not in node_ids:
-                raise Exception(f"L'orifizio '{o.get('link_id')}' collega nodi non presenti nel modello.")
+                raise Exception(f"Orifice '{o.get('link_id')}' connects nodes that are missing from the model.")
             item = dict(o)
             item["rules"] = []
             validated.append(item)
@@ -4344,18 +6214,15 @@ class SewerSWMMBuilderDialog(QDialog):
         return validated
 
     def get_weir_definitions(self, conduits, nodi):
-        link_id = self.txt_weir_link.text().strip() if hasattr(self, "txt_weir_link") else ""
-        if link_id and not any(str(w.get("link_id")) == link_id for w in self.weir_definitions):
-            self.add_weir_from_conduit()
         rules_text = self.txt_weir_control_rules.toPlainText().strip() if hasattr(self, "txt_weir_control_rules") else ""
         node_ids = set(nodi.keys())
         conduit_ids = {str(c.get("cond_id")) for c in conduits}
         validated = []
         for w in self.weir_definitions:
             if w.get("replace_link") and str(w["replace_link"]) not in conduit_ids:
-                raise Exception(f"La condotta da trasformare in weir '{w['replace_link']}' non è presente nel modello.")
+                raise Exception(f"Conduit '{w['replace_link']}' to be replaced by a weir is missing from the model.")
             if str(w.get("from_node")) not in node_ids or str(w.get("to_node")) not in node_ids:
-                raise Exception(f"Il weir '{w.get('link_id')}' collega nodi non presenti nel modello.")
+                raise Exception(f"Weir '{w.get('link_id')}' connects nodes that are missing from the model.")
             item = dict(w)
             item["rules"] = []
             validated.append(item)
@@ -4380,28 +6247,99 @@ class SewerSWMMBuilderDialog(QDialog):
         if startup < shutoff:
             raise Exception("For pumps, the startup depth must be greater than or equal to the shutoff depth.")
         status = self.cmb_pump_status.currentText().strip() if hasattr(self, "cmb_pump_status") else "ON"
-        return {"curve": curve_name, "curve_type": curve_type, "startup": startup, "shutoff": shutoff, "status": status}
+        curve, x_label, y_label = self._read_pump_curve_points(require_complete=True)
+        if len(curve) < 2:
+            raise Exception(f"The pump curve must contain at least two {x_label}/{y_label} points.")
+        for i in range(1, len(curve)):
+            if curve[i][0] <= curve[i - 1][0]:
+                raise Exception(f"Pump curve {x_label} values must be strictly increasing.")
+        return {
+            "curve": curve_name,
+            "curve_type": curve_type,
+            "curve_points": list(curve),
+            "startup": startup,
+            "shutoff": shutoff,
+            "status": status,
+        }
 
     def _refresh_pump_table(self):
         table = getattr(self, "tbl_pumps", None)
         if table is None:
             return
         table.setRowCount(len(self.pump_definitions))
-        cols = ["pump_id", "from_node", "to_node", "curve", "curve_type", "startup", "shutoff", "status", "source"]
+        cols = ["pump_id", "from_node", "to_node", "curve", "curve_type", "curve_points", "startup", "shutoff", "status", "source"]
         for r, p in enumerate(self.pump_definitions):
             for c, key in enumerate(cols):
                 v = p.get(key, "")
                 if key in ("startup", "shutoff"):
                     v = f"{float(v):.3f}"
+                elif key == "curve_points":
+                    v = len(v or [])
                 table.setItem(r, c, QTableWidgetItem(str(v)))
 
     def _add_pump_definition(self, pump_def):
         pump_id = str(pump_def["pump_id"])
         if any(str(p.get("pump_id")) == pump_id for p in self.pump_definitions):
-            raise Exception(f"Esiste già una pompa con ID '{pump_id}'.")
+            raise Exception(f"A pump already uses ID '{pump_id}'.")
         self.pump_definitions.append(pump_def)
         self._refresh_pump_table()
+        self._refresh_additional_previews()
         self.log_msg(f"Pump added: {pump_id} ({pump_def['from_node']} -> {pump_def['to_node']}).")
+
+    def clear_pump_editor(self):
+        self.pump_edit_index = None
+        if hasattr(self, "txt_pump_link"):
+            self.txt_pump_link.clear()
+        if hasattr(self, "txt_pump_curve_name"):
+            self.txt_pump_curve_name.setText(f"PUMP_CURVE_{len(self.pump_definitions) + 1}")
+        if hasattr(self, "cmb_pump_curve_type"):
+            self.cmb_pump_curve_type.setCurrentText("PUMP3")
+        if hasattr(self, "cmb_pump_status"):
+            self.cmb_pump_status.setCurrentText("ON")
+        if hasattr(self, "spn_pump_startup"):
+            self.spn_pump_startup.setValue(1.0)
+        if hasattr(self, "spn_pump_shutoff"):
+            self.spn_pump_shutoff.setValue(0.2)
+        if hasattr(self, "tbl_pump_curve"):
+            self.tbl_pump_curve.setRowCount(0)
+        self.update_pump_curve_editor()
+
+    def load_selected_pump_definition(self, *_args):
+        table = getattr(self, "tbl_pumps", None)
+        row = table.currentRow() if table is not None else -1
+        if row < 0 or row >= len(self.pump_definitions):
+            QMessageBox.warning(self, 'Pump', 'Select a pump to edit.')
+            return
+        pump = self.pump_definitions[row]
+        self.pump_edit_index = row
+        self.txt_pump_link.setText(str(pump.get("replace_link") or pump.get("pump_id") or ""))
+        self.txt_pump_curve_name.setText(str(pump.get("curve") or "PUMP_CURVE"))
+        self.cmb_pump_curve_type.setCurrentText(str(pump.get("curve_type") or "PUMP3"))
+        self.cmb_pump_status.setCurrentText(str(pump.get("status") or "ON"))
+        self.spn_pump_startup.setValue(float(pump.get("startup", 1.0)))
+        self.spn_pump_shutoff.setValue(float(pump.get("shutoff", 0.2)))
+        self.tbl_pump_curve.setRowCount(0)
+        for x, y in pump.get("curve_points", ()):
+            self.add_pump_curve_row(x, y)
+        self.update_pump_curve_editor()
+
+    def update_selected_pump_definition(self):
+        try:
+            index = self.pump_edit_index
+            if index is None or index < 0 or index >= len(self.pump_definitions):
+                raise Exception('Select and load a pump before updating it.')
+            template = self._current_pump_template()
+            pump = dict(self.pump_definitions[index])
+            pump.update(template)
+            self.pump_definitions[index] = pump
+            self._refresh_pump_table()
+            self.log_msg(
+                f"Pump {pump['pump_id']} updated: curve {pump['curve']} "
+                f"({len(pump['curve_points'])} points)."
+            )
+            self.clear_pump_editor()
+        except Exception as error:
+            QMessageBox.critical(self, 'Pump', str(error))
 
     def add_pump_from_conduit(self):
         try:
@@ -4431,6 +6369,7 @@ class SewerSWMMBuilderDialog(QDialog):
                     "to_node": str(to_node),
                     "curve": template["curve"],
                     "curve_type": template["curve_type"],
+                    "curve_points": list(template["curve_points"]),
                     "startup": template["startup"],
                     "shutoff": template["shutoff"],
                     "status": template["status"],
@@ -4439,7 +6378,7 @@ class SewerSWMMBuilderDialog(QDialog):
                     "vertices": vertices,
                 })
                 return
-            raise Exception(f"Condotta '{pump_link}' non trovata nel layer condotte.")
+            raise Exception(f"Conduit '{pump_link}' was not found in the conduit layer.")
         except Exception as e:
             QMessageBox.critical(self, 'Pump', str(e))
 
@@ -4486,6 +6425,7 @@ class SewerSWMMBuilderDialog(QDialog):
                 "to_node": nodes[1]["node_id"],
                 "curve": template["curve"],
                 "curve_type": template["curve_type"],
+                "curve_points": list(template["curve_points"]),
                 "startup": template["startup"],
                 "shutoff": template["shutoff"],
                 "status": template["status"],
@@ -4511,7 +6451,9 @@ class SewerSWMMBuilderDialog(QDialog):
         for row in rows:
             if 0 <= row < len(self.pump_definitions):
                 self.pump_definitions.pop(row)
+        self.pump_edit_index = None
         self._refresh_pump_table()
+        self._refresh_additional_previews()
 
     def pump_curve_active_columns(self):
         curve_type = self.cmb_pump_curve_type.currentText().strip() if hasattr(self, "cmb_pump_curve_type") else "PUMP3"
@@ -4597,12 +6539,12 @@ class SewerSWMMBuilderDialog(QDialog):
             y = _to_float(y_raw, None)
             if x is None or y is None:
                 if require_complete:
-                    raise Exception(f"Pump curve non valida alla riga {row + 1}: compila solo {x_label} e {y_label} con valori numerici.")
+                    raise Exception(f"Invalid pump curve at row {row + 1}: enter numeric values only in {x_label} and {y_label}.")
                 continue
             if x < 0:
-                raise Exception(f"Pump curve non valida alla riga {row + 1}: {x_label} non può essere negativo.")
+                raise Exception(f"Invalid pump curve at row {row + 1}: {x_label} must be non-negative.")
             if y < 0:
-                raise Exception(f"Pump curve non valida alla riga {row + 1}: {y_label} non può essere negativo.")
+                raise Exception(f"Invalid pump curve at row {row + 1}: {y_label} must be non-negative.")
             curve.append((float(x), float(y)))
         curve.sort(key=lambda p: p[0])
         return curve, x_label, y_label
@@ -4612,7 +6554,7 @@ class SewerSWMMBuilderDialog(QDialog):
             curve_type = self.cmb_pump_curve_type.currentText().strip() if hasattr(self, "cmb_pump_curve_type") else "PUMP3"
             curve, x_label, y_label = self._read_pump_curve_points(require_complete=True)
             if len(curve) < 2:
-                QMessageBox.warning(self, 'Pump curve chart', f"Inserisci almeno due punti {x_label}/{y_label} per visualizzare la curva.")
+                QMessageBox.warning(self, 'Pump curve chart', f"Enter at least two {x_label}/{y_label} points to preview the curve.")
                 return
             dlg = CurvePreviewDialog(self, f"Pump curve {curve_type} - {x_label} / {y_label}", x_label, y_label, curve)
             dlg.exec_()
@@ -4629,6 +6571,7 @@ class SewerSWMMBuilderDialog(QDialog):
         conduit_ids = {str(c.get("cond_id")) for c in conduits}
         node_ids = set(nodi.keys())
         pump_ids = set()
+        curve_registry = {}
         validated = []
         for p in self.pump_definitions:
             pump_id = str(p.get("pump_id", "")).strip()
@@ -4638,22 +6581,52 @@ class SewerSWMMBuilderDialog(QDialog):
                 raise Exception(f"Pump ID duplicato: {pump_id}.")
             pump_ids.add(pump_id)
             if p.get("replace_link") and str(p["replace_link"]) not in conduit_ids:
-                raise Exception(f"La condotta da trasformare in pompa '{p['replace_link']}' non è presente nel modello.")
+                raise Exception(f"Conduit '{p['replace_link']}' to be replaced by a pump is missing from the model.")
             if str(p.get("from_node")) not in node_ids or str(p.get("to_node")) not in node_ids:
-                raise Exception(f"La pompa '{pump_id}' collega nodi non presenti nel modello.")
+                raise Exception(f"Pump '{pump_id}' connects nodes that are missing from the model.")
             if float(p.get("startup", 0.0)) < float(p.get("shutoff", 0.0)):
-                raise Exception(f"Pompa '{pump_id}': startup depth minore della shutoff depth.")
+                raise Exception(f"Pump '{pump_id}': startup depth is lower than shutoff depth.")
             if str(p.get("curve_type", "PUMP3")) not in ("PUMP1", "PUMP2", "PUMP3", "PUMP4"):
                 p["curve_type"] = "PUMP3"
-            validated.append(dict(p))
-
-        curve, x_label, y_label = self._read_pump_curve_points(require_complete=True)
-        if len(curve) < 2:
-            raise Exception(f"La pump curve deve contenere almeno due punti {x_label}/{y_label}.")
-        curve.sort(key=lambda p: p[0])
-        for i in range(1, len(curve)):
-            if curve[i][0] <= curve[i - 1][0]:
-                raise Exception(f"La pump curve deve avere valori {x_label} crescenti e non duplicati.")
+            item = dict(p)
+            curve_type = str(item.get("curve_type", "PUMP3"))
+            x_label = {
+                "PUMP1": "Volume [m³]",
+                "PUMP2": "Depth [m]",
+                "PUMP3": "Head [m]",
+                "PUMP4": "Depth [m]",
+            }[curve_type]
+            curve = list(item.get("curve_points") or [])
+            # Compatibility with pump rows created by older plugin versions in
+            # the same QGIS session: use the editor only when no local curve
+            # has yet been stored on that pump.
+            if not curve:
+                curve, _editor_x_label, _y_label = self._read_pump_curve_points(require_complete=True)
+            curve = sorted((float(x), float(y)) for x, y in curve)
+            if len(curve) < 2:
+                raise Exception(
+                    f"Pump '{pump_id}': the curve must contain at least two {x_label}/Flow [L/s] points."
+                )
+            for x, y in curve:
+                if x < 0 or y < 0:
+                    raise Exception(f"Pump '{pump_id}': curve values must be non-negative.")
+            for i in range(1, len(curve)):
+                if curve[i][0] <= curve[i - 1][0]:
+                    raise Exception(
+                        f"Pump '{pump_id}': curve {x_label} values must be strictly increasing."
+                    )
+            item["curve_points"] = curve
+            curve_name = str(item.get("curve") or "").strip()
+            if not curve_name:
+                raise Exception(f"Pump '{pump_id}': enter a curve name.")
+            signature = (curve_type, tuple(curve))
+            if curve_name in curve_registry and curve_registry[curve_name] != signature:
+                raise Exception(
+                    f"Pumps use the curve name '{curve_name}' with different types or points. "
+                    "Give each distinct curve a unique name."
+                )
+            curve_registry[curve_name] = signature
+            validated.append(item)
 
         rules_lines = []
         rules_text = self.txt_pump_control_rules.toPlainText().strip() if hasattr(self, "txt_pump_control_rules") else ""
@@ -4663,7 +6636,6 @@ class SewerSWMMBuilderDialog(QDialog):
                 raise Exception("Pump control rules must contain at least one 'RULE rule_name' line.")
 
         for p in validated:
-            p["curve_points"] = list(curve)
             p["rules"] = rules_lines
         return validated
 
@@ -4690,12 +6662,34 @@ class SewerSWMMBuilderDialog(QDialog):
                 self.lbl_collector_state.setStyleSheet("color: #1b5e20;")
             else:
                 self.lbl_collector_state.setText(
-                    "<b>Stato:</b> collettore principale modificabile.<br>"
+                    "<b>Status:</b> main pipe can be edited.<br>"
                     "Select the main alignment in the 'Active alignment' field and follow steps 1 → 2 → 3 in section A."
                 )
                 self.lbl_collector_state.setStyleSheet("")
         if manual:
             self.log_msg("Main pipe manually unlocked for corrections.")
+
+    def _switch_sewer_builder_mode(self, index):
+        """Show only the selected tab-2 workflow without resetting its state."""
+        index = 1 if int(index) == 1 else 0
+        if not hasattr(self, "sewer_workflow_stack"):
+            return
+        self.sewer_workflow_stack.setCurrentIndex(index)
+        for button, checked in (
+            (self.btn_mode_create_network, index == 0),
+            (self.btn_mode_verify_network, index == 1),
+        ):
+            button.blockSignals(True)
+            button.setChecked(checked)
+            button.blockSignals(False)
+        if index == 0:
+            self._clear_existing_branch_highlight()
+            self.btn_mode_create_network.setText('✓ Create a new network')
+            self.btn_mode_verify_network.setText('Verify existing shapefiles / GeoPackages')
+        else:
+            self.btn_mode_create_network.setText('Create a new network')
+            self.btn_mode_verify_network.setText('✓ Verify existing shapefiles / GeoPackages')
+            self._update_existing_branch_profile_mode()
 
     def refresh_layers(self):
         """Refresh layer lists without changing the user selections.
@@ -4715,8 +6709,12 @@ class SewerSWMMBuilderDialog(QDialog):
             "cmb_snap_tratte",
             "cmb_snap_nodi",
             "cmb_dtm",
+            "cmb_basin_layer",
             "cmb_imperv_roofs",
             "cmb_imperv_roads",
+            "cmb_existing_nodes",
+            "cmb_existing_conduits",
+            "cmb_existing_dtm",
         ]
         previous = {}
         for name in combos_to_preserve:
@@ -4741,24 +6739,36 @@ class SewerSWMMBuilderDialog(QDialog):
         if snap_nodes_combo is not None:
             snap_nodes_combo.addItem('No node snapping', "")
         _clear_combo("cmb_dtm")
+        basin_layer_combo = _clear_combo("cmb_basin_layer")
+        if basin_layer_combo is not None:
+            basin_layer_combo.addItem('Use polygon drawn on map', "")
         imperv_roofs_combo = _clear_combo("cmb_imperv_roofs")
         if imperv_roofs_combo is not None:
             imperv_roofs_combo.addItem('No roof layer', "")
         imperv_roads_combo = _clear_combo("cmb_imperv_roads")
         if imperv_roads_combo is not None:
             imperv_roads_combo.addItem('No road layer', "")
+        _clear_combo("cmb_existing_nodes")
+        _clear_combo("cmb_existing_conduits")
+        existing_dtm_combo = _clear_combo("cmb_existing_dtm")
+        if existing_dtm_combo is not None:
+            existing_dtm_combo.addItem("No DTM", "")
 
         layers = list(QgsProject.instance().mapLayers().values())
         for lyr in layers:
             if isinstance(lyr, QgsVectorLayer):
                 if QgsWkbTypes.geometryType(lyr.wkbType()) == QgsWkbTypes.LineGeometry:
                     self.cmb_condotte.addItem(lyr.name(), lyr.id())
+                    if hasattr(self, "cmb_existing_conduits"):
+                        self.cmb_existing_conduits.addItem(lyr.name(), lyr.id())
                     if hasattr(self, "cmb_tracciato"):
                         self.cmb_tracciato.addItem(lyr.name(), lyr.id())
                     if hasattr(self, "cmb_snap_tratte"):
                         self.cmb_snap_tratte.addItem(lyr.name(), lyr.id())
                 elif QgsWkbTypes.geometryType(lyr.wkbType()) == QgsWkbTypes.PointGeometry:
                     self.cmb_nodi.addItem(lyr.name(), lyr.id())
+                    if hasattr(self, "cmb_existing_nodes"):
+                        self.cmb_existing_nodes.addItem(lyr.name(), lyr.id())
                     if hasattr(self, "cmb_snap_nodi"):
                         self.cmb_snap_nodi.addItem(lyr.name(), lyr.id())
                     if hasattr(self, "cmb_main_edit_pozzetti"):
@@ -4766,6 +6776,8 @@ class SewerSWMMBuilderDialog(QDialog):
                     if hasattr(self, "cmb_branch_edit_pozzetti"):
                         self.cmb_branch_edit_pozzetti.addItem(lyr.name(), lyr.id())
                 elif QgsWkbTypes.geometryType(lyr.wkbType()) == QgsWkbTypes.PolygonGeometry:
+                    if hasattr(self, "cmb_basin_layer"):
+                        self.cmb_basin_layer.addItem(lyr.name(), lyr.id())
                     if hasattr(self, "cmb_imperv_roofs"):
                         self.cmb_imperv_roofs.addItem(lyr.name(), lyr.id())
                     if hasattr(self, "cmb_imperv_roads"):
@@ -4773,6 +6785,8 @@ class SewerSWMMBuilderDialog(QDialog):
             elif isinstance(lyr, QgsRasterLayer):
                 if hasattr(self, "cmb_dtm"):
                     self.cmb_dtm.addItem(lyr.name(), lyr.id())
+                if hasattr(self, "cmb_existing_dtm"):
+                    self.cmb_existing_dtm.addItem(lyr.name(), lyr.id())
 
         # Restore the layers selected by the user. If a layer no longer exists,
         # the combo box remains on the first available item, avoiding errors
@@ -4786,9 +6800,10 @@ class SewerSWMMBuilderDialog(QDialog):
                 idx = combo.findData(wanted)
                 if idx >= 0:
                     combo.setCurrentIndex(idx)
-            elif name in ("cmb_snap_nodi", "cmb_imperv_roofs", "cmb_imperv_roads") and combo.count() > 0:
+            elif name in ("cmb_snap_nodi", "cmb_basin_layer", "cmb_imperv_roofs", "cmb_imperv_roads", "cmb_existing_dtm") and combo.count() > 0:
                 combo.setCurrentIndex(0)
             combo.blockSignals(False)
+        self._update_basin_source_label()
 
     def get_layer(self, combo):
         layer_id = combo.currentData()
@@ -4810,8 +6825,6 @@ class SewerSWMMBuilderDialog(QDialog):
         d = QFileDialog.getExistingDirectory(self, 'Select output folder', self.txt_outdir.text())
         if d:
             self.txt_outdir.setText(d)
-            if hasattr(self, "lbl_outdir_ref"):
-                self.lbl_outdir_ref.setText(d)
 
     def output_dir_path(self):
         outdir = self.txt_outdir.text().strip() or os.path.expanduser("~")
@@ -4840,13 +6853,91 @@ class SewerSWMMBuilderDialog(QDialog):
     def on_basin_finished(self, geom, crs):
         self.basin_geom = geom
         self.basin_crs = crs
+        if hasattr(self, "cmb_basin_layer"):
+            self.cmb_basin_layer.setCurrentIndex(0)
         self.lbl_basin.setText(f"Polygon acquired - map area: {geom.area():.2f}")
         self.canvas.unsetMapTool(self.draw_tool)
+
+    def _update_basin_source_label(self, *_args):
+        """Describe the active catchment source without modifying its geometry."""
+        if not hasattr(self, "lbl_basin"):
+            return
+        layer_id = self.cmb_basin_layer.currentData() if hasattr(self, "cmb_basin_layer") else ""
+        if layer_id:
+            layer = QgsProject.instance().mapLayer(layer_id)
+            if layer is not None:
+                selected = layer.selectedFeatureCount()
+                scope = f"{selected} selected polygon(s)" if selected else "all polygons"
+                self.lbl_basin.setText(f"Existing layer: {layer.name()} - {scope}.")
+                return
+        if self.basin_geom is not None and not self.basin_geom.isEmpty():
+            self.lbl_basin.setText(f"Polygon acquired - map area: {self.basin_geom.area():.2f}")
+        else:
+            self.lbl_basin.setText('No polygon acquired.')
+
+    def _resolve_basin_geometry(self, target_crs):
+        """Return the active catchment geometry transformed to the node CRS.
+
+        An existing polygon layer has priority when selected in the second
+        panel. Selected features are dissolved; when there is no selection,
+        the complete layer is dissolved. The manually drawn polygon remains
+        available as the fallback source.
+        """
+        layer_id = self.cmb_basin_layer.currentData() if hasattr(self, "cmb_basin_layer") else ""
+        if layer_id:
+            layer = QgsProject.instance().mapLayer(layer_id)
+            if layer is None or not isinstance(layer, QgsVectorLayer):
+                raise Exception('The selected catchment polygon layer is no longer available.')
+            if QgsWkbTypes.geometryType(layer.wkbType()) != QgsWkbTypes.PolygonGeometry:
+                raise Exception('The selected catchment boundary layer must be polygonal.')
+            features = layer.selectedFeatures() if layer.selectedFeatureCount() else list(layer.getFeatures())
+            if not features:
+                raise Exception('The selected catchment polygon layer contains no features.')
+            transform = None
+            if layer.crs().isValid() and target_crs.isValid() and layer.crs() != target_crs:
+                transform = QgsCoordinateTransform(layer.crs(), target_crs, QgsProject.instance())
+            geometries = []
+            for feature in features:
+                geom = self._make_valid_polygon_geometry(feature.geometry(), "catchment layer polygon")
+                if geom is None or geom.isEmpty():
+                    continue
+                geom = QgsGeometry(geom)
+                if transform is not None:
+                    geom.transform(transform)
+                geom = self._make_valid_polygon_geometry(geom, "transformed catchment polygon")
+                if geom is not None and not geom.isEmpty() and geom.area() > 0:
+                    geometries.append(geom)
+            if not geometries:
+                raise Exception('No valid polygon geometry was found in the selected catchment layer.')
+            try:
+                basin_geom = QgsGeometry.unaryUnion(geometries)
+            except Exception:
+                basin_geom = QgsGeometry(geometries[0])
+                for geom in geometries[1:]:
+                    basin_geom = basin_geom.combine(geom)
+            basin_geom = self._make_valid_polygon_geometry(basin_geom, "dissolved catchment layer")
+            if basin_geom is None or basin_geom.isEmpty() or basin_geom.area() <= 0:
+                raise Exception('The dissolved catchment polygon is invalid or has zero area.')
+            return basin_geom, "layer '{}' ({})".format(
+                layer.name(), "selected features" if layer.selectedFeatureCount() else "all features")
+
+        if self.basin_geom is None:
+            raise Exception('Draw the catchment polygon or select an existing polygon layer.')
+        basin_geom = QgsGeometry(self.basin_geom)
+        if self.basin_crs and self.basin_crs != target_crs:
+            basin_geom.transform(QgsCoordinateTransform(
+                self.basin_crs, target_crs, QgsProject.instance()))
+        basin_geom = self._make_valid_polygon_geometry(basin_geom, "drawn catchment")
+        if basin_geom is None or basin_geom.isEmpty() or basin_geom.area() <= 0:
+            raise Exception('The drawn catchment polygon is invalid or has zero area.')
+        return basin_geom, "polygon drawn on map"
 
     def clear_basin(self):
         self.basin_geom = None
         self.basin_crs = None
         self.lbl_basin.setText('No polygon acquired.')
+        if hasattr(self, "cmb_basin_layer"):
+            self.cmb_basin_layer.setCurrentIndex(0)
         if self.draw_tool:
             try:
                 self.draw_tool.clear_drawing()
@@ -4855,6 +6946,8 @@ class SewerSWMMBuilderDialog(QDialog):
         self.log_msg('Catchment polygon cleared.')
 
     def closeEvent(self, event):
+        self._clear_additional_previews()
+        self._clear_existing_branch_highlight()
         if self.draw_tool:
             try:
                 self.draw_tool.clear_drawing()
@@ -4909,7 +7002,7 @@ class SewerSWMMBuilderDialog(QDialog):
                 'red = outside tolerance. Right-click to finish.'
             )
         except Exception as e:
-            self.log_msg(f"ERRORE avvio nuovo tracciato collegato: {e}")
+            self.log_msg(f"Error starting a new connected alignment: {e}")
             QMessageBox.critical(self, "Error", str(e))
 
     def _next_branch_prefix(self):
@@ -5101,8 +7194,8 @@ class SewerSWMMBuilderDialog(QDialog):
             use_start = bool(conn.get("is_start"))
             if conn["distance"] > snap_tol:
                 raise Exception(
-                    f"L'estremo più vicino dista {conn['distance']:.2f} m dalla tratta/nodo esistente, "
-                    f"oltre la tolleranza di snap impostata ({snap_tol:.2f} m)."
+                    f"The nearest endpoint is {conn['distance']:.2f} m from the existing conduit or node, "
+                    f"beyond the configured snapping tolerance ({snap_tol:.2f} m)."
                 )
 
             # Profile computation runs downstream -> upstream, with the downstream node as the last node.
@@ -5440,8 +7533,8 @@ class SewerSWMMBuilderDialog(QDialog):
             tratte_layer.triggerRepaint()
             self.log_msg(f"Conduit {old_cond} split at node {conn_node_id}: created {cond1} and {cond2}. Node {conn_node_id} will be part of the new pipe alignment.")
         except Exception as e:
-            self.log_msg(f"ERRORE split tratta collegata: {e}")
-            QMessageBox.warning(self, "Warning", f"Nuovo tracciato creato, ma lo split della existing conduit non è riuscito:\n{e}")
+            self.log_msg(f"Error splitting the connected conduit: {e}")
+            QMessageBox.warning(self, "Warning", f"The new alignment was created, but the existing conduit could not be split:\n{e}")
 
     def _add_connection_node_to_node_layer(self, conn, conn_node_id, prefix):
         """Add the connection node to the selected node layer, when available."""
@@ -5461,7 +7554,7 @@ class SewerSWMMBuilderDialog(QDialog):
             if "node_id" in names:
                 for f in node_layer.getFeatures():
                     if str(f["node_id"]).strip() == str(conn_node_id):
-                        self.log_msg(f"Nodo collegamento {conn_node_id} già presente nel layer nodi.")
+                        self.log_msg(f"Connection node {conn_node_id} is already in the node layer.")
                         return
             f = QgsFeature(node_layer.fields())
             f.setGeometry(QgsGeometry.fromPointXY(conn["point"]))
@@ -5478,9 +7571,9 @@ class SewerSWMMBuilderDialog(QDialog):
                 if not node_layer.commitChanges():
                     raise Exception('Failed to commit the connection node.')
             node_layer.triggerRepaint()
-            self.log_msg(f"Nodo di collegamento {conn_node_id} creato nel layer pozzetti con q_scorr={conn['q_scorr']:.3f} m.")
+            self.log_msg(f"Connection node {conn_node_id} added to the manhole layer with invert {conn['q_scorr']:.3f} m.")
         except Exception as e:
-            self.log_msg(f"ERRORE creazione nodo collegamento: {e}")
+            self.log_msg(f"Error creating the connection node: {e}")
     def create_nodes_from_trace_dtm(self):
         """Create manholes along the alignment at a fixed spacing and sample ground elevations from the DTM."""
         try:
@@ -5623,11 +7716,11 @@ class SewerSWMMBuilderDialog(QDialog):
                     self.cmb_nodi.setCurrentIndex(idx)
             if conn_to_existing_node:
                 self.log_msg(f"Snapped to existing node {conn_node_override}: the terminal manhole has been added to the pipe profile with the same node_id, without splitting the existing conduit.")
-            self.log_msg(f"Creati {count} pozzetti da tracciato + DTM: {out_path}")
+            self.log_msg(f"Created {count} manholes from the alignment and DEM: {out_path}")
             msg_extra = (f"\n\nSnapped to existing node {conn_node_override}: the pipe profile reaches the existing node. In SWMM, nodes with the same ID are handled as a single node." if conn_to_existing_node else "")
-            QMessageBox.information(self, "Sewer Builder", f"Pozzetti creati correttamente:\n{out_path}" + msg_extra)
+            QMessageBox.information(self, "Sewer Builder", f"Manholes created:\n{out_path}" + msg_extra)
         except Exception as e:
-            self.log_msg(f"ERRORE creazione pozzetti da tracciato: {e}")
+            self.log_msg(f"Error creating manholes from the alignment: {e}")
             QMessageBox.critical(self, "Error", str(e))
 
     def edit_existing_profile_from_combo(self, combo):
@@ -5639,11 +7732,1256 @@ class SewerSWMMBuilderDialog(QDialog):
             if not self._select_layer_in_combo(self.cmb_nodi, lyr):
                 self.refresh_layers()
                 self._select_layer_in_combo(self.cmb_nodi, lyr)
-            self.log_msg(f"Apro editor profilo esistente: {lyr.name()}")
-            self.calculate_profile_from_nodes(allow_manual_nodes=False)
+            self.log_msg(f"Opening the existing profile editor: {lyr.name()}")
+            self.calculate_profile_from_nodes(allow_manual_nodes=True)
         except Exception as e:
-            self.log_msg(f"ERRORE apertura profilo esistente: {e}")
+            self.log_msg(f"Error opening the existing profile: {e}")
             QMessageBox.critical(self, "Error", str(e))
+
+    def _mapped_value(self, feature, mapping, key, default=None):
+        field_name = mapping.get(key, "")
+        if not field_name:
+            return default
+        try:
+            value = feature[field_name]
+            return default if value in (None, "") else value
+        except Exception:
+            return default
+
+    def _write_verified_network_layer(self, layer, gpkg_path, layer_name, overwrite_file=False):
+        if hasattr(QgsVectorFileWriter, "SaveVectorOptions") and hasattr(QgsVectorFileWriter, "writeAsVectorFormatV2"):
+            options = QgsVectorFileWriter.SaveVectorOptions()
+            options.driverName = "GPKG"
+            options.layerName = layer_name
+            options.fileEncoding = "UTF-8"
+            options.actionOnExistingFile = (
+                QgsVectorFileWriter.CreateOrOverwriteFile if overwrite_file
+                else QgsVectorFileWriter.CreateOrOverwriteLayer
+            )
+            result = QgsVectorFileWriter.writeAsVectorFormatV2(
+                layer, gpkg_path, QgsProject.instance().transformContext(), options
+            )
+            error_code = result[0] if isinstance(result, tuple) else result
+        else:
+            error = QgsVectorFileWriter.writeAsVectorFormat(layer, gpkg_path, "UTF-8", layer.crs(), "GPKG")
+            error_code = error[0] if isinstance(error, tuple) else error
+        if error_code not in (0, QgsVectorFileWriter.NoError):
+            raise Exception(f"Unable to write GeoPackage layer '{layer_name}' (error {error_code}).")
+
+    def _build_existing_network_branches(self, nodes, conduits):
+        """Split a directed network into maximal paths between topology break nodes."""
+        incoming = {node_id: [] for node_id in nodes}
+        outgoing = {node_id: [] for node_id in nodes}
+        for index, conduit in enumerate(conduits):
+            incoming.setdefault(conduit["to_node"], []).append(index)
+            outgoing.setdefault(conduit["from_node"], []).append(index)
+
+        visited = set()
+        paths = []
+
+        def walk(start_edge):
+            edge_indices = []
+            node_ids = []
+            current_edge = start_edge
+            while current_edge is not None and current_edge not in visited:
+                visited.add(current_edge)
+                edge = conduits[current_edge]
+                if not node_ids:
+                    node_ids.append(edge["from_node"])
+                node_ids.append(edge["to_node"])
+                edge_indices.append(current_edge)
+                end_node = edge["to_node"]
+                next_edges = outgoing.get(end_node, [])
+                if len(incoming.get(end_node, [])) == 1 and len(next_edges) == 1 and next_edges[0] not in visited:
+                    current_edge = next_edges[0]
+                else:
+                    current_edge = None
+            if edge_indices:
+                paths.append((node_ids, edge_indices))
+
+        # A branch begins after every source, merge or split node.
+        for node_id in sorted(nodes):
+            in_degree = len(incoming.get(node_id, []))
+            out_edges = outgoing.get(node_id, [])
+            if in_degree != 1 or len(out_edges) != 1:
+                for edge_index in out_edges:
+                    if edge_index not in visited:
+                        walk(edge_index)
+
+        # Preserve closed loops or disconnected components that have no break node.
+        for edge_index in range(len(conduits)):
+            if edge_index not in visited:
+                walk(edge_index)
+
+        branches = []
+        for number, (node_ids, edge_indices) in enumerate(paths, start=1):
+            edges = [conduits[index] for index in edge_indices]
+            length = sum(float(edge.get("length", 0.0) or 0.0) for edge in edges)
+            branch_id = f"B{number:02d}"
+            branches.append({
+                "branch_id": branch_id,
+                "node_ids": node_ids,
+                "edge_ids": [edge.get("link_id", "") for edge in edges],
+                "edge_lengths": [float(edge.get("length", 0.0) or 0.0) for edge in edges],
+                "length": length,
+                "label": f"{branch_id}: {node_ids[0]} → {node_ids[-1]}  |  {len(edges)} conduits, {length:.1f} m",
+            })
+        return branches
+
+    def _make_existing_branch_profile_layer(self, branch):
+        master = QgsProject.instance().mapLayer(self.imported_existing_node_layer_id)
+        if master is None or not master.isValid():
+            raise Exception("The verified master node layer is no longer available.")
+        fields = QgsFields(master.fields())
+        if "branch" not in fields.names():
+            fields.append(QgsField("branch", QVariant.String))
+        if "profile_src" not in fields.names():
+            fields.append(QgsField("profile_src", QVariant.String))
+        if "manual_fields" not in fields.names():
+            fields.append(QgsField("manual_fields", QVariant.String))
+        layer_name = f"existing_profile_{branch['branch_id']}"
+        memory = QgsVectorLayer(f"Point?crs={master.crs().authid()}", layer_name, "memory")
+        provider = memory.dataProvider(); provider.addAttributes(fields); memory.updateFields()
+        source_features = {}
+        for feature in master.getFeatures():
+            node_id = self.attr(feature, ["node_id", "NODE_ID", "id", "ID"])
+            if node_id is not None:
+                source_features[str(node_id)] = feature
+        manual_edges_by_id = {}
+        manual_edges_by_pair = {}
+        manual_node_inverts = {}
+        manual_node_fields = set()
+        conduit_layer = QgsProject.instance().mapLayer(self.imported_existing_conduit_layer_id)
+        if conduit_layer is not None and conduit_layer.isValid():
+            for conduit in conduit_layer.getFeatures():
+                conduit_id = self.attr(conduit, ["cond_id", "COND_ID", "link_id", "id", "ID"])
+                edit_source = self.attr(conduit, ["edit_source"], "")
+                if str(edit_source or "").strip().lower() != "manual":
+                    continue
+                from_node = self.attr(conduit, ["id_monte", "from_node"])
+                to_node = self.attr(conduit, ["id_valle", "to_node"])
+                changed = {
+                    value.strip() for value in str(self.attr(conduit, ["manual_fields"], "") or "").split(",")
+                    if value.strip()
+                }
+                # Compatibility with conduits edited in v1.5.6/v1.5.7, when
+                # only the row-level manual flag was stored.
+                if not changed:
+                    changed = {"z_monte", "z_valle", "length", "pendenza", "diam_m", "roughness", "materiale"}
+                data = {"feature": conduit, "changed": changed}
+                if conduit_id is not None:
+                    manual_edges_by_id[str(conduit_id)] = data
+                if from_node is not None and to_node is not None:
+                    manual_edges_by_pair[(str(from_node), str(to_node))] = data
+                    if "z_monte" in changed:
+                        manual_node_inverts[str(from_node)] = self.attr_float(conduit, ["z_monte"], None)
+                        manual_node_fields.add(str(from_node))
+                    if "z_valle" in changed:
+                        manual_node_inverts[str(to_node)] = self.attr_float(conduit, ["z_valle"], None)
+                        manual_node_fields.add(str(to_node))
+        chainage = 0.0
+        for position, node_id in enumerate(branch["node_ids"]):
+            source = source_features.get(str(node_id))
+            if source is None:
+                raise Exception(f"Node '{node_id}' is missing from the verified master layer.")
+            output = QgsFeature(memory.fields())
+            output.setGeometry(QgsGeometry(source.geometry()))
+            for field_name in master.fields().names():
+                output[field_name] = source[field_name]
+            distance = 0.0 if position == 0 else float(branch["edge_lengths"][position - 1])
+            chainage += distance
+            output["pk"] = chainage
+            output["Distance"] = distance
+            output["branch"] = branch["branch_id"]
+            profile_fields = {"invert_elevation"} if str(node_id) in manual_node_fields else set()
+            if str(node_id) in manual_node_inverts and manual_node_inverts[str(node_id)] is not None:
+                output["q_scorr"] = manual_node_inverts[str(node_id)]
+                output["invert_elevation"] = manual_node_inverts[str(node_id)]
+            manual_data = None
+            if position > 0:
+                pair = (str(branch["node_ids"][position - 1]), str(node_id))
+                manual_data = manual_edges_by_pair.get(pair)
+                if manual_data is None and position - 1 < len(branch.get("edge_ids", [])):
+                    manual_data = manual_edges_by_id.get(str(branch["edge_ids"][position - 1]))
+            if manual_data is not None:
+                conduit = manual_data["feature"]
+                changed = manual_data["changed"]
+                if "length" in changed:
+                    output["Distance"] = self.attr_float(conduit, ["length", "Lenght"], distance)
+                    profile_fields.add("Distance")
+                if "pendenza" in changed:
+                    output["pendenza"] = self.attr_float(conduit, ["pendenza", "Slope"], None)
+                    profile_fields.add("pendenza")
+                if "diam_m" in changed:
+                    output["diam_m"] = self.attr_float(conduit, ["diam_m", "D"], None)
+                    profile_fields.add("D")
+                if "z_valle" in changed:
+                    profile_fields.add("invert_elevation")
+                output["manual_fields"] = ",".join(sorted(profile_fields))
+                output["profile_src"] = "manual"
+            else:
+                # A segment belongs to the downstream row in the profile. It
+                # must be highlighted when either endpoint invert was rebuilt,
+                # not only when the downstream endpoint was rebuilt.
+                endpoint_sources = []
+                for endpoint_id in branch["node_ids"][max(0, position - 1):position + 1]:
+                    endpoint_feature = source_features.get(str(endpoint_id))
+                    endpoint_source = (
+                        str(endpoint_feature["source_invert"] or "").lower()
+                        if endpoint_feature is not None and "source_invert" in endpoint_feature.fields().names()
+                        else ""
+                    )
+                    endpoint_sources.append(endpoint_source)
+                if position > 0 and any("manual" in value for value in endpoint_sources):
+                    output["profile_src"] = "manual"
+                elif position > 0 and any(
+                    any(token in value for token in ("interpol", "default", "conduit", "calculated", "automatic"))
+                    for value in endpoint_sources
+                ):
+                    output["profile_src"] = "automatic"
+                if profile_fields:
+                    output["manual_fields"] = ",".join(sorted(profile_fields))
+                    output["profile_src"] = "manual"
+            provider.addFeature(output)
+        memory.updateExtents()
+        memory.setCustomProperty("sewerbuilder/existing_branch", branch["branch_id"])
+        return memory
+
+    def apply_imported_branch_profile(self, rows, branch_id):
+        """Write corrected branch values back to the verified nodes and conduits."""
+        master = QgsProject.instance().mapLayer(self.imported_existing_node_layer_id)
+        if master is None or not master.isValid():
+            raise Exception("Cannot update the verified network: the master node layer is unavailable.")
+        feature_by_node = {}
+        for feature in master.getFeatures():
+            node_id = self.attr(feature, ["node_id", "NODE_ID", "id", "ID"])
+            if node_id is not None:
+                feature_by_node[str(node_id)] = feature.id()
+        # Store both profile elevations explicitly. The verified master node
+        # layer normally has one feature per node, so duplicate rows used to
+        # draw an invert drop cannot otherwise survive the profile save.
+        missing_drop_fields = []
+        if "invert_top" not in master.fields().names():
+            missing_drop_fields.append(QgsField("invert_top", QVariant.Double))
+        if "invert_bottom" not in master.fields().names():
+            missing_drop_fields.append(QgsField("invert_bottom", QVariant.Double))
+        if "has_drop" not in master.fields().names():
+            missing_drop_fields.append(QgsField("has_drop", QVariant.Int))
+        if missing_drop_fields:
+            master.startEditing()
+            for field in missing_drop_fields:
+                if not master.addAttribute(field):
+                    master.rollBack()
+                    raise Exception("Unable to add invert-drop fields to the verified node layer.")
+            if not master.commitChanges():
+                master.rollBack()
+                raise Exception("Unable to update the verified node schema for invert drops.")
+
+        profile_levels = {}
+        for row in rows:
+            row_node_id = str(row.get("node_id"))
+            z_value = _to_float(row.get("invert_elevation"), None)
+            if z_value is None:
+                continue
+            levels = profile_levels.setdefault(row_node_id, [])
+            levels.append(float(z_value))
+        field_names = master.fields().names()
+        field_indexes = {name: master.fields().indexFromName(name) for name in field_names}
+        updates = {
+            "elevaz": "ground_elevation", "ground_elevation": "ground_elevation",
+            "q_scorr": "invert_elevation", "invert_elevation": "invert_elevation",
+            "prof_scav": "excavation_depth", "diam_m": "D", "materiale": "materiale",
+            "pendenza": "pendenza",
+        }
+        master.startEditing()
+        changed = 0
+        for row in rows:
+            row_node_id = str(row.get("node_id"))
+            feature_id = feature_by_node.get(row_node_id)
+            if feature_id is None:
+                geometry = row.get("geometry")
+                if geometry is None or geometry.isEmpty():
+                    continue
+                added = QgsFeature(master.fields())
+                added.setGeometry(QgsGeometry(geometry))
+                values = {
+                    "node_id": row_node_id,
+                    "elevaz": row.get("ground_elevation"),
+                    "ground_elevation": row.get("ground_elevation"),
+                    "q_scorr": row.get("invert_elevation"),
+                    "invert_elevation": row.get("invert_elevation"),
+                    "prof_scav": row.get("excavation_depth"),
+                    "pk": row.get("pk"), "Distance": row.get("Distance"),
+                    "pendenza": row.get("pendenza"), "diam_m": row.get("D"),
+                    "materiale": row.get("materiale"),
+                    "source_ground": "profile_editor",
+                    "source_invert": "profile_editor_" + str(row.get("profile_change_source") or "automatic"),
+                    "qa_status": f"ADDED_PROFILE_{branch_id}",
+                }
+                for field_name, value in values.items():
+                    if field_name in field_names:
+                        added[field_name] = value
+                if not master.addFeature(added):
+                    raise Exception(f"The new node '{row_node_id}' could not be added to the verified network.")
+                feature_by_node[row_node_id] = added.id()
+                feature_id = added.id()
+            for target_field, row_key in updates.items():
+                field_index = field_indexes.get(target_field, -1)
+                value = row.get(row_key)
+                if row_key == "invert_elevation" and profile_levels.get(row_node_id):
+                    value = min(profile_levels[row_node_id])
+                if field_index >= 0 and value is not None:
+                    master.changeAttributeValue(feature_id, field_index, value)
+            levels = profile_levels.get(row_node_id, [])
+            if levels:
+                z_top = max(levels)
+                z_bottom = min(levels)
+                master.changeAttributeValue(feature_id, field_indexes["invert_top"], z_top)
+                master.changeAttributeValue(feature_id, field_indexes["invert_bottom"], z_bottom)
+                master.changeAttributeValue(
+                    feature_id, field_indexes["has_drop"],
+                    1 if abs(z_top - z_bottom) > 1e-9 else 0,
+                )
+            qa_index = field_indexes.get("qa_status", -1)
+            if qa_index >= 0:
+                master.changeAttributeValue(feature_id, qa_index, f"EDITED_PROFILE_{branch_id}")
+            source_ground_index = field_indexes.get("source_ground", -1)
+            if source_ground_index >= 0:
+                master.changeAttributeValue(feature_id, source_ground_index, "profile_editor")
+            source_invert_index = field_indexes.get("source_invert", -1)
+            if source_invert_index >= 0:
+                change_source = str(row.get("profile_change_source") or "automatic").lower()
+                master.changeAttributeValue(feature_id, source_invert_index, f"profile_editor_{change_source}")
+            changed += 1
+        if not master.commitChanges():
+            master.rollBack()
+            raise Exception("The corrected branch could not be written back to the verified network layer.")
+        master.triggerRepaint()
+        self._select_layer_in_combo(self.cmb_nodi, master)
+        conduit_layer = QgsProject.instance().mapLayer(self.imported_existing_conduit_layer_id)
+        changed_conduits = 0
+        branch = next(
+            (item for item in self.imported_existing_branches if str(item.get("branch_id")) == str(branch_id)),
+            None,
+        )
+        if conduit_layer is not None and conduit_layer.isValid() and branch is not None:
+            # Aggregate duplicate profile rows created by an invert drop.
+            # The downstream conduit leaves from the node bottom, while the
+            # upstream conduit reaches the higher, pre-drop elevation.
+            profile_by_node = {}
+            for row in rows:
+                node_id = str(row.get("node_id"))
+                item = profile_by_node.setdefault(node_id, {
+                    "row": row, "rows": [], "z_top": None, "z_bottom": None,
+                })
+                item["rows"].append(row)
+                z_value = _to_float(row.get("invert_elevation"), None)
+                if z_value is not None:
+                    item["z_top"] = z_value if item["z_top"] is None else max(item["z_top"], z_value)
+                    item["z_bottom"] = z_value if item["z_bottom"] is None else min(item["z_bottom"], z_value)
+                # Prefer the downstream/bottom row as representative for node
+                # and segment properties when a drop duplicates the node.
+                if _to_float(row.get("salto_fondo"), 0.0):
+                    item["row"] = row
+            row_by_node = {node_id: item["row"] for node_id, item in profile_by_node.items()}
+            conduit_by_id = {}
+            for feature in conduit_layer.getFeatures():
+                conduit_id = self.attr(feature, ["cond_id", "COND_ID", "link_id", "id", "ID"])
+                if conduit_id is not None:
+                    conduit_by_id[str(conduit_id)] = QgsFeature(feature)
+            conduit_fields = conduit_layer.fields()
+            conduit_indexes = {
+                name: conduit_fields.indexFromName(name) for name in conduit_fields.names()
+            }
+            # GeoPackage exposes its OGR primary key (normally ``fid``) as a
+            # layer field. It must never be copied to a newly split conduit:
+            # OGR assigns a fresh value when the feature is inserted.
+            conduit_pk_fields = {"fid", "ogc_fid"}
+            try:
+                for pk_index in conduit_layer.dataProvider().pkAttributeIndexes():
+                    if 0 <= int(pk_index) < conduit_fields.count():
+                        conduit_pk_fields.add(str(conduit_fields.at(int(pk_index)).name()).lower())
+            except Exception:
+                pass
+            conduit_layer.startEditing()
+            node_ids = list(branch.get("node_ids", []))
+            edge_ids = list(branch.get("edge_ids", []))
+            edge_lengths = list(branch.get("edge_lengths", []))
+            new_branch_nodes = [str(node_ids[0])] if node_ids else []
+            new_branch_edges = []
+            new_branch_lengths = []
+            for edge_position, edge_id in enumerate(edge_ids):
+                if edge_position + 1 >= len(node_ids):
+                    continue
+                source_feature = conduit_by_id.get(str(edge_id))
+                upstream = row_by_node.get(str(node_ids[edge_position]), {})
+                downstream = row_by_node.get(str(node_ids[edge_position + 1]), {})
+                if source_feature is None or not upstream or not downstream:
+                    continue
+                pk_from = float(_to_float(upstream.get("pk"), 0.0) or 0.0)
+                pk_to = float(_to_float(downstream.get("pk"), pk_from) or pk_from)
+                low_pk, high_pk = sorted((pk_from, pk_to))
+                inserted_rows = sorted([
+                    item["row"] for inserted_id, item in profile_by_node.items()
+                    if bool(item["row"].get("nodo_manuale"))
+                    and inserted_id not in (str(node_ids[edge_position]), str(node_ids[edge_position + 1]))
+                    and low_pk < float(_to_float(item["row"].get("pk"), low_pk) or low_pk) < high_pk
+                ], key=lambda item: float(_to_float(item.get("pk"), 0.0) or 0.0))
+                segment_rows = [upstream] + inserted_rows + [downstream]
+                source_geom = source_feature.geometry()
+                source_length = float(source_geom.length())
+                if inserted_rows:
+                    conduit_layer.deleteFeature(source_feature.id())
+
+                for segment_index in range(len(segment_rows) - 1):
+                    row_from = segment_rows[segment_index]
+                    row_to = segment_rows[segment_index + 1]
+                    if abs(pk_to - pk_from) < 1e-12:
+                        frac_from, frac_to = 0.0, 1.0
+                    else:
+                        frac_from = (float(row_from.get("pk")) - pk_from) / (pk_to - pk_from)
+                        frac_to = (float(row_to.get("pk")) - pk_from) / (pk_to - pk_from)
+                    segment_geom = self.extract_subline(
+                        source_geom,
+                        max(0.0, min(1.0, frac_from)) * source_length,
+                        max(0.0, min(1.0, frac_to)) * source_length,
+                    ) if inserted_rows else QgsGeometry(source_geom)
+                    if segment_geom is None or segment_geom.isEmpty():
+                        raise Exception(f"Unable to split conduit '{edge_id}' at the new node.")
+                    segment_length = float(segment_geom.length())
+                    from_profile = profile_by_node.get(str(row_from.get("node_id")), {})
+                    to_profile = profile_by_node.get(str(row_to.get("node_id")), {})
+                    # Same convention already used by Create a new network:
+                    # outgoing pipe = z_bottom; incoming pipe = z_top.
+                    z_from = from_profile.get("z_bottom")
+                    z_to = to_profile.get("z_top")
+                    diameter = _to_float(row_to.get("D"), None)
+                    if diameter is None:
+                        diameter = _to_float(row_from.get("D"), None)
+                    slope = ((z_from - z_to) / segment_length) if z_from is not None and z_to is not None and segment_length > 0 else None
+                    segment_id = str(edge_id) if not inserted_rows else f"{edge_id}_{segment_index + 1}"
+                    conduit_updates = {
+                        "cond_id": segment_id,
+                        "id_monte": str(row_from.get("node_id")), "from_node": str(row_from.get("node_id")),
+                        "id_valle": str(row_to.get("node_id")), "to_node": str(row_to.get("node_id")),
+                        "z_monte": z_from, "z_valle": z_to,
+                        "length": segment_length, "Lenght": segment_length,
+                        "pendenza": slope, "Slope": slope, "diam_m": diameter,
+                        "diameter_src": "profile_editor" if diameter is not None else "to_complete_in_profile",
+                        "edit_source": "profile_editor",
+                        "qa_status": f"EDITED_PROFILE_{branch_id}" if diameter is not None else "MISSING_DIAMETER",
+                    }
+                    if inserted_rows:
+                        segment = QgsFeature(conduit_fields)
+                        segment.setId(-1)
+                        segment.setGeometry(segment_geom)
+                        for field_name in conduit_fields.names():
+                            if str(field_name).lower() in conduit_pk_fields:
+                                continue
+                            segment[field_name] = source_feature[field_name]
+                        for field_name, value in conduit_updates.items():
+                            if field_name in conduit_fields.names():
+                                segment[field_name] = value
+                        if not conduit_layer.addFeature(segment):
+                            raise Exception(f"Unable to create segment '{segment_id}'.")
+                    else:
+                        for field_name, value in conduit_updates.items():
+                            field_index = conduit_indexes.get(field_name, -1)
+                            if field_index >= 0:
+                                conduit_layer.changeAttributeValue(source_feature.id(), field_index, value)
+                    new_branch_edges.append(segment_id)
+                    new_branch_lengths.append(segment_length)
+                    new_branch_nodes.append(str(row_to.get("node_id")))
+                    changed_conduits += 1
+            if not conduit_layer.commitChanges():
+                conduit_layer.rollBack()
+                raise Exception("The corrected branch could not be written back to the verified conduit layer.")
+            conduit_layer.triggerRepaint()
+            branch["node_ids"] = new_branch_nodes
+            branch["edge_ids"] = new_branch_edges
+            branch["edge_lengths"] = new_branch_lengths
+            branch["length"] = sum(new_branch_lengths)
+            if new_branch_nodes:
+                branch["label"] = (
+                    f"{branch_id}: {new_branch_nodes[0]} → {new_branch_nodes[-1]}  |  "
+                    f"{len(new_branch_edges)} conduits, {sum(new_branch_lengths):.1f} m"
+                )
+        if conduit_layer is not None:
+            self._select_layer_in_combo(self.cmb_condotte, conduit_layer)
+        self.lbl_existing_network_status.setText(
+            f"Branch {branch_id} saved: {changed} nodes and {changed_conduits} conduits updated in the complete verified network. "
+            "The full network remains selected for catchment creation and SWMM simulation."
+        )
+        self.log_msg(self.lbl_existing_network_status.text())
+
+    def import_existing_network(self):
+        """Normalize sparse existing node/conduit layers for profile editing and SWMM."""
+        self._clear_existing_branch_highlight()
+        try:
+            node_layer = self.get_layer(self.cmb_existing_nodes)
+            conduit_layer = self.get_layer(self.cmb_existing_conduits)
+            if not node_layer or QgsWkbTypes.geometryType(node_layer.wkbType()) != QgsWkbTypes.PointGeometry:
+                raise Exception("Select a valid existing point node layer.")
+            if not conduit_layer or QgsWkbTypes.geometryType(conduit_layer.wkbType()) != QgsWkbTypes.LineGeometry:
+                raise Exception("Select a valid existing line conduit layer.")
+            dtm_layer = self.get_layer(self.cmb_existing_dtm) if self.cmb_existing_dtm.currentData() else None
+            if dtm_layer is not None and not isinstance(dtm_layer, QgsRasterLayer):
+                dtm_layer = None
+
+            mapping_dialog = ExistingNetworkFieldMappingDialog(self, node_layer, conduit_layer)
+            if mapping_dialog.exec_() != QDialog.Accepted:
+                return
+            mapping_all = mapping_dialog.mapping()
+            node_mapping = {key.split(".", 1)[1]: value for key, value in mapping_all.items() if key.startswith("node.")}
+            conduit_mapping = {key.split(".", 1)[1]: value for key, value in mapping_all.items() if key.startswith("conduit.")}
+
+            snap_tolerance = float(self.spn_existing_snap.value())
+            default_depth = float(self.spn_existing_depth.value())
+            outdir = self.txt_outdir.text().strip() or os.path.expanduser("~")
+            os.makedirs(outdir, exist_ok=True)
+            gpkg_path = os.path.join(outdir, "rete_esistente_verificata.gpkg")
+
+            nodes = {}
+            node_index = QgsSpatialIndex()
+            fid_to_node = {}
+            duplicate_ids = 0
+            for feature in node_layer.getFeatures():
+                geom = feature.geometry()
+                if not geom or geom.isEmpty():
+                    continue
+                point = geom.asPoint() if not geom.isMultipart() else geom.asMultiPoint()[0]
+                raw_id = self._mapped_value(feature, node_mapping, "node_id", None)
+                node_id = str(raw_id).strip() if raw_id not in (None, "") else f"N_{feature.id()}"
+                if node_id in nodes:
+                    duplicate_ids += 1
+                    node_id = f"{node_id}_{feature.id()}"
+                ground = _to_float(self._mapped_value(feature, node_mapping, "ground", None), None)
+                invert = _to_float(self._mapped_value(feature, node_mapping, "invert", None), None)
+                depth = _to_float(self._mapped_value(feature, node_mapping, "depth", None), None)
+                ground_source = "attribute" if ground is not None else "missing"
+                invert_source = "attribute" if invert is not None else "missing"
+                if ground is None and dtm_layer is not None:
+                    ground = self.sample_dtm_value(dtm_layer, QgsPointXY(point), node_layer.crs())
+                    if ground is not None:
+                        ground_source = "DTM"
+                if ground is None and invert is not None and depth is not None:
+                    ground = float(invert) + float(depth)
+                    ground_source = "invert+depth"
+                nodes[node_id] = {
+                    "feature": feature,
+                    "geometry": QgsGeometry(geom),
+                    "point": QgsPointXY(point),
+                    "ground": ground,
+                    "invert": invert,
+                    "depth": depth,
+                    "ground_source": ground_source,
+                    "invert_source": invert_source,
+                    "invert_candidates": [],
+                    "incoming": 0,
+                    "outgoing": 0,
+                    "pk": None,
+                    "diameter": None,
+                    "material": "",
+                    "ref_length": 0.0,
+                    "ref_slope": None,
+                    "qa": [],
+                }
+                node_index.addFeature(feature)
+                fid_to_node[feature.id()] = node_id
+
+            if len(nodes) < 2:
+                raise Exception("The existing node layer must contain at least two valid points.")
+
+            conduit_to_node_transform = None
+            if conduit_layer.crs() != node_layer.crs():
+                conduit_to_node_transform = QgsCoordinateTransform(
+                    conduit_layer.crs(), node_layer.crs(), QgsProject.instance()
+                )
+
+            def nearest_node(point):
+                query = QgsPointXY(point)
+                if conduit_to_node_transform is not None:
+                    query = QgsPointXY(conduit_to_node_transform.transform(query))
+                nearest_ids = node_index.nearestNeighbor(query, 1)
+                if not nearest_ids:
+                    return None, None
+                fid = nearest_ids[0]
+                node_id = fid_to_node.get(fid)
+                if not node_id:
+                    return None, None
+                distance = nodes[node_id]["point"].distance(query)
+                return (node_id, distance) if distance <= snap_tolerance else (None, distance)
+
+            conduits = []
+            conduit_ids = set()
+            unresolved_links = 0
+            for feature in conduit_layer.getFeatures():
+                geom = feature.geometry()
+                line = self.first_polyline(geom) if geom and not geom.isEmpty() else None
+                if not line or len(line) < 2:
+                    continue
+                link_id_raw = self._mapped_value(feature, conduit_mapping, "link_id", None)
+                link_id = str(link_id_raw).strip() if link_id_raw not in (None, "") else f"C_{feature.id()}"
+                if link_id in conduit_ids:
+                    link_id = f"{link_id}_{feature.id()}"
+                conduit_ids.add(link_id)
+                from_raw = self._mapped_value(feature, conduit_mapping, "from_node", None)
+                to_raw = self._mapped_value(feature, conduit_mapping, "to_node", None)
+                from_node = str(from_raw).strip() if from_raw not in (None, "") else ""
+                to_node = str(to_raw).strip() if to_raw not in (None, "") else ""
+                topology_source = "fields"
+                if from_node not in nodes:
+                    from_node, _distance = nearest_node(line[0])
+                    topology_source = "geometry_snap"
+                if to_node not in nodes:
+                    to_node, _distance = nearest_node(line[-1])
+                    topology_source = "geometry_snap"
+                if not from_node or not to_node or from_node == to_node:
+                    unresolved_links += 1
+                    continue
+
+                z_from = _to_float(self._mapped_value(feature, conduit_mapping, "z_from", None), None)
+                z_to = _to_float(self._mapped_value(feature, conduit_mapping, "z_to", None), None)
+                if z_from is not None:
+                    nodes[from_node]["invert_candidates"].append(float(z_from))
+                if z_to is not None:
+                    nodes[to_node]["invert_candidates"].append(float(z_to))
+                length_geom = float(geom.length())
+                length = _to_float(self._mapped_value(feature, conduit_mapping, "length", None), None)
+                if length is None or length <= 0:
+                    length = length_geom
+                diameter = _to_float(self._mapped_value(feature, conduit_mapping, "diameter", None), None)
+                if diameter is None or diameter <= 0:
+                    diameter = None
+                    diameter_source = "missing"
+                    diameter_inferred = True
+                else:
+                    diameter = float(diameter)
+                    diameter_source = "attribute"
+                    diameter_inferred = False
+                roughness = _to_float(self._mapped_value(feature, conduit_mapping, "roughness", None), 0.013)
+                slope = _to_float(self._mapped_value(feature, conduit_mapping, "slope", None), None)
+                material = self._mapped_value(feature, conduit_mapping, "material", "")
+                conduits.append({
+                    "feature": feature,
+                    "geometry": QgsGeometry(geom),
+                    "link_id": link_id,
+                    "from_node": from_node,
+                    "to_node": to_node,
+                    "z_from": z_from,
+                    "z_to": z_to,
+                    "length": max(float(length), 0.001),
+                    "diameter": diameter,
+                    "diameter_source": diameter_source,
+                    "diameter_inferred": diameter_inferred,
+                    "roughness": float(roughness or 0.013),
+                    "slope": slope,
+                    "material": str(material or ""),
+                    "topology_source": topology_source,
+                    "qa": [],
+                })
+                nodes[from_node]["outgoing"] += 1
+                nodes[to_node]["incoming"] += 1
+                for related_node in (nodes[from_node], nodes[to_node]):
+                    if not related_node["material"]:
+                        related_node["material"] = str(material or "")
+                    if related_node["ref_length"] <= 0:
+                        related_node["ref_length"] = max(float(length), 0.001)
+                    if related_node["ref_slope"] is None and slope is not None:
+                        related_node["ref_slope"] = float(slope)
+
+            if not conduits:
+                raise Exception("No valid conduit could be connected to the selected nodes within the snap tolerance.")
+
+            # Resolve every missing diameter from the immediately adjacent
+            # upstream/downstream conduits. The larger known diameter is used.
+            # Repeating the pass allows the rule to propagate through short
+            # incomplete sequences without ever introducing a default value.
+            incoming_conduits = {}
+            outgoing_conduits = {}
+            for conduit in conduits:
+                incoming_conduits.setdefault(conduit["to_node"], []).append(conduit)
+                outgoing_conduits.setdefault(conduit["from_node"], []).append(conduit)
+            changed = True
+            while changed:
+                changed = False
+                for conduit in conduits:
+                    if not conduit["diameter_inferred"]:
+                        continue
+                    upstream_values = [
+                        other["diameter"] for other in incoming_conduits.get(conduit["from_node"], [])
+                        if other is not conduit and other["diameter"] is not None
+                    ]
+                    downstream_values = [
+                        other["diameter"] for other in outgoing_conduits.get(conduit["to_node"], [])
+                        if other is not conduit and other["diameter"] is not None
+                    ]
+                    adjacent_values = upstream_values + downstream_values
+                    if adjacent_values:
+                        candidate = max(float(value) for value in adjacent_values)
+                        if conduit["diameter"] is None or candidate > float(conduit["diameter"]) + 1e-12:
+                            conduit["diameter"] = candidate
+                            conduit["diameter_source"] = "max_adjacent"
+                            if "DIAMETER_FROM_ADJACENT" not in conduit["qa"]:
+                                conduit["qa"].append("DIAMETER_FROM_ADJACENT")
+                            changed = True
+
+            unresolved_diameters = []
+            for conduit in conduits:
+                if conduit["diameter"] is None:
+                    unresolved_diameters.append(conduit["link_id"])
+                    conduit["diameter_source"] = "to_complete_in_profile"
+                    if "MISSING_DIAMETER" not in conduit["qa"]:
+                        conduit["qa"].append("MISSING_DIAMETER")
+
+            for conduit in conduits:
+                for related_node in (nodes[conduit["from_node"]], nodes[conduit["to_node"]]):
+                    if related_node["diameter"] is None and conduit["diameter"] is not None:
+                        related_node["diameter"] = float(conduit["diameter"])
+
+            for node_id, node in nodes.items():
+                if node["invert"] is None and node["invert_candidates"]:
+                    node["invert"] = sum(node["invert_candidates"]) / len(node["invert_candidates"])
+                    node["invert_source"] = "conduit"
+                if node["ground"] is None and node["invert"] is not None:
+                    node["ground"] = float(node["invert"]) + (float(node["depth"]) if node["depth"] is not None else default_depth)
+                    node["ground_source"] = "invert+default_depth"
+                if node["invert"] is None and node["ground"] is not None:
+                    node["invert"] = float(node["ground"]) - (float(node["depth"]) if node["depth"] is not None else default_depth)
+                    node["invert_source"] = "ground-default_depth"
+                if node["ground"] is None and node["invert"] is None:
+                    node["ground"] = 0.0
+                    node["invert"] = -default_depth
+                    node["ground_source"] = "unresolved_default"
+                    node["invert_source"] = "unresolved_default"
+                    node["qa"].append("CHECK_ELEVATIONS")
+                node["depth"] = max(float(node["ground"]) - float(node["invert"]), 0.0)
+                if node["incoming"] == 0:
+                    node["qa"].append("UPSTREAM_ROOT")
+                if node["outgoing"] == 0:
+                    node["qa"].append("TERMINAL_NODE")
+
+            # Fill conduit end elevations and calculate a topological distance from upstream roots.
+            adjacency = {}
+            indegree = {node_id: 0 for node_id in nodes}
+            for conduit in conduits:
+                conduit["z_from"] = float(conduit["z_from"]) if conduit["z_from"] is not None else float(nodes[conduit["from_node"]]["invert"])
+                conduit["z_to"] = float(conduit["z_to"]) if conduit["z_to"] is not None else float(nodes[conduit["to_node"]]["invert"])
+                calculated_slope = (conduit["z_from"] - conduit["z_to"]) / conduit["length"]
+                conduit["slope"] = float(conduit["slope"]) if conduit["slope"] is not None else calculated_slope
+                if calculated_slope < 0:
+                    conduit["qa"].append("ADVERSE_SLOPE")
+                adjacency.setdefault(conduit["from_node"], []).append((conduit["to_node"], conduit["length"]))
+                indegree[conduit["to_node"]] = indegree.get(conduit["to_node"], 0) + 1
+            queue = [node_id for node_id, degree in indegree.items() if degree == 0]
+            for node_id in queue:
+                nodes[node_id]["pk"] = 0.0
+            pos = 0
+            while pos < len(queue):
+                current = queue[pos]
+                pos += 1
+                for downstream, length in adjacency.get(current, []):
+                    candidate = float(nodes[current]["pk"] or 0.0) + float(length)
+                    if nodes[downstream]["pk"] is None or candidate > nodes[downstream]["pk"]:
+                        nodes[downstream]["pk"] = candidate
+                    indegree[downstream] -= 1
+                    if indegree[downstream] == 0:
+                        queue.append(downstream)
+            for node in nodes.values():
+                if node["pk"] is None:
+                    node["pk"] = 0.0
+                    node["qa"].append("CYCLE_OR_DISCONNECTED")
+
+            node_fields = QgsFields()
+            for name, field_type in [
+                ("node_id", QVariant.String), ("elevaz", QVariant.Double), ("ground_elevation", QVariant.Double),
+                ("q_scorr", QVariant.Double), ("invert_elevation", QVariant.Double), ("prof_scav", QVariant.Double),
+                ("invert_top", QVariant.Double), ("invert_bottom", QVariant.Double), ("has_drop", QVariant.Int),
+                ("pk", QVariant.Double), ("Distance", QVariant.Double), ("pendenza", QVariant.Double),
+                ("diam_m", QVariant.Double), ("materiale", QVariant.String), ("estradosso", QVariant.Double),
+                ("source_ground", QVariant.String),
+                ("source_invert", QVariant.String), ("qa_status", QVariant.String), ("original_fid", QVariant.Int),
+            ]:
+                node_fields.append(QgsField(name, field_type))
+            node_mem = QgsVectorLayer(f"Point?crs={node_layer.crs().authid()}", "existing_nodes_verified", "memory")
+            node_provider = node_mem.dataProvider(); node_provider.addAttributes(node_fields); node_mem.updateFields()
+            for node_id, node in nodes.items():
+                output = QgsFeature(node_mem.fields())
+                output.setGeometry(node["geometry"])
+                output.setAttributes([
+                    node_id, node["ground"], node["ground"], node["invert"], node["invert"], node["depth"],
+                    node["invert"], node["invert"], 0,
+                    node["pk"], node["ref_length"], node["ref_slope"], node["diameter"], node["material"],
+                    float(node["invert"]) + float(node["diameter"]) if node["diameter"] is not None else None,
+                    node["ground_source"], node["invert_source"],
+                    ";".join(node["qa"]) or "OK", int(node["feature"].id()),
+                ])
+                node_provider.addFeature(output)
+            node_mem.updateExtents()
+
+            conduit_fields = QgsFields()
+            for name, field_type in [
+                ("cond_id", QVariant.String), ("id_monte", QVariant.String), ("id_valle", QVariant.String),
+                ("from_node", QVariant.String), ("to_node", QVariant.String), ("z_monte", QVariant.Double),
+                ("z_valle", QVariant.Double), ("length", QVariant.Double), ("Lenght", QVariant.Double),
+                ("pendenza", QVariant.Double), ("Slope", QVariant.Double), ("diam_m", QVariant.Double),
+                ("roughness", QVariant.Double), ("materiale", QVariant.String), ("topology_src", QVariant.String),
+                ("diameter_src", QVariant.String), ("edit_source", QVariant.String), ("manual_fields", QVariant.String),
+                ("qa_status", QVariant.String), ("original_fid", QVariant.Int),
+            ]:
+                conduit_fields.append(QgsField(name, field_type))
+            conduit_mem = QgsVectorLayer(f"LineString?crs={conduit_layer.crs().authid()}", "existing_conduits_verified", "memory")
+            conduit_provider = conduit_mem.dataProvider(); conduit_provider.addAttributes(conduit_fields); conduit_mem.updateFields()
+            for conduit in conduits:
+                output = QgsFeature(conduit_mem.fields())
+                output.setGeometry(conduit["geometry"])
+                output.setAttributes([
+                    conduit["link_id"], conduit["from_node"], conduit["to_node"], conduit["from_node"], conduit["to_node"],
+                    conduit["z_from"], conduit["z_to"], conduit["length"], conduit["length"], conduit["slope"],
+                    conduit["slope"], conduit["diameter"], conduit["roughness"], conduit["material"],
+                    conduit["topology_source"], conduit["diameter_source"], "automatic", "", ";".join(conduit["qa"]) or "OK",
+                    int(conduit["feature"].id()),
+                ])
+                conduit_provider.addFeature(output)
+            conduit_mem.updateExtents()
+
+            self._write_verified_network_layer(node_mem, gpkg_path, "existing_nodes_verified", overwrite_file=True)
+            self._write_verified_network_layer(conduit_mem, gpkg_path, "existing_conduits_verified", overwrite_file=False)
+            loaded_nodes = QgsVectorLayer(f"{gpkg_path}|layername=existing_nodes_verified", "existing_nodes_verified", "ogr")
+            loaded_conduits = QgsVectorLayer(f"{gpkg_path}|layername=existing_conduits_verified", "existing_conduits_verified", "ogr")
+            if not loaded_nodes.isValid() or not loaded_conduits.isValid():
+                raise Exception("The normalized layers were written but could not be reloaded in QGIS.")
+            QgsProject.instance().addMapLayer(loaded_nodes)
+            QgsProject.instance().addMapLayer(loaded_conduits)
+            self.imported_existing_node_layer_id = loaded_nodes.id()
+            self.imported_existing_conduit_layer_id = loaded_conduits.id()
+            self.imported_existing_is_branched = any(
+                node["incoming"] > 1 or node["outgoing"] > 1 for node in nodes.values()
+            )
+            self.imported_existing_branches = self._build_existing_network_branches(nodes, conduits)
+            self.refresh_layers()
+            self._select_layer_in_combo(self.cmb_nodi, loaded_nodes)
+            self._select_layer_in_combo(self.cmb_condotte, loaded_conduits)
+            self._select_layer_in_combo(self.cmb_main_edit_pozzetti, loaded_nodes)
+            terminal_nodes = [node_id for node_id, node in nodes.items() if node["outgoing"] == 0]
+            if len(terminal_nodes) == 1:
+                self.txt_outfall.setText(terminal_nodes[0])
+                self.log_msg(f"Unique terminal node recognized as outfall: {terminal_nodes[0]}.")
+            elif len(terminal_nodes) > 1:
+                self.log_msg(
+                    "Multiple terminal nodes found: " + ", ".join(terminal_nodes) +
+                    ". Select the required final outfall(s) in window 4 before simulation."
+                )
+            self.btn_edit_imported_profile.setEnabled(True)
+            self.btn_build_existing_conduits.setEnabled(True)
+            self.btn_edit_existing_conduit_fields.setEnabled(True)
+            self.cmb_existing_branch.clear()
+            for branch_index, branch in enumerate(self.imported_existing_branches):
+                self.cmb_existing_branch.addItem(branch["label"], branch_index)
+            self.cmb_existing_branch.setEnabled(bool(self.imported_existing_branches))
+            self._update_existing_branch_profile_mode()
+            status = (
+                f"Imported {len(nodes)} nodes and {len(conduits)} conduits; "
+                f"identified {len(self.imported_existing_branches)} editable profile branches. "
+                f"Diameters to complete in the profile editor: {len(unresolved_diameters)}. "
+                f"Unresolved conduits excluded: {unresolved_links}; duplicate node IDs renamed: {duplicate_ids}. "
+                f"Output: {gpkg_path}"
+            )
+            self.lbl_existing_network_status.setText(status)
+            self.log_msg(status)
+            self.log_msg("The verified layers are now selected as SWMM inputs. Continue in tab 3 to create the catchment, then generate and run the model in tab 4.")
+            QMessageBox.information(
+                self, "Existing network imported",
+                status + "\n\nThe verified layers are already selected as SWMM inputs. You can edit the profile or continue with catchment creation and simulation."
+            )
+        except Exception as error:
+            self.log_msg(f"ERROR importing existing network: {error}")
+            QMessageBox.critical(self, "Existing network", str(error))
+
+    def open_imported_conduit_editor(self):
+        """Open the manual attribute editor for the complete verified conduit layer."""
+        try:
+            node_layer = QgsProject.instance().mapLayer(self.imported_existing_node_layer_id)
+            conduit_layer = QgsProject.instance().mapLayer(self.imported_existing_conduit_layer_id)
+            if node_layer is None or not node_layer.isValid() or conduit_layer is None or not conduit_layer.isValid():
+                raise Exception("Import and verify the existing network first.")
+            missing_tracking_fields = [
+                QgsField(name, QVariant.String)
+                for name in ("edit_source", "manual_fields")
+                if name not in conduit_layer.fields().names()
+            ]
+            if missing_tracking_fields:
+                conduit_layer.startEditing()
+                for field in missing_tracking_fields:
+                    if not conduit_layer.addAttribute(field):
+                        conduit_layer.rollBack()
+                        raise Exception("The manual-edit tracking fields could not be added to the conduit layer.")
+                if not conduit_layer.commitChanges():
+                    conduit_layer.rollBack()
+                    raise Exception("The conduit layer schema could not be updated for manual editing.")
+            dialog = ExistingConduitEditorDialog(self, conduit_layer, node_layer)
+            if dialog.exec_() == QDialog.Accepted:
+                self._select_layer_in_combo(self.cmb_nodi, node_layer)
+                self._select_layer_in_combo(self.cmb_condotte, conduit_layer)
+                status = (
+                    "Manual conduit fields saved. Run 'Create/update verified conduits' "
+                    "to validate the complete network before the SWMM simulation."
+                )
+                self.lbl_existing_network_status.setText(status)
+                self.log_msg(status)
+        except Exception as error:
+            QMessageBox.critical(self, "Conduit field editor", str(error))
+
+    def create_or_update_imported_network_conduits(self):
+        """Complete the verified conduit layer from the corrected master nodes."""
+        self._clear_existing_branch_highlight()
+        try:
+            node_layer = QgsProject.instance().mapLayer(self.imported_existing_node_layer_id)
+            conduit_layer = QgsProject.instance().mapLayer(self.imported_existing_conduit_layer_id)
+            if node_layer is None or not node_layer.isValid():
+                raise Exception("Import and verify the existing node layer first.")
+            if conduit_layer is None or not conduit_layer.isValid():
+                raise Exception("Import and verify the existing conduit layer first.")
+
+            nodes = {}
+            unresolved_nodes = []
+            for feature in node_layer.getFeatures():
+                node_id = self.attr(feature, ["node_id", "NODE_ID", "id", "ID"])
+                if node_id is None:
+                    continue
+                ground = self.attr_float(feature, ["ground_elevation", "elevaz", "quota_terr"], None)
+                invert = self.attr_float(feature, ["invert_elevation", "q_scorr", "quota_fondo"], None)
+                invert_top = self.attr_float(feature, ["invert_top"], invert)
+                invert_bottom = self.attr_float(feature, ["invert_bottom"], invert)
+                diameter = self.attr_float(feature, ["diam_m", "D", "diametro"], None)
+                if ground is None or invert is None:
+                    unresolved_nodes.append(str(node_id))
+                nodes[str(node_id)] = {
+                    "ground": ground,
+                    "invert": invert,
+                    "invert_top": invert_top if invert_top is not None else invert,
+                    "invert_bottom": invert_bottom if invert_bottom is not None else invert,
+                    # ``has_drop`` is persisted by the profile editor.  The
+                    # elevation comparison also keeps projects saved with an
+                    # earlier build compatible, where the flag may be absent
+                    # but the two profile levels are already available.
+                    "has_drop": (
+                        bool(_to_float(self.attr(feature, ["has_drop"], 0), 0.0))
+                        or (
+                            invert_top is not None and invert_bottom is not None
+                            and abs(float(invert_top) - float(invert_bottom)) > 1e-9
+                        )
+                    ),
+                    "profile_levels": (
+                        "invert_top" in feature.fields().names()
+                        and "invert_bottom" in feature.fields().names()
+                        and invert_top is not None and invert_bottom is not None
+                    ),
+                    "diameter": diameter,
+                    "material": self.attr(feature, ["materiale", "MATERIALE"], ""),
+                }
+            if unresolved_nodes:
+                raise Exception(
+                    "The following nodes still have incomplete elevations: "
+                    + ", ".join(unresolved_nodes[:20])
+                    + ("..." if len(unresolved_nodes) > 20 else "")
+                    + ". Open and save the corresponding profile branches first."
+                )
+
+            field_names = conduit_layer.fields().names()
+            indexes = {name: conduit_layer.fields().indexFromName(name) for name in field_names}
+            unresolved_conduits = []
+            updated = 0
+            conduit_layer.startEditing()
+            for feature in conduit_layer.getFeatures():
+                conduit_id = str(self.attr(feature, ["cond_id", "COND_ID", "link_id", "id", "ID"], feature.id()))
+                from_node = self.attr(feature, ["id_monte", "ID_MONTE", "from_node", "FROM_NODE"])
+                to_node = self.attr(feature, ["id_valle", "ID_VALLE", "to_node", "TO_NODE"])
+                upstream = nodes.get(str(from_node)) if from_node is not None else None
+                downstream = nodes.get(str(to_node)) if to_node is not None else None
+                geometry = feature.geometry()
+                if upstream is None or downstream is None or geometry is None or geometry.isEmpty():
+                    unresolved_conduits.append(conduit_id)
+                    continue
+                manual_edit = (
+                    "edit_source" in field_names
+                    and str(feature["edit_source"] or "").strip().lower() == "manual"
+                )
+                edit_source = (
+                    str(feature["edit_source"] or "").strip().lower()
+                    if "edit_source" in field_names else ""
+                )
+                qa_status = (
+                    str(feature["qa_status"] or "").strip().upper()
+                    if "qa_status" in field_names else ""
+                )
+                profile_edit = (
+                    edit_source == "profile_editor"
+                    or qa_status.startswith("EDITED_PROFILE_")
+                )
+                length = self.attr_float(feature, ["length", "Lenght"], None) if manual_edit else None
+                if length is None:
+                    length = float(geometry.length())
+                if length <= 0:
+                    unresolved_conduits.append(conduit_id)
+                    continue
+                # Same aggregation used by Create a new network:
+                # - outgoing conduit upstream elevation = lower node row;
+                # - incoming conduit downstream elevation = higher node row.
+                #
+                # A saved profile drop must override stale endpoint values on
+                # conduits previously marked as manual.  Manual values remain
+                # authoritative only at endpoints which are not affected by a
+                # drop.  This is deliberately resolved per endpoint because a
+                # conduit can enter a drop node, leave a drop node, or do both.
+                if manual_edit:
+                    z_from = self.attr_float(feature, ["z_monte"], None)
+                    z_to = self.attr_float(feature, ["z_valle"], None)
+                elif upstream["profile_levels"] or downstream["profile_levels"]:
+                    z_from = upstream["invert_bottom"]
+                    z_to = downstream["invert_top"]
+                elif profile_edit:
+                    z_from = self.attr_float(feature, ["z_monte"], None)
+                    z_to = self.attr_float(feature, ["z_valle"], None)
+                else:
+                    z_from = None
+                    z_to = None
+                if upstream["has_drop"]:
+                    z_from = upstream["invert_bottom"]
+                if downstream["has_drop"]:
+                    z_to = downstream["invert_top"]
+                if z_from is None:
+                    z_from = upstream["invert_bottom"]
+                if z_to is None:
+                    z_to = downstream["invert_top"]
+                diameter = self.attr_float(feature, ["diam_m", "D", "diametro"], None)
+                if diameter is None:
+                    adjacent = [value for value in (upstream["diameter"], downstream["diameter"]) if value is not None]
+                    diameter = max(adjacent) if adjacent else None
+                if diameter is None or diameter <= 0:
+                    unresolved_conduits.append(conduit_id)
+                endpoint_drop = upstream["has_drop"] or downstream["has_drop"]
+                slope = (
+                    self.attr_float(feature, ["pendenza", "Slope"], None)
+                    if manual_edit and not endpoint_drop else None
+                )
+                if slope is None:
+                    slope = (float(z_from) - float(z_to)) / length
+                values = {
+                    "z_monte": z_from, "z_valle": z_to,
+                    "length": length, "Lenght": length,
+                    "pendenza": slope, "Slope": slope,
+                    "diam_m": diameter,
+                    "materiale": self.attr(feature, ["materiale"], "") if manual_edit else (upstream["material"] or downstream["material"]),
+                    "diameter_src": "manual" if manual_edit and diameter is not None else ("profile_editor" if diameter is not None else "to_complete_in_profile"),
+                    "edit_source": "manual" if manual_edit else ("profile_editor" if profile_edit else "automatic"),
+                    "qa_status": "READY_FOR_SWMM" if diameter is not None else "MISSING_DIAMETER",
+                }
+                for field_name, value in values.items():
+                    field_index = indexes.get(field_name, -1)
+                    if field_index >= 0:
+                        conduit_layer.changeAttributeValue(feature.id(), field_index, value)
+                updated += 1
+
+            if not conduit_layer.commitChanges():
+                conduit_layer.rollBack()
+                raise Exception("The verified conduit layer could not be updated.")
+            conduit_layer.triggerRepaint()
+            node_layer.triggerRepaint()
+            self.refresh_layers()
+            self._select_layer_in_combo(self.cmb_nodi, node_layer)
+            self._select_layer_in_combo(self.cmb_condotte, conduit_layer)
+
+            if unresolved_conduits:
+                unique_unresolved = list(dict.fromkeys(unresolved_conduits))
+                raise Exception(
+                    f"Updated {updated} conduits, but the network is not ready for simulation. "
+                    "Complete topology or diameter for: "
+                    + ", ".join(unique_unresolved[:20])
+                    + ("..." if len(unique_unresolved) > 20 else "")
+                )
+
+            status = (
+                f"Verified network ready for SWMM: {len(nodes)} nodes and {updated} conduits. "
+                "The complete node and conduit layers are selected as simulation inputs."
+            )
+            self.lbl_existing_network_status.setText(status)
+            self.log_msg(status)
+            QMessageBox.information(self, "Verified conduits", status)
+        except Exception as error:
+            self.log_msg(f"ERROR creating verified conduits: {error}")
+            QMessageBox.critical(self, "Verified conduits", str(error))
+
+    def _existing_branch_data_status(self, branch):
+        """Classify the selected branch from its actual invert data provenance."""
+        master = QgsProject.instance().mapLayer(self.imported_existing_node_layer_id) if self.imported_existing_node_layer_id else None
+        if master is None or not master.isValid() or branch is None:
+            return {"mode": "rebuild", "known": 0, "total": 0, "missing": []}
+        by_node = {}
+        for feature in master.getFeatures():
+            node_id = self.attr(feature, ["node_id", "NODE_ID", "id", "ID"])
+            if node_id is not None:
+                by_node[str(node_id)] = feature
+        known = 0
+        missing = []
+        for node_id in branch.get("node_ids", []):
+            feature = by_node.get(str(node_id))
+            invert = self.attr_float(feature, ["invert_elevation", "q_scorr", "quota_fondo"], None) if feature is not None else None
+            source = str(self.attr(feature, ["source_invert"], "") or "").strip().lower() if feature is not None else ""
+            reliable = invert is not None and (
+                source in ("attribute", "conduit") or source.startswith("profile_editor")
+            )
+            if reliable:
+                known += 1
+            else:
+                missing.append(str(node_id))
+        total = len(branch.get("node_ids", []))
+        mode = "rebuild" if known == 0 else ("review" if known == total and total > 0 else "assisted")
+        return {"mode": mode, "known": known, "total": total, "missing": missing}
+
+    def _selected_existing_profile_mode(self, branch):
+        selected = self.cmb_existing_profile_mode.currentData() if hasattr(self, "cmb_existing_profile_mode") else "auto"
+        return self._existing_branch_data_status(branch)["mode"] if selected in (None, "", "auto") else str(selected)
+
+    def _clear_existing_branch_highlight(self):
+        """Remove the temporary map highlight of the selected verified branch."""
+        for item in list(getattr(self, "existing_branch_highlight_items", []) or []):
+            try:
+                self.canvas.scene().removeItem(item)
+            except Exception:
+                try:
+                    item.hide()
+                except Exception:
+                    pass
+        self.existing_branch_highlight_items = []
+        try:
+            self.canvas.refresh()
+        except Exception:
+            pass
+
+    def _highlight_selected_existing_branch(self, branch):
+        """Highlight one topological branch without changing layer selections."""
+        self._clear_existing_branch_highlight()
+        if not branch:
+            return 0
+        conduit_layer = (
+            QgsProject.instance().mapLayer(self.imported_existing_conduit_layer_id)
+            if self.imported_existing_conduit_layer_id else None
+        )
+        node_layer = (
+            QgsProject.instance().mapLayer(self.imported_existing_node_layer_id)
+            if self.imported_existing_node_layer_id else None
+        )
+        if conduit_layer is None or not conduit_layer.isValid():
+            return 0
+
+        edge_ids = {str(value) for value in branch.get("edge_ids", [])}
+        branch_nodes = [str(value) for value in branch.get("node_ids", [])]
+        edge_pairs = set(zip(branch_nodes[:-1], branch_nodes[1:]))
+        matched = []
+        for feature in conduit_layer.getFeatures():
+            conduit_id = self.attr(feature, ["cond_id", "COND_ID", "link_id", "id", "ID"])
+            from_node = self.attr(feature, ["id_monte", "ID_MONTE", "from_node", "FROM_NODE"])
+            to_node = self.attr(feature, ["id_valle", "ID_VALLE", "to_node", "TO_NODE"])
+            if (
+                (conduit_id is not None and str(conduit_id) in edge_ids)
+                or (
+                    from_node is not None and to_node is not None
+                    and (str(from_node), str(to_node)) in edge_pairs
+                )
+            ):
+                geometry = feature.geometry()
+                if geometry is not None and not geometry.isEmpty():
+                    matched.append(QgsGeometry(geometry))
+        if not matched:
+            return 0
+
+        rubber = QgsRubberBand(self.canvas, QgsWkbTypes.LineGeometry)
+        rubber.setColor(QColor(255, 120, 0, 225))
+        rubber.setWidth(6)
+        for geometry in matched:
+            rubber.addGeometry(geometry, conduit_layer)
+        rubber.show()
+        self.existing_branch_highlight_items.append(rubber)
+
+        if node_layer is not None and node_layer.isValid():
+            node_features = {}
+            for feature in node_layer.getFeatures():
+                node_id = self.attr(feature, ["node_id", "NODE_ID", "id", "ID"])
+                if node_id is not None and str(node_id) in branch_nodes:
+                    node_features[str(node_id)] = feature
+            for position, node_id in enumerate(branch_nodes):
+                feature = node_features.get(node_id)
+                geometry = feature.geometry() if feature is not None else None
+                if geometry is None or geometry.isEmpty():
+                    continue
+                point = geometry.asMultiPoint()[0] if geometry.isMultipart() else geometry.asPoint()
+                marker = QgsVertexMarker(self.canvas)
+                endpoint = position in (0, len(branch_nodes) - 1)
+                marker.setIconType(QgsVertexMarker.ICON_BOX if endpoint else QgsVertexMarker.ICON_CIRCLE)
+                marker.setIconSize(18 if endpoint else 13)
+                marker.setPenWidth(4 if endpoint else 3)
+                marker.setColor(QColor(255, 190, 0, 245))
+                marker.setCenter(self._preview_canvas_point(point.x(), point.y(), node_layer.crs()))
+                marker.show()
+                self.existing_branch_highlight_items.append(marker)
+
+        self.canvas.refresh()
+        return len(matched)
+
+    def _update_existing_branch_profile_mode(self, *_args):
+        if not hasattr(self, "lbl_existing_profile_mode") or not hasattr(self, "cmb_existing_branch"):
+            return
+        branch_index = self.cmb_existing_branch.currentData()
+        if branch_index is None or int(branch_index) < 0 or int(branch_index) >= len(self.imported_existing_branches):
+            self._clear_existing_branch_highlight()
+            self.lbl_existing_profile_mode.setText(
+                "Import the network and select a branch: Sewer Builder will analyse only that branch."
+            )
+            return
+        branch = self.imported_existing_branches[int(branch_index)]
+        highlighted_conduits = self._highlight_selected_existing_branch(branch)
+        status = self._existing_branch_data_status(branch)
+        selected_mode = self._selected_existing_profile_mode(branch)
+        titles = {
+            "rebuild": "Complete reconstruction",
+            "assisted": "Assisted completion",
+            "review": "Verify/edit complete profile",
+        }
+        recommendation = titles.get(status["mode"], status["mode"])
+        active = titles.get(selected_mode, selected_mode)
+        missing_text = ", ".join(status["missing"][:8])
+        if len(status["missing"]) > 8:
+            missing_text += ", ..."
+        detail = (
+            f"Selected branch: {status['known']} reliable invert elevations out of {status['total']}. "
+            f"Recommended mode: {recommendation}. Active mode: {active}."
+        )
+        if missing_text:
+            detail += f" Nodes to reconstruct: {missing_text}."
+        if highlighted_conduits:
+            detail += f" The selected branch is highlighted on the map ({highlighted_conduits} conduits)."
+        self.lbl_existing_profile_mode.setText(detail)
+
+    def open_imported_network_profile(self):
+        try:
+            master = QgsProject.instance().mapLayer(self.imported_existing_node_layer_id) if self.imported_existing_node_layer_id else None
+            if master is None or not master.isValid():
+                raise Exception("Import an existing network first.")
+            branch_index = self.cmb_existing_branch.currentData()
+            if branch_index is None or int(branch_index) < 0 or int(branch_index) >= len(self.imported_existing_branches):
+                raise Exception("Select a valid profile branch.")
+            branch = self.imported_existing_branches[int(branch_index)]
+            profile_mode = self._selected_existing_profile_mode(branch)
+            layer = self._make_existing_branch_profile_layer(branch)
+            layer.setCustomProperty("sewerbuilder/profile_mode", profile_mode)
+            QgsProject.instance().addMapLayer(layer)
+            self.refresh_layers()
+            self._select_layer_in_combo(self.cmb_nodi, layer)
+            self.log_msg(f"Opening profile {branch['label']} in mode '{profile_mode}' without the other network branches.")
+            self.calculate_profile_from_nodes(allow_manual_nodes=True, profile_mode=profile_mode)
+        except Exception as error:
+            QMessageBox.critical(self, "Existing network profile", str(error))
 
     def regen_segments_from_profile_combo(self, combo):
         """Regenerate conduits using the computed manhole layer selected in the correction section."""
@@ -5654,13 +8992,13 @@ class SewerSWMMBuilderDialog(QDialog):
             if not self._select_layer_in_combo(self.cmb_nodi, lyr):
                 self.refresh_layers()
                 self._select_layer_in_combo(self.cmb_nodi, lyr)
-            self.log_msg(f"Rigenero tratte dal profilo esistente: {lyr.name()}")
+            self.log_msg(f"Regenerating conduits from the existing profile: {lyr.name()}")
             self.create_segments_from_profile_nodes()
         except Exception as e:
-            self.log_msg(f"ERRORE rigenerazione tratte da profilo esistente: {e}")
+            self.log_msg(f"Error regenerating conduits from the existing profile: {e}")
             QMessageBox.critical(self, "Error", str(e))
 
-    def calculate_profile_from_nodes(self, allow_manual_nodes=True):
+    def calculate_profile_from_nodes(self, allow_manual_nodes=True, profile_mode="standard"):
         """Open the full longitudinal profile editor integrated in QGIS.
 
         The editor preserves the workflow of the desktop Sewer Builder application:
@@ -5672,7 +9010,11 @@ class SewerSWMMBuilderDialog(QDialog):
             if not nodi_layer or QgsWkbTypes.geometryType(nodi_layer.wkbType()) != QgsWkbTypes.PointGeometry:
                 raise Exception('Select the manhole point layer to compute/edit.')
             outdir = self.txt_outdir.text().strip() or os.path.expanduser("~")
-            dlg = ProfileEditorDialog(self, nodi_layer, outdir, self, allow_manual_nodes=allow_manual_nodes)
+            dlg = ProfileEditorDialog(
+                self, nodi_layer, outdir, self,
+                allow_manual_nodes=allow_manual_nodes,
+                profile_mode=profile_mode,
+            )
             # The editor must be non-modal: this allows the "Add node on map"
             # button to activate an actual map tool on the QGIS canvas. With
             # exec_(), the dialog remains modal and the canvas does not receive
@@ -5684,7 +9026,7 @@ class SewerSWMMBuilderDialog(QDialog):
             dlg.show()
             dlg.raise_()
         except Exception as e:
-            self.log_msg(f"ERRORE apertura editor profilo: {e}")
+            self.log_msg(f"Error opening the profile editor: {e}")
             QMessageBox.critical(self, "Error", str(e))
 
     def extract_subline(self, geom_line, start_m, end_m):
@@ -5912,7 +9254,7 @@ class SewerSWMMBuilderDialog(QDialog):
                 try:
                     os.remove(out_path)
                 except Exception:
-                    self.log_msg(f"ATTENZIONE: impossibile eliminare il vecchio file tratte {out_path}. Chiudi/rimuovi il layer dal progetto se la rigenerazione non aggiorna il file.")
+                    self.log_msg(f"Warning: could not remove the previous conduit file {out_path}. Remove the layer from the project if the file was not updated.")
             QgsVectorFileWriter.writeAsVectorFormat(mem, out_path, "UTF-8", mem.crs(), driver)
             lyr = QgsVectorLayer(out_path, layer_result_name, "ogr")
             if lyr.isValid():
@@ -6023,7 +9365,7 @@ class SewerSWMMBuilderDialog(QDialog):
                 pk = pk_map.get(node_id)
                 note = ""
                 if len(out_c) > 1:
-                    note = f"Nodo con {len(out_c)} condotte uscenti; usata la prima per campi tratta."
+                    note = f"This node has {len(out_c)} outgoing conduits. The first conduit supplied the conduit attributes."
 
                 of = QgsFeature(mem.fields())
                 of.setGeometry(QgsGeometry(geom))
@@ -6054,15 +9396,15 @@ class SewerSWMMBuilderDialog(QDialog):
                 QgsProject.instance().addMapLayer(loaded)
                 self.refresh_layers()
 
-            self.log_msg(f"File nodi-pozzetti creato: {out_path}")
-            self.log_msg(f"Pozzetti esportati: {count}")
+            self.log_msg(f"Manhole file created: {out_path}")
+            self.log_msg(f"Manholes exported: {count}")
             if warnings:
-                self.log_msg(f"ATTENZIONE: {warnings} nodi senza q_scorr ricostruibile; impostato q_scorr = 0.0.")
+                self.log_msg(f"Warning: the invert could not be reconstructed for {warnings} nodes. Their invert was set to 0.0.")
 
-            QMessageBox.information(self, "SWMM Sewer Builder", f"File nodi-pozzetti creato correttamente:\n{out_path}")
+            QMessageBox.information(self, "SWMM Sewer Builder", f"Manhole file created:\n{out_path}")
 
         except Exception as e:
-            self.log_msg(f"ERRORE creazione pozzetti: {e}")
+            self.log_msg(f"Error creating manholes: {e}")
             QMessageBox.critical(self, "Error", str(e))
 
     def collect_conduit_info_for_pozzetti(self, cond_layer):
@@ -6273,7 +9615,7 @@ class SewerSWMMBuilderDialog(QDialog):
         out = QgsVectorLayer(out_path, "input_swmm_tratte", "ogr")
         if out.isValid():
             QgsProject.instance().addMapLayer(out)
-        self.log_msg(f"Unite {count} tratte in {out_path}")
+        self.log_msg(f"Merged {count} conduits into {out_path}")
         return out
 
     def _merge_point_layers_for_swmm(self, layers, out_path):
@@ -6364,81 +9706,280 @@ class SewerSWMMBuilderDialog(QDialog):
         out = QgsVectorLayer(out_path, "input_swmm_pozzetti", "ogr")
         if out.isValid():
             QgsProject.instance().addMapLayer(out)
-        self.log_msg(f"Uniti {len(order)} pozzetti/nodi in {out_path}")
+        self.log_msg(f"Merged {len(order)} manholes or nodes into {out_path}")
         return out
 
-    def generate_model(self):
+    def _close_temporal_dock(self):
+        dock = self.temporal_dock
+        self.temporal_dock = None
+        if dock is not None and not sip.isdeleted(dock):
+            dock.close()
+
+    def _set_temporal_source(self, inp_path=None, out_path=None, node_layer=None):
+        self._close_temporal_dock()
+        self.temporal_source = None
+        if inp_path and out_path and node_layer is not None and os.path.isfile(out_path):
+            self.temporal_source = (inp_path, out_path, node_layer.crs())
+        self._update_result_actions()
+
+    def open_temporal_swmm_map(self):
+        if self.temporal_dock is not None and sip.isdeleted(self.temporal_dock):
+            self.temporal_dock = None
+        selected = self.cmb_simulation_results.currentData()
+        if selected:
+            folder, record = selected
+            source_out = str(folder / record["out"])
+            if self.temporal_source is None or Path(self.temporal_source[1]).resolve() != Path(source_out).resolve():
+                crs = QgsCoordinateReferenceSystem()
+                crs.createFromWkt(record["crs"])
+                self._close_temporal_dock()
+                self.temporal_source = (str(folder / record["inp"]), source_out, crs)
+        if self.temporal_dock is not None:
+            self.temporal_dock.show()
+            self.temporal_dock.raise_()
+            self.hide()
+            return
+        if self.temporal_source is None:
+            choice = self._choose_saved_archive("Simulations", "simulation.json", "Open simulation")
+            if choice is None:
+                return
+            folder, record = choice
+            crs = QgsCoordinateReferenceSystem()
+            crs.createFromWkt(record["crs"])
+            self.temporal_source = (str(folder / record["inp"]), str(folder / record["out"]), crs)
+        try:
+            from .temporal_map import TemporalMapDock
+            dock = TemporalMapDock(self.iface, *self.temporal_source)
+            self.temporal_dock = dock
+            dock.closed.connect(lambda: self._temporal_dock_closed(dock))
+            dock.destroyed.connect(lambda *_: self._temporal_dock_closed(dock))
+            dock.add_layers()
+            self.iface.addDockWidget(Qt.RightDockWidgetArea, dock)
+            dock.show()
+            self.hide()
+        except Exception as error:
+            self._close_temporal_dock()
+            QMessageBox.warning(self, "SWMM temporal map", str(error))
+
+    def _temporal_dock_closed(self, dock):
+        if self.temporal_dock is dock:
+            self.temporal_dock = None
+
+    def optimize_existing_model(self):
+        """Run the bounded hydraulic optimiser on an existing INP/RPT pair."""
+        dialog = SWMMOptimizationDialog(self.output_dir_path(), self)
+        default_rpt = os.path.join(self.output_dir_path(), "modello_swmm.rpt")
+        default_inp = os.path.join(self.output_dir_path(), "modello_swmm.inp")
+        selected = self.cmb_simulation_results.currentData()
+        if selected:
+            folder, record = selected
+            default_inp = str(folder / record["inp"])
+            default_rpt = str(Path(default_inp).with_suffix(".rpt"))
+        if os.path.exists(default_rpt):
+            dialog.txt_rpt.setText(default_rpt)
+        if os.path.exists(default_inp):
+            dialog.txt_inp.setText(default_inp)
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        try:
+            inp_path = dialog.txt_inp.text().strip()
+            rpt_path = dialog.txt_rpt.text().strip()
+            output_dir = dialog.txt_output.text().strip()
+            if not os.path.isfile(inp_path):
+                raise Exception("Select an existing INP file.")
+            if not os.path.isfile(rpt_path):
+                raise Exception("Select an existing RPT file.")
+            if not output_dir:
+                raise Exception("Select the trial output folder.")
+            settings = dialog.settings()
+            from . import legacy_optimizer
+            initial = legacy_optimizer.hydraulic_metrics(rpt_path, settings)
+            if initial["feasible"]:
+                QMessageBox.information(
+                    self, "SWMM optimization",
+                    "The model already meets the configured thresholds."
+                )
+                return
+            self._set_temporal_source()
+            os.makedirs(output_dir, exist_ok=True)
+            progress = QProgressDialog("Preparing optimization...", "Cancel", 0, 0, self)
+            progress.setWindowTitle("SWMM network optimization")
+            progress.setWindowModality(Qt.WindowModal)
+            progress.setMinimumDuration(0)
+
+            def update_progress(run, action, metrics):
+                progress.setLabelText(
+                    "Simulation {}\n{}\nFlooding: {:.3f} m³ - cumulative surcharge: {:.2f}%".format(
+                        run, action, metrics["flood_m3"], metrics["overload_pct"]
+                    )
+                )
+                QApplication.processEvents()
+                if progress.wasCanceled():
+                    raise InterruptedError("Optimization cancelled by the user.")
+
+            self.log_msg(
+                "Starting SWMM optimization [classic algorithm 1.2.4]: {} flooded nodes, {} conduits above {:.1f}% filling.".format(
+                    len(initial["flooded_nodes"]), len(initial["critical_links"]), settings.max_fill_pct
+                ))
+            result = legacy_optimizer.optimize(
+                inp_path, rpt_path, output_dir, settings,
+                self.run_swmm_with_orifice_flow_limits, update_progress)
+            progress.setLabelText("Running the final simulation of the best configuration...")
+            QApplication.processEvents()
+            final_rpt = os.path.join(output_dir, "modello_swmm_ottimizzato.rpt")
+            final_out = os.path.join(output_dir, "modello_swmm_ottimizzato.out")
+            # Always run the selected final configuration again. This guarantees
+            # that RPT/OUT match the delivered INP even when the search stopped
+            # because it exhausted the available diameter catalogue or found no further improvement.
+            self.run_swmm_with_orifice_flow_limits(result.best_inp, final_rpt, final_out)
+            result.best_rpt = final_rpt
+            result.best_out = final_out
+            self._set_temporal_source(result.best_inp, final_out, self.get_layer(self.cmb_nodi))
+            if self.temporal_source is not None:
+                folder = Path(final_out).parent.resolve()
+                self.optimized_result = (folder, {"name": "Optimized model", "inp": Path(result.best_inp).name,
+                                                   "out": Path(final_out).name,
+                                                   "crs": self.temporal_source[2].toWkt()})
+                self._refresh_simulation_results(preferred=folder)
+            self.log_msg("Final simulation of the optimized model completed.")
+
+            results_loaded = False
+            if dialog.chk_load_final_results.isChecked():
+                cond_layer = self.get_layer(self.cmb_condotte)
+                nodi_layer = self.get_layer(self.cmb_nodi)
+                if cond_layer is not None and nodi_layer is not None:
+                    self.load_swmm_results_to_project(
+                        cond_layer, nodi_layer, final_rpt, output_dir, final_out,
+                        orifice_defs=None, pump_defs=None, weir_defs=None,
+                        inp_file=result.best_inp,
+                    )
+                    results_loaded = True
+                    self.log_msg("Final results loaded into the QGIS project.")
+                else:
+                    self.log_msg(
+                        "Final simulation complete. To load the results, "
+                        "select the conduit and node layers in the SWMM Input tab."
+                    )
+
+            progress.close()
+            accepted = sum(1 for trial in result.trials if trial.accepted)
+            self.log_msg(
+                "Optimization complete: {} simulations, {} accepted changes, model: {}".format(
+                    result.simulations, accepted, result.best_inp
+                )
+            )
+            status = "All thresholds met" if result.feasible else "Best solution found. Some thresholds are still exceeded."
+            display_note = (
+                "Final results were loaded into the QGIS project."
+                if results_loaded else
+                "The final RPT and OUT files are in the optimization folder."
+            )
+            QMessageBox.information(
+                self, "SWMM optimization",
+                "{}\n\nOptimization simulations: {}\nAccepted changes: {}\n"
+                "Final simulation: complete\n\n{}\n\nOptimized model:\n{}\n\n"
+                "The CSV summary is in the same folder.".format(
+                    status, result.simulations, accepted, display_note, result.best_inp
+                )
+            )
+        except InterruptedError as error:
+            self.log_msg(str(error))
+        except Exception as error:
+            self.log_msg("Optimization error: {}".format(error))
+            self._show_run_error()
+            QMessageBox.critical(self, "SWMM optimization error", str(error))
+
+    def generate_model(self, *, run_simulation=True):
         try:
             cond_layer = self.get_layer(self.cmb_condotte)
             nodi_layer = self.get_layer(self.cmb_nodi)
             if not cond_layer or not nodi_layer:
                 raise Exception('Select the conduit layer and the node layer.')
-            if self.basin_geom is None:
-                raise Exception('Draw the catchment polygon first.')
 
             outdir = self.txt_outdir.text().strip()
             if not outdir:
-                raise Exception('Select una output folder.')
-            os.makedirs(outdir, exist_ok=True)
+                raise Exception('Select an output folder.')
+            if not self._confirm_additions():
+                return
+            settings = self._scenario_settings()
+            fixed = settings["stage_mode"] == "FIXED"
+            stage = _to_float(settings["stage"], None) if fixed else None
+            if fixed and (stage is None or not math.isfinite(stage)):
+                raise ValueError("Enter a valid FIXED outfall elevation.")
+            name = self.txt_simulation_name.text().strip() or self._default_scenario_name()
+            archive = new_archive(outdir, "Simulations" if run_simulation else "Exports", name)
+            outdir = str(archive)
+            applied = self.applied_additions
 
             self.log.clear()
             self.log_msg("Starting model generation...")
 
-            basin_geom = QgsGeometry(self.basin_geom)
-            if self.basin_crs and self.basin_crs != nodi_layer.crs():
-                tr = QgsCoordinateTransform(self.basin_crs, nodi_layer.crs(), QgsProject.instance())
-                basin_geom.transform(tr)
+            basin_geom, basin_source = self._resolve_basin_geometry(nodi_layer.crs())
+            basin_area_mq = basin_geom.area()
+            self.log_msg(
+                "Catchment boundary from {}: {:.2f} m² ({:.4f} ha).".format(
+                    basin_source, basin_area_mq, basin_area_mq / 10000.0))
 
             nodi, nodi_features = self.read_nodes(nodi_layer, basin_geom)
             extra_outfall_defs = self.apply_manual_network_additions(nodi, nodi_features, nodi_layer)
-            self.export_manual_nodes_outfalls_to_gpkg(outdir, nodi_layer.crs())
+            self.export_manual_nodes_outfalls_to_gpkg(outdir, nodi_layer.crs(), nodi)
             if len(nodi_features) < 2:
                 raise Exception('At least 2 nodes are required inside the catchment/model.')
-            self.log_msg(f"Nodi nel modello: {len(nodi_features)}")
+            self.log_msg(f"Nodes in the model: {len(nodi_features)}")
             if extra_outfall_defs:
-                self.log_msg(f"Outfall manuali aggiunti: {len(extra_outfall_defs)}")
+                self.log_msg(f"Manual outfalls added: {len(extra_outfall_defs)}")
 
             condotte = self.read_conduits(cond_layer, nodi_layer, nodi)
             manual_condotte = self.get_manual_conduit_definitions(nodi)
             if manual_condotte:
                 condotte.extend(manual_condotte)
-                self.log_msg(f"Condotte manuali aggiunte: {len(manual_condotte)}")
+                self.log_msg(f"Manual conduits added: {len(manual_condotte)}")
             n_shape_overrides = self.apply_conduit_shape_overrides(condotte)
             if n_shape_overrides:
-                self.log_msg(f"Modifiche shape/dimensioni condotte applicate: {n_shape_overrides}.")
+                self.log_msg(f"Conduit shape and size overrides applied: {n_shape_overrides}.")
             seen_cond_ids = set()
             for c in condotte:
                 cid = str(c.get("cond_id"))
                 if cid in seen_cond_ids:
-                    raise Exception(f"ID condotta/link duplicato nel modello: {cid}.")
+                    raise Exception(f"Duplicate conduit or link ID in the model: {cid}.")
                 seen_cond_ids.add(cid)
-            self.log_msg(f"Condotte lette: {len(condotte)}")
+            self.log_msg(f"Conduits read: {len(condotte)}")
             if not condotte:
                 raise Exception("No valid conduit was read.")
 
             outfall_node = self.txt_outfall.text().strip()
-            if not outfall_node and not extra_outfall_defs:
-                raise Exception('Enter at least one outfall: final outfall node or new manual outfall.')
+            self.lbl_outfall_resolved.hide()
+            if not outfall_node and (fixed or not extra_outfall_defs):
+                inlet_ids = {str(c["from_node"]) for c in condotte}
+                manual_ids = {str(o["node_id"]) for o in extra_outfall_defs}
+                candidates = {str(c["to_node"]) for c in condotte} - inlet_ids - manual_ids
+                if len(candidates) != 1:
+                    raise ValueError("Enter an outfall node ID. Automatic selection requires exactly one terminal node.")
+                outfall_node = candidates.pop()
+                self.lbl_outfall_resolved.setText(f"Automatically selected: {outfall_node}")
+                self.lbl_outfall_resolved.show()
             if outfall_node and outfall_node not in nodi:
                 raise Exception(
-                    f"Il nodo outfall '{outfall_node}' non è presente tra i nodi interni letti dal layer nodi/manuali. "
+                    f"Outfall node '{outfall_node}' is missing from the internal nodes and manual additions. "
                     'Check the node ID field or the catchment boundary.'
                 )
             if outfall_node:
-                self.log_msg(f"Nodo outfall impostato dall'utente: {outfall_node}")
+                self.log_msg(f"User-defined outfall node: {outfall_node}")
             outfall_ids = set([outfall_node] if outfall_node else []) | {str(o.get("node_id")) for o in extra_outfall_defs}
-            storage_def = self.get_storage_definition(nodi, outfall_ids)
-            if storage_def:
-                self.log_msg(
-                    f"Storage node impostato dall'utente: {storage_def['node_id']} "
-                    f"con curva {storage_def['curve_name']} ({len(storage_def['curve'])} punti)."
-                )
+            storage_defs = self.get_storage_definitions(nodi, outfall_ids)
+            if storage_defs:
+                self.log_msg(f"User-defined storage nodes: {len(storage_defs)}.")
+                for storage_def in storage_defs:
+                    self.log_msg(
+                        f"- {storage_def['node_id']}: curve {storage_def['curve_name']} "
+                        f"({len(storage_def['curve'])} points)."
+                    )
             orifice_defs = self.get_orifice_definitions(condotte, nodi)
             if orifice_defs:
-                self.log_msg(f"Orifizi impostati dall'utente: {len(orifice_defs)}.")
+                self.log_msg(f"User-defined orifices: {len(orifice_defs)}.")
             weir_defs = self.get_weir_definitions(condotte, nodi)
             if weir_defs:
-                self.log_msg(f"Weir impostati dall'utente: {len(weir_defs)}.")
+                self.log_msg(f"User-defined weirs: {len(weir_defs)}.")
             pump_defs = self.get_pump_definitions(condotte, nodi)
             used_replace_links = {}
             for label, items, key in [('orifice', orifice_defs, "link_id"), ("weir", weir_defs, "link_id"), ('pump', pump_defs, "pump_id")]:
@@ -6447,54 +9988,92 @@ class SewerSWMMBuilderDialog(QDialog):
                     if not repl:
                         continue
                     if repl in used_replace_links:
-                        raise Exception(f"La condotta {repl} non può essere trasformata sia in {used_replace_links[repl]} sia in {label}.")
+                        raise Exception(f"Conduit {repl} cannot be replaced by both {used_replace_links[repl]} and {label}.")
                     used_replace_links[repl] = label
             if pump_defs:
-                self.log_msg(f"Pompe impostate dall'utente: {len(pump_defs)}.")
+                self.log_msg(f"User-defined pumps: {len(pump_defs)}.")
+
+            # Validate converted boundary nodes against the links actually exported.
+            endpoints = [(c["from_node"], c["to_node"]) for c in condotte if str(c["cond_id"]) not in used_replace_links]
+            endpoints.extend((link["from_node"], link["to_node"])
+                             for link in (*orifice_defs, *weir_defs, *pump_defs))
+            for definition in extra_outfall_defs:
+                if not definition.get("existing"):
+                    continue
+                node_id = definition["node_id"]
+                if sum(str(end) == node_id for _, end in endpoints) != 1 or any(str(start) == node_id for start, _ in endpoints):
+                    raise ValueError(f"Converted outfall '{node_id}' must have exactly one inlet link and no outgoing links.")
+                if node_id == outfall_node:
+                    self.log_msg(f"Outfall {node_id}: using the boundary configured in Manual SWMM additions.")
+
 
             self.export_added_elements_to_gpkg(
                 outdir,
                 nodi_layer.crs(),
                 nodi,
-                storage_def=storage_def,
+                storage_defs=storage_defs,
                 orifice_defs=orifice_defs,
                 weir_defs=weir_defs,
                 pump_defs=pump_defs,
                 manual_conduits=manual_condotte,
             )
+            # Definitive additional-element layers now replace the temporary
+            # visual traces created while editing window 4.
+            self._clear_additional_previews()
 
             subcatchments, sub_layer = self.create_subcatchments(nodi_layer, nodi_features, basin_geom, outfall_ids)
             self.subcatch_layer = sub_layer
             QgsProject.instance().addMapLayer(sub_layer)
-            self.log_msg(f"Sottobacini generati: {len(subcatchments)}")
+            self.log_msg(f"Subcatchments generated: {len(subcatchments)}")
 
             model_base = "modello_swmm"
             inp_file = os.path.join(outdir, model_base + ".inp")
             rpt_file = os.path.join(outdir, model_base + ".rpt")
             out_file = os.path.join(outdir, model_base + ".out")
 
-            inp_text = self.build_inp(nodi, condotte, subcatchments, basin_geom, outfall_node, storage_def, orifice_defs, pump_defs, weir_defs, extra_outfall_defs)
+            inp_text = self.build_inp(nodi, condotte, subcatchments, basin_geom, outfall_node, storage_defs, orifice_defs, pump_defs, weir_defs, extra_outfall_defs)
             with open(inp_file, "w", encoding="utf-8") as f:
                 f.write(inp_text)
-            self.log_msg(f"File INP creato: {inp_file}")
+            self.log_msg(f"INP file created: {inp_file}")
 
             # Save subcatchments to GeoPackage.
             gpkg_path = os.path.join(outdir, "sottobacini_swmm.gpkg")
             QgsVectorFileWriter.writeAsVectorFormat(sub_layer, gpkg_path, "UTF-8", sub_layer.crs(), "GPKG")
-            self.log_msg(f"Layer sottobacini salvato: {gpkg_path}")
+            self.log_msg(f"Subcatchment layer saved: {gpkg_path}")
 
-            if self.chk_run.isChecked():
-                self.run_swmm_qgis_python(inp_file, rpt_file, out_file)
+            if run_simulation:
+                try:
+                    self.run_swmm_with_orifice_flow_limits(inp_file, rpt_file, out_file)
+                finally:
+                    # QMAX calibration may change editor dimensions. Keep the revision
+                    # as entered and retain calibrated geometry in this archived INP.
+                    if self._capture_additions() != applied:
+                        self._restore_additions(applied)
                 self.log_msg(f"Report RPT: {rpt_file}")
                 self.log_msg(f"Output OUT: {out_file}")
 
-                if self.chk_load_results.isChecked():
-                    self.load_swmm_results_to_project(cond_layer, nodi_layer, rpt_file, outdir, out_file, orifice_defs, pump_defs, weir_defs)
+                self.load_swmm_results_to_project(
+                    cond_layer, nodi_layer, rpt_file, outdir, out_file,
+                    orifice_defs, pump_defs, weir_defs, inp_file=inp_file,
+                    add_to_project=self.chk_load_results.isChecked(),
+                )
 
-            QMessageBox.information(self, "SWMM Sewer Builder", "SWMM model generated successfully.")
+                write_manifest(archive, "simulation.json", {
+                    "schema": 1, "name": name, "settings": settings, "additions": applied,
+                    "completed_at": datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"),
+                    "revision": str(self.active_revision.resolve()) if self.active_revision else None,
+                    "inp": Path(inp_file).name, "out": Path(out_file).name,
+                    "crs": nodi_layer.crs().toWkt(),
+                })
+                self._set_temporal_source(inp_file, out_file, nodi_layer)
+                self._refresh_simulation_results(preferred=archive)
+                self.log_msg(f"Simulation archived: {archive}")
+            message = "SWMM simulation completed." if run_simulation else f"INP exported to:\n{inp_file}"
+            QMessageBox.information(self, "SWMM Sewer Builder", message)
 
         except Exception as e:
-            self.log_msg(f"ERRORE: {e}")
+            self.log_msg(f"Error: {e}")
+            self._show_run_error()
             QMessageBox.critical(self, "Error", str(e))
 
     def attr(self, feat, names, default=None):
@@ -6527,6 +10106,16 @@ class SewerSWMMBuilderDialog(QDialog):
                 continue
             if not (basin_geom.contains(g) or basin_geom.intersects(g)):
                 continue
+            field_names = f.fields().names()
+            if "source_ground" in field_names or "source_invert" in field_names:
+                ground_source = str(f["source_ground"] or "") if "source_ground" in field_names else ""
+                invert_source = str(f["source_invert"] or "") if "source_invert" in field_names else ""
+                if ground_source.startswith("unresolved") or invert_source.startswith("unresolved"):
+                    unresolved_id = self.attr(f, ["node_id", "NODE_ID", "id", "ID"], f.id())
+                    raise Exception(
+                        f"Verified existing node '{unresolved_id}' still has provisional elevations. "
+                        "Open its profile branch, correct it and save before running SWMM."
+                    )
             p = g.asPoint()
             node_id = self.attr(f, ["node_id", "NODE_ID", "id", "Id", "ID", "nome", "Name"])
             if node_id is None:
@@ -6578,7 +10167,7 @@ class SewerSWMMBuilderDialog(QDialog):
             if to_node is None or str(to_node) not in node_ids_set:
                 to_node = self.nearest_node_id(node_index, fid_to_node, QgsPointXY(line[-1]))
             if not from_node or not to_node:
-                self.log_msg(f"Condotta {cond_id} saltata: nodi non riconosciuti.")
+                self.log_msg(f"Skipped conduit {cond_id}: unrecognized nodes.")
                 continue
             if str(from_node) not in node_ids_set or str(to_node) not in node_ids_set:
                 # Use only conduits inside the catchment in this first implementation.
@@ -6587,11 +10176,23 @@ class SewerSWMMBuilderDialog(QDialog):
             diam_mm = self.attr_float(f, ["diam_mm", "DN", "diametro", "D_mm"], None)
             diam_m = self.attr_float(f, ["D", "diam_m"], None)
             if diam_m is None:
+                if "topology_src" in f.fields().names():
+                    raise Exception(
+                        f"Verified existing conduit '{cond_id}' has no diameter. "
+                        "Open its profile branch, assign the diameter and save before running SWMM."
+                    )
                 diam_m = (diam_mm / 1000.0) if diam_mm else 0.300
 
-            # Manning roughness n is set by the user in the interface,
-            # not read from the shapefile.
-            roughness = self.spn_roughness.value()
+            field_names = f.fields().names()
+            manual_edit = (
+                "edit_source" in field_names
+                and str(f["edit_source"] or "").strip().lower() == "manual"
+            )
+            # A manually edited verified conduit keeps its own Manning value;
+            # other layers continue to use the global simulation setting.
+            roughness = self.attr_float(f, ["roughness"], None) if manual_edit else None
+            if roughness is None or roughness <= 0:
+                roughness = self.spn_roughness.value()
 
             length_field = self.attr_float(f, ["Lenght", "LENGHT", "length", "Length", "LENGTH", "lunghezza"], None)
             length = length_field if length_field and length_field > 0 else g.length()
@@ -6602,6 +10203,22 @@ class SewerSWMMBuilderDialog(QDialog):
             quota_monte_nodo = nodi[str(from_node)]["quota_fondo"]
             quota_valle_nodo = nodi[str(to_node)]["quota_fondo"]
 
+            # Preserve the endpoint elevations written by
+            # ``Create/update verified conduits``.  At an invert-drop node the
+            # incoming conduit ends at ``invert_top`` while the node invert and
+            # the outgoing conduit use ``invert_bottom``.  Overwriting both
+            # endpoints with the node invert would silently remove the drop
+            # from the SWMM model (all offsets would become zero).
+            #
+            # Fall back to the node invert only when an endpoint elevation is
+            # genuinely unavailable, e.g. for an older verified layer that has
+            # not yet been rebuilt.
+            if "topology_src" in field_names and not manual_edit:
+                if z_monte is None:
+                    z_monte = quota_monte_nodo
+                if z_valle is None:
+                    z_valle = quota_valle_nodo
+
             in_offset = 0.0 if z_monte is None else z_monte - quota_monte_nodo
             out_offset = 0.0 if z_valle is None else z_valle - quota_valle_nodo
 
@@ -6609,10 +10226,10 @@ class SewerSWMMBuilderDialog(QDialog):
             # are lower than the node invert elevation, offsets are set to 0
             # and the anomaly is reported in the log.
             if in_offset < 0:
-                self.log_msg(f"ATTENZIONE condotta {cond_id}: InOffset negativo ({in_offset:.3f} m). Impostato a 0.")
+                self.log_msg(f"Warning for conduit {cond_id}: InOffset is negative ({in_offset:.3f} m). Set to 0.")
                 in_offset = 0.0
             if out_offset < 0:
-                self.log_msg(f"ATTENZIONE condotta {cond_id}: OutOffset negativo ({out_offset:.3f} m). Impostato a 0.")
+                self.log_msg(f"Warning for conduit {cond_id}: OutOffset is negative ({out_offset:.3f} m). Set to 0.")
                 out_offset = 0.0
 
             slope = self.attr_float(f, ["Slope", "SLOPE", "pendenza", "Pendenza"], None)
@@ -6672,7 +10289,7 @@ class SewerSWMMBuilderDialog(QDialog):
             "None of the required Processing algorithms is available: "
             + ", ".join(alg_ids)
             + ". Check that the QGIS 'Processing' plugin is enabled. "
-            + f"Ultimo errore: {last_error}"
+            + f"Last error: {last_error}"
         )
 
 
@@ -7032,8 +10649,74 @@ class SewerSWMMBuilderDialog(QDialog):
 
         return sum(distances) / len(distances)
 
+    def _prepare_cn_layer(self, target_crs):
+        layer = self.cmb_cn_layer.currentLayer()
+        field = self.cmb_cn_field.currentField()
+        if layer is None or not field or layer.fields().indexFromName(field) < 0:
+            raise ValueError("Select a polygon layer and a numeric Curve Number field.")
+        if not layer.crs().isValid() or not target_crs.isValid():
+            raise ValueError("The CN layer and subcatchments must have a valid coordinate reference system.")
+
+        transform = QgsCoordinateTransform(layer.crs(), target_crs, QgsProject.instance())
+        request = QgsFeatureRequest().setSubsetOfAttributes([field], layer.fields())
+        index = QgsSpatialIndex()
+        polygons = {}
+        for feature in layer.getFeatures(request):
+            cn = _to_float(feature[field], None)
+            if cn is None or not (1 <= cn <= 100) or not feature.hasGeometry():
+                continue
+            geom = feature.geometry()
+            if layer.crs() != target_crs:
+                geom.transform(transform)
+            geom = self._make_valid_polygon_geometry(geom, f"CN polygon {feature.id()}")
+            if geom is None or geom.isEmpty() or geom.area() <= 0:
+                continue
+            index.addFeature(feature.id(), geom.boundingBox())
+            polygons[feature.id()] = (geom, cn)
+
+        return index, polygons
+
+    def _curve_number_for_subcatchment(self, geom, sub_id, config):
+        index, polygons = config
+        intersections = []
+        weighted_area = 0.0
+        covered_area = 0.0
+        for fid in index.intersects(geom.boundingBox()):
+            polygon, cn = polygons[fid]
+            clipped = geom.intersection(polygon)
+            if clipped.lastError():
+                raise ValueError(f"{sub_id}: intersection with the CN layer failed ({clipped.lastError()}).")
+            area = clipped.area()
+            if area > 0:
+                intersections.append(clipped)
+                weighted_area += area * cn
+                covered_area += area
+
+        if not intersections:
+            fallback = self.spn_curve_number.value()
+            self.log_msg(f"{sub_id}: no intersection with a valid CN. Using manual CN {fallback:.1f}.")
+            return fallback
+
+        tolerance = geom.area() * 1e-8
+        if len(intersections) > 1:
+            union = QgsGeometry.unaryUnion(intersections)
+            if union.isNull() or union.lastError():
+                raise ValueError(f"{sub_id}: could not check the CN layer for overlapping polygons.")
+            if covered_area - union.area() > tolerance:
+                raise ValueError(f"{sub_id}: CN polygons overlap. Fix the overlaps in the CN layer.")
+        if geom.area() - covered_area > tolerance:
+            self.log_msg(f"{sub_id}: valid CN coverage is {100 * covered_area / geom.area():.1f}%. The mean uses the covered area only.")
+        return weighted_area / covered_area
+
     def create_subcatchments(self, nodi_layer, nodi_features, basin_geom, outfall_node=None):
         crs_auth = nodi_layer.crs().authid()
+        cn_mode = self.cmb_pervious_runoff.currentIndex()
+        cn_config = None
+        if cn_mode == 2:
+            area_crs = QgsCoordinateReferenceSystem("EPSG:6933")
+            cn_config = self._prepare_cn_layer(area_crs)
+            cn_transform = QgsCoordinateTransform(nodi_layer.crs(), area_crs, QgsProject.instance())
+
         pts_layer = QgsVectorLayer(f"Point?crs={crs_auth}", "nodi_bacino_swmm", "memory")
         pr = pts_layer.dataProvider()
         pr.addAttributes(nodi_layer.fields())
@@ -7090,7 +10773,7 @@ class SewerSWMMBuilderDialog(QDialog):
             # basato su QgsGeometry.intersection().
             self.log_msg(
                 "Subcatchment clipping with Processing failed: using the internal geometry clip. "
-                f"Dettaglio: {e}"
+                f"Details: {e}"
             )
             clipped = self._manual_clip_polygons(vor, basin_geom, crs_auth, "sottobacini_clip_interno")
 
@@ -7103,6 +10786,8 @@ class SewerSWMMBuilderDialog(QDialog):
         ]:
             fields.append(QgsField(name, typ))
 
+        if cn_mode:
+            fields.append(QgsField("curve_num", QVariant.Double))
         out_layer = QgsVectorLayer(f"MultiPolygon?crs={crs_auth}", "sottobacini_swmm", "memory")
         opr = out_layer.dataProvider()
         opr.addAttributes(fields)
@@ -7205,13 +10890,22 @@ class SewerSWMMBuilderDialog(QDialog):
                 if "slope_src" in [fld.name() for fld in out_layer.fields()]:
                     of["slope_src"] = slope_src
                 of["curb_len"] = 0.0
+                curve_number = None
+                if cn_mode:
+                    curve_number = self.spn_curve_number.value()
+                    if cn_config is not None:
+                        area_geom = QgsGeometry(geom)
+                        area_geom.transform(cn_transform)
+                        curve_number = self._curve_number_for_subcatchment(area_geom, sub_id, cn_config)
+                    of["curve_num"] = round(curve_number, 2)
                 opr.addFeature(of)
 
                 subcatchments.append({
                     "sub_id": sub_id, "node_id": node_id, "outlet": node_id,
                     "area_mq": area_mq, "area_ha": area_ha, "imperv": imperv_value,
                     "imperv_src": imperv_src, "imperv_calc": imperv_calc if imperv_calc is not None else imperv_value, "area_tetti": area_tetti, "area_strade": area_strade,
-                    "width": width, "slope": slope_value, "slope_src": slope_src, "geometry": geom
+                    "width": width, "slope": slope_value, "slope_src": slope_src, "geometry": geom,
+                    "curve_num": curve_number
                 })
 
         out_layer.updateExtents()
@@ -7251,7 +10945,7 @@ class SewerSWMMBuilderDialog(QDialog):
         functions over each time interval, then computes the mean block intensity
         as i = Delta_h / Delta_t.
         """
-        rain_type = self.cmb_rain_type.currentText() if hasattr(self, "cmb_rain_type") else "Rettangolare"
+        rain_type = self.cmb_rain_type.currentText() if hasattr(self, "cmb_rain_type") else "Rectangular"
         duration_min = max(1, int(round(self.spn_duration.value())))
         step_min = max(1, int(round(self.spn_rain_step.value()))) if hasattr(self, "spn_rain_step") else 5
 
@@ -7368,14 +11062,14 @@ class SewerSWMMBuilderDialog(QDialog):
             dlg.resize(850, 560)
             lay = QVBoxLayout(dlg)
 
-            rain_type = self.cmb_rain_type.currentText() if hasattr(self, "cmb_rain_type") else "Rettangolare"
+            rain_type = self.cmb_rain_type.currentText() if hasattr(self, "cmb_rain_type") else "Rectangular"
             step_min = max(1, int(round(self.spn_rain_step.value()))) if hasattr(self, "spn_rain_step") else 5
             durata_min = max(1, int(round(self.spn_duration.value()))) if hasattr(self, "spn_duration") else 60
 
             info = QLabel(
-                f"Tipo pioggia: <b>{rain_type}</b> &nbsp; | &nbsp; "
-                f"Durata evento: <b>{durata_min} min</b> &nbsp; | &nbsp; "
-                f"Intervallo temporale: <b>{step_min} min</b>"
+                f"Storm type: <b>{rain_type}</b> &nbsp; | &nbsp; "
+                f"Storm duration: <b>{durata_min} min</b> &nbsp; | &nbsp; "
+                f"Time interval: <b>{step_min} min</b>"
             )
             info.setWordWrap(True)
             lay.addWidget(info)
@@ -7392,7 +11086,7 @@ class SewerSWMMBuilderDialog(QDialog):
                 ax.plot(x, y, marker="o", linewidth=1.8)
                 ax.fill_between(x, y, step="pre", alpha=0.20)
                 ax.set_title("Hyetograph generated - TS_PIOGGIA")
-                ax.set_xlabel("Tempo [min]")
+                ax.set_xlabel("Time [min]")
                 ax.set_ylabel("Intensity [mm/h]")
                 ax.grid(True)
                 fig.tight_layout()
@@ -7408,7 +11102,7 @@ class SewerSWMMBuilderDialog(QDialog):
 
             table = QTableWidget()
             table.setColumnCount(3)
-            table.setHorizontalHeaderLabels(["Tempo [min]", "Tempo SWMM", "Intensity [mm/h]"])
+            table.setHorizontalHeaderLabels(["Time [min]", "SWMM time", "Intensity [mm/h]"])
             table.setRowCount(len(series))
             for r, (minute, intensity) in enumerate(series):
                 table.setItem(r, 0, QTableWidgetItem(str(int(round(minute)))))
@@ -7425,13 +11119,16 @@ class SewerSWMMBuilderDialog(QDialog):
         except Exception as e:
             QMessageBox.critical(self, 'Error chart storm', str(e))
 
-    def build_inp(self, nodi, conduits, subs, basin_geom, outfall_node, storage_def=None, orifice_defs=None, pump_defs=None, weir_defs=None, extra_outfall_defs=None):
+    def build_inp(self, nodi, conduits, subs, basin_geom, outfall_node, storage_defs=None, orifice_defs=None, pump_defs=None, weir_defs=None, extra_outfall_defs=None):
         now = datetime.datetime.now().strftime("%d/%m/%Y %H:%M")
         terminal = {str(outfall_node)} if outfall_node else set()
         extra_outfall_defs = extra_outfall_defs or []
         extra_outfall_by_id = {str(o.get("node_id")): o for o in extra_outfall_defs}
         terminal.update(extra_outfall_by_id.keys())
-        storage_nodes = {str(storage_def["node_id"])} if storage_def else set()
+        if isinstance(storage_defs, dict):
+            storage_defs = [storage_defs]
+        storage_defs = storage_defs or []
+        storage_nodes = {str(definition["node_id"]) for definition in storage_defs}
         orifice_defs = orifice_defs or []
         weir_defs = weir_defs or []
         pump_defs = pump_defs or []
@@ -7441,20 +11138,24 @@ class SewerSWMMBuilderDialog(QDialog):
         regulator_replace_links = orifice_replace_links | weir_replace_links | pump_replace_links
         rain_series = self._rain_timeseries()
         max_rain_min = max([t for t, _v in rain_series], default=int(self.spn_duration.value()))
-        end_hours = max(2, math.ceil((max_rain_min + 60) / 60))
+        start = datetime.datetime(2026, 1, 1)
+        post_rain_seconds = round(self.spn_post_rain_hours.value() * 3600)
+        end = start + datetime.timedelta(minutes=max_rain_min, seconds=post_rain_seconds)
+        use_curve_number = self.cmb_pervious_runoff.currentIndex() != 0
+        infiltration_method = "CURVE_NUMBER" if use_curve_number else "HORTON"
 
         lines = []
         a = lines.append
         a("[TITLE]")
-        a(f"; Modello generato automaticamente da SWMM Sewer Builder - {now}")
+        a(f"; Model generated automatically by SWMM Sewer Builder - {now}")
         a("")
         a("[OPTIONS]")
         opts = [
-            ("FLOW_UNITS", "LPS"), ("INFILTRATION", "HORTON"), ("FLOW_ROUTING", "DYNWAVE"),
+            ("FLOW_UNITS", "LPS"), ("INFILTRATION", infiltration_method), ("FLOW_ROUTING", "DYNWAVE"),
             ("LINK_OFFSETS", "DEPTH"), ("MIN_SLOPE", "0"), ("ALLOW_PONDING", "NO"),
-            ("START_DATE", "01/01/2026"), ("START_TIME", "00:00:00"),
-            ("REPORT_START_DATE", "01/01/2026"), ("REPORT_START_TIME", "00:00:00"),
-            ("END_DATE", "01/01/2026"), ("END_TIME", f"{end_hours:02d}:00:00"),
+            ("START_DATE", start.strftime("%m/%d/%Y")), ("START_TIME", "00:00:00"),
+            ("REPORT_START_DATE", start.strftime("%m/%d/%Y")), ("REPORT_START_TIME", "00:00:00"),
+            ("END_DATE", end.strftime("%m/%d/%Y")), ("END_TIME", end.strftime("%H:%M:%S")),
             ("REPORT_STEP", "00:01:00"), ("WET_STEP", "00:05:00"), ("DRY_STEP", "01:00:00"),
             ("ROUTING_STEP", "00:00:30"), ("INERTIAL_DAMPING", "PARTIAL"),
             ("NORMAL_FLOW_LIMITED", "BOTH"), ("VARIABLE_STEP", "0.75"),
@@ -7483,10 +11184,19 @@ class SewerSWMMBuilderDialog(QDialog):
         a("")
 
         a("[INFILTRATION]")
-        a(";;Subcatchment   Param1     Param2     Param3     Param4     Param5")
-        a(";;-------------- ---------- ---------- ---------- ---------- ----------")
-        for s in subs:
-            a(f"{s['sub_id']:<16} {99999999.0:<10.1f} {99999999.0:<10.1f} {0.0001:<10.4f} {0.0:<10.1f} {'NaN':<10} HORTON")
+        if use_curve_number:
+            a(";;Subcatchment   CurveNumber   Unused   DryingDays   Method")
+            drying_days = self.spn_cn_drying_days.value()
+            for s in subs:
+                curve_number = s.get("curve_num")
+                if curve_number is None:
+                    curve_number = self.spn_curve_number.value()
+                a(f"{s['sub_id']:<16} {curve_number:.2f} 0 {drying_days:.1f} {infiltration_method}")
+        else:
+            a(";;Subcatchment   MaxRate       MinRate  Decay       DryingDays   MaxVolume   Method")
+            parameters = "99999999.0 99999999.0 0.0001 0.0 NaN"
+            for s in subs:
+                a(f"{s['sub_id']:<16} {parameters} {infiltration_method}")
         a("")
 
         a("[JUNCTIONS]")
@@ -7500,7 +11210,7 @@ class SewerSWMMBuilderDialog(QDialog):
         a("[OUTFALLS]")
         a(";;Name           Elevation     Type       Stage Data       Gated    Route To")
         fixed_stage_raw = ""
-        if hasattr(self, "txt_outfall_fixed_stage"):
+        if hasattr(self, "txt_outfall_fixed_stage") and self.cmb_main_outfall_mode.currentText() == "FIXED":
             fixed_stage_raw = self.txt_outfall_fixed_stage.text().strip().replace(",", ".")
         fixed_stage = _to_float(fixed_stage_raw, None) if fixed_stage_raw else None
         for node_id in sorted(terminal):
@@ -7519,14 +11229,15 @@ class SewerSWMMBuilderDialog(QDialog):
                 a(f"{node_id:<16} {n['quota_fondo']:<12.3f} {'FREE':<10} {'':<15} {gated:<8}")
         a("")
 
-        if storage_def:
-            storage_node = storage_def["node_id"]
-            n = nodi[storage_node]
-            curve_name = storage_def["curve_name"]
-            storage_max_depth = max(float(n["max_depth"]), max(depth for depth, _area in storage_def["curve"]))
+        if storage_defs:
             a("[STORAGE]")
             a(";;Name           Elevation     MaxDepth     InitDepth    Shape      CurveName       SurDepth    Fevap")
-            a(f"{storage_node:<16} {n['quota_fondo']:<12.3f} {storage_max_depth:<12.3f} {0:<12.3f} {'TABULAR':<10} {curve_name:<15} {0:<12.3f} {0:<8.3f}")
+            for storage_def in storage_defs:
+                storage_node = storage_def["node_id"]
+                n = nodi[storage_node]
+                curve_name = storage_def["curve_name"]
+                storage_max_depth = max(float(n["max_depth"]), max(depth for depth, _area in storage_def["curve"]))
+                a(f"{storage_node:<16} {n['quota_fondo']:<12.3f} {storage_max_depth:<12.3f} {0:<12.3f} {'TABULAR':<10} {curve_name:<15} {0:<12.3f} {0:<8.3f}")
             a("")
 
         a("[CONDUITS]")
@@ -7542,9 +11253,12 @@ class SewerSWMMBuilderDialog(QDialog):
             a(";;Name           FromNode        ToNode          Type       Offset      Qcoeff      Gated    CloseTime")
             for o in orifice_defs:
                 offset = float(o.get("offset", 0.0) or 0.0)
+                qmax_note = ""
+                if float(o.get("qmax_lps", 0.0) or 0.0) > 0:
+                    qmax_note = " ; QMAX_LPS={:.3f}".format(float(o["qmax_lps"]))
                 a(
                     f"{o['link_id']:<16} {o['from_node']:<15} {o['to_node']:<15} "
-                    f"{o['type']:<10} {offset:<11.3f} {float(o['coeff']):<11.3f} {'NO':<8} {0:<10.3f}"
+                    f"{o['type']:<10} {offset:<11.3f} {float(o['coeff']):<11.3f} {'NO':<8} {0:<10.3f}{qmax_note}"
                 )
             a("")
 
@@ -7552,7 +11266,7 @@ class SewerSWMMBuilderDialog(QDialog):
             a("[WEIRS]")
             a(";;Name           FromNode        ToNode          Type          CrestHt     Qcoeff      Gated    EndCon   EndCoeff   Surcharge")
             for w in weir_defs:
-                crest_offset = float(w.get("offset", w.get("height", 0.0)) or 0.0)
+                crest_offset = float(w.get("offset", 0.0) or 0.0)
                 a(
                     f"{w['link_id']:<16} {w['from_node']:<15} {w['to_node']:<15} "
                     f"{w['type']:<13} {crest_offset:<11.3f} {float(w['coeff']):<11.3f} {'NO':<8} {int(float(w.get('endcon', 0))):<8} {0:<10.3f} {'NO':<10}"
@@ -7584,37 +11298,37 @@ class SewerSWMMBuilderDialog(QDialog):
             geom2 = o["width"] if o["shape"] != "CIRCULAR" else 0.0
             a(f"{o['link_id']:<16} {o['shape']:<12} {float(o['height']):<11.3f} {float(geom2):<11.3f} {0:<11.3f} {0:<11.3f} {1:<11}")
         for w in weir_defs:
-            a(f"{w['link_id']:<16} {w['shape']:<12} {float(w['width']):<11.3f} {float(w['height']):<11.3f} {0:<11.3f} {0:<11.3f} {1:<11}")
+            # SWMM [XSECTIONS] convention for weirs:
+            # Geom1 = opening height (yFull), Geom2 = crest length (wMax).
+            a(f"{w['link_id']:<16} {w['shape']:<12} {float(w['height']):<11.3f} {float(w['width']):<11.3f} {0:<11.3f} {0:<11.3f} {1:<11}")
         a("")
 
         a("[TIMESERIES]")
         a(";;Name           Date            Time            Value")
         for minute, intensity in rain_series:
-            a(f"TS_PIOGGIA       01/01/2026      {self._format_swmm_time(minute)}           {float(intensity):.3f}")
+            timestamp = start + datetime.timedelta(minutes=minute)
+            a(f"TS_PIOGGIA       {timestamp:%m/%d/%Y}      {timestamp:%H:%M:%S}           {float(intensity):.3f}")
         a("")
 
-        if storage_def:
-            curve_name = storage_def["curve_name"]
+        if storage_defs or pump_defs:
             a("[CURVES]")
             a(";;Name           Type       X-Value      Y-Value")
-            first = True
-            for depth, area in storage_def["curve"]:
-                curve_type = "STORAGE" if first else ""
-                a(f"{curve_name:<16} {curve_type:<10} {depth:<12.3f} {area:<12.3f}")
-                first = False
-            a("")
+            for storage_def in storage_defs:
+                curve_name = storage_def["curve_name"]
+                first = True
+                for depth, area in storage_def["curve"]:
+                    curve_type = "STORAGE" if first else ""
+                    a(f"{curve_name:<16} {curve_type:<10} {depth:<12.3f} {area:<12.3f}")
+                    first = False
 
         if pump_defs:
             curve_written = set()
-            if not storage_def:
-                a("[CURVES]")
-                a(";;Name           Type       X-Value      Y-Value")
             curve_types = {}
             for p in pump_defs:
                 curve_name = str(p["curve"])
                 curve_type = str(p.get("curve_type", "PUMP3"))
                 if curve_name in curve_types and curve_types[curve_name] != curve_type:
-                    raise Exception(f"Pump curve '{curve_name}' usata con tipi diversi: {curve_types[curve_name]} e {curve_type}.")
+                    raise Exception(f"Pump curve '{curve_name}' is used with different types: {curve_types[curve_name]} and {curve_type}.")
                 curve_types[curve_name] = curve_type
             for p in pump_defs:
                 curve_name = str(p["curve"])
@@ -7626,6 +11340,7 @@ class SewerSWMMBuilderDialog(QDialog):
                     curve_type = str(p.get("curve_type", "PUMP3")) if first else ""
                     a(f"{curve_name:<16} {curve_type:<10} {x:<12.3f} {y:<12.3f}")
                     first = False
+        if storage_defs or pump_defs:
             a("")
 
         control_lines = []
@@ -7713,6 +11428,54 @@ class SewerSWMMBuilderDialog(QDialog):
         a("")
         # SWMM does not require the [END] section; some solvers report it as an invalid keyword.
         return "\n".join(lines)
+
+    def run_swmm_with_orifice_flow_limits(self, inp_file, rpt_file, out_file, max_iterations=8, tolerance=0.01):
+        """Run SWMM and iteratively size QMAX-tagged detention outlets."""
+        from .optimizer import InpDocument, apply_orifice_flow_limits
+
+        def sync_final_dimensions(document):
+            dimensions = {}
+            for _row, tokens, _comment in document.rows("XSECTIONS"):
+                if len(tokens) >= 3 and tokens[1].upper() == "CIRCULAR":
+                    try:
+                        dimensions[tokens[0]] = float(tokens[2])
+                    except ValueError:
+                        pass
+            for item in self.orifice_definitions:
+                link_id = str(item.get("link_id", ""))
+                if link_id in dimensions:
+                    item["height"] = dimensions[link_id]
+                    item["width"] = 0.0
+                    item["shape"] = "CIRCULAR"
+            self._refresh_orifice_table()
+
+        self.run_swmm_qgis_python(inp_file, rpt_file, out_file)
+        iterations = 0
+        while iterations < int(max_iterations):
+            document = InpDocument.read(inp_file)
+            changes = apply_orifice_flow_limits(document, rpt_file, tolerance)
+            if not changes:
+                sync_final_dimensions(document)
+                if iterations:
+                    self.log_msg("Orifice flow limits converged within {:.1f}%.".format(tolerance * 100.0))
+                return iterations + 1
+            iterations += 1
+            for change in changes:
+                self.log_msg(
+                    "Orifice calibration {} - Qsim {:.3f} L/s, Qmax {:.3f} L/s, diameter {:.4f} -> {:.4f} m.".format(
+                        change["link_id"], change["simulated_lps"], change["target_lps"],
+                        change["old_diameter_m"], change["new_diameter_m"],
+                    )
+                )
+            document.write(inp_file)
+            self.run_swmm_qgis_python(inp_file, rpt_file, out_file)
+
+        self.log_msg(
+            "Warning: orifice calibration reached the limit of {} iterations. "
+            "Check the final report for deviations from the maximum flow.".format(max_iterations)
+        )
+        sync_final_dimensions(InpDocument.read(inp_file))
+        return iterations + 1
 
     def run_swmm_qgis_python(self, inp_file, rpt_file, out_file):
         """Run SWMM using the internal QGIS Python environment.
@@ -7810,24 +11573,50 @@ class SewerSWMMBuilderDialog(QDialog):
         node_results = {}
 
         if not os.path.exists(rpt_file):
-            raise Exception(f"File RPT non trovato: {rpt_file}")
+            raise Exception(f"RPT file not found: {rpt_file}")
 
         with open(rpt_file, "r", encoding="utf-8", errors="ignore") as f:
             lines = f.readlines()
 
-        def data_lines_after(title):
+        def section_bounds(title):
             start = None
             for i, line in enumerate(lines):
                 if title.lower() in line.lower():
                     start = i
                     break
             if start is None:
+                return None, None
+
+            # Never allow a parser to cross into the following report
+            # section.  This is especially important for empty summaries:
+            # when SWMM writes "No nodes were flooded." there are no dashed
+            # table separators, so the old parser continued into the Storage
+            # Volume Summary and interpreted its first row as flooding data.
+            end = len(lines)
+            for j in range(start + 1, len(lines)):
+                txt = lines[j].strip().lower()
+                if "summary" in txt:
+                    end = j
+                    break
+            return start, end
+
+        def data_lines_after(title):
+            start, end = section_bounds(title)
+            if start is None:
+                return []
+
+            section_text = "\n".join(lines[start + 1:end]).lower()
+            if (
+                "no nodes were flooded" in section_text
+                or "no nodes were surcharged" in section_text
+                or "no conduits were surcharged" in section_text
+            ):
                 return []
 
             # Search for the last separator line before the data.
             sep_count = 0
             data_start = None
-            for j in range(start + 1, min(len(lines), start + 80)):
+            for j in range(start + 1, end):
                 txt = lines[j].strip()
                 if txt and set(txt) <= set("- ") and "-" in txt:
                     sep_count += 1
@@ -7835,19 +11624,16 @@ class SewerSWMMBuilderDialog(QDialog):
                     if sep_count >= 2:
                         break
             if data_start is None:
-                data_start = start + 1
+                return []
 
             out = []
-            for j in range(data_start, len(lines)):
+            for j in range(data_start, end):
                 raw = lines[j].rstrip("\n")
                 txt = raw.strip()
                 if not txt:
                     if out:
                         break
                     continue
-                low = txt.lower()
-                if "summary" in low and len(out) > 0:
-                    break
                 if txt.startswith("*") or txt.startswith("["):
                     if out:
                         break
@@ -7867,16 +11653,12 @@ class SewerSWMMBuilderDialog(QDialog):
             return vals
 
         def section_header_text(title):
-            start = None
-            for i, line in enumerate(lines):
-                if title.lower() in line.lower():
-                    start = i
-                    break
+            start, end = section_bounds(title)
             if start is None:
                 return ""
             header_lines = []
             sep_count = 0
-            for j in range(start + 1, min(len(lines), start + 80)):
+            for j in range(start + 1, end):
                 txt = lines[j].rstrip("\n")
                 header_lines.append(txt)
                 st = txt.strip()
@@ -8026,7 +11808,7 @@ class SewerSWMMBuilderDialog(QDialog):
             pass
         return symbol
 
-    def apply_condotte_results_style(self, layer):
+    def apply_condotte_results_style(self, layer, direction_field=None):
         """Style conduit result layers by maximum filling percentage hmax_pct."""
         try:
             ranges = []
@@ -8039,6 +11821,8 @@ class SewerSWMMBuilderDialog(QDialog):
             for low, high, label, color, width in specs:
                 sym = self._make_result_symbol(layer.geometryType(), color, width=width)
                 if sym is not None:
+                    if direction_field:
+                        add_flow_arrow(sym, direction_field)
                     ranges.append(QgsRendererRange(low, high, sym, label))
             renderer = QgsGraduatedSymbolRenderer("hmax_pct", ranges)
             renderer.setMode(QgsGraduatedSymbolRenderer.Custom)
@@ -8046,7 +11830,7 @@ class SewerSWMMBuilderDialog(QDialog):
             layer.triggerRepaint()
             self.log_msg("Style applied to condotte_swmm_risultati: color by hmax_pct.")
         except Exception as e:
-            self.log_msg(f"Avviso: impossibile applicare lo stile alle condotte risultati: {e}")
+            self.log_msg(f"Warning: could not style the conduit results layer: {e}")
 
     def apply_nodi_results_style(self, layer):
         """Style node result layers by maximum flooding flow flood_lps."""
@@ -8068,7 +11852,7 @@ class SewerSWMMBuilderDialog(QDialog):
             layer.triggerRepaint()
             self.log_msg("Style applied to nodi_swmm_risultati: color by flood_lps.")
         except Exception as e:
-            self.log_msg(f"Avviso: impossibile applicare lo stile ai nodi risultati: {e}")
+            self.log_msg(f"Warning: could not style the node results layer: {e}")
 
 
     def _safe_filename_part(self, value):
@@ -8350,7 +12134,7 @@ show(0);
             import matplotlib.pyplot as plt
             from matplotlib.patches import Polygon
         except Exception as e:
-            self.log_msg(f"Avviso: impossibile creare i profili immagine, matplotlib non disponibile: {e}")
+            self.log_msg(f"Warning: could not create profile images because Matplotlib is unavailable: {e}")
             return []
 
         profile_dir = os.path.join(outdir, "profili_swmm_qmax")
@@ -8454,7 +12238,7 @@ show(0);
             ax.minorticks_on()
 
             if any(v is not None for v in terrain):
-                ax.plot(x_vals, [float(v) if v is not None else math.nan for v in terrain], color="#333333", marker="o", markersize=4, linewidth=1.6, label="Terreno")
+                ax.plot(x_vals, [float(v) if v is not None else math.nan for v in terrain], color="#333333", marker="o", markersize=4, linewidth=1.6, label="Ground level")
             if any(v is not None for v in invert_nodes):
                 ax.plot(x_vals, [float(v) if v is not None else math.nan for v in invert_nodes], color="#666666", marker="s", markersize=3, linewidth=1.0, linestyle="--", label='Manhole invert')
 
@@ -8519,11 +12303,11 @@ show(0);
             end = node_seq[-1]
             title = f"Critical SWMM profile {idx}: {start} → {end}"
             if branch_qmax is not None:
-                title += f" | Qmax ramo = {branch_qmax:.2f} L/s"
+                title += f" | Branch peak flow = {branch_qmax:.2f} L/s"
                 if branch_q_link:
                     title += f" ({branch_q_link})"
             ax.set_title(title, fontsize=11, fontweight="bold")
-            ax.set_xlabel("Distanza progressiva [m]")
+            ax.set_xlabel("Chainage [m]")
             ax.set_ylabel('Elevation [m]')
             ax.legend(loc="best")
 
@@ -8552,8 +12336,8 @@ show(0);
 
         html = self._write_profile_html_viewer(profile_dir, viewer_payload) if viewer_payload else None
         if html:
-            self.log_msg(f"Viewer HTML profili SWMM creato: {html}")
-        self.log_msg(f"Profili SWMM critici creati: {len(created)} immagine/i in {profile_dir}")
+            self.log_msg(f"SWMM profile HTML viewer created: {html}")
+        self.log_msg(f"Critical SWMM profiles created: {len(created)} image(s) in {profile_dir}")
         return created
 
 
@@ -8571,14 +12355,14 @@ show(0);
         Python environment, a clear exception is raised.
         """
         if not out_file or not os.path.exists(out_file):
-            raise Exception(f"File OUT non trovato: {out_file}")
+            raise Exception(f"OUT file not found: {out_file}")
 
         try:
             from pyswmm import Output, LinkSeries, NodeSeries
         except Exception as e:
             raise Exception(
                 "PySWMM must be available in the QGIS Python environment to create timestep-by-timestep dynamic profiles. "
-                'Installa con: python -m pip install pyswmm. Error import: ' + str(e)
+                'Install with python -m pip install pyswmm. Import error:  ' + str(e)
             )
 
         link_ids = [str(x) for x in link_ids if x]
@@ -8680,6 +12464,9 @@ svg {{ width:100%; height:610px; border:1px solid #ddd; background:#fbfbfb; }}
 .grid {{ stroke:#ddd; stroke-width:0.7; }}
 .pipe {{ fill:#f7f7f7; stroke:#555; stroke-width:1.5; }}
 .water {{ fill:#7ec8e3; opacity:.75; }}
+.hgl {{ fill:none; stroke:#006fc9; stroke-width:3; stroke-linejoin:round; stroke-linecap:round; }}
+.hglPoint {{ fill:#fff; stroke:#006fc9; stroke-width:2; }}
+.hglLabel {{ font-size:10px; fill:#005a9c; font-weight:bold; paint-order:stroke; stroke:#fff; stroke-width:3px; }}
 .terrain {{ fill:none; stroke:#333; stroke-width:2; }}
 .invert {{ fill:none; stroke:#666; stroke-width:1.2; stroke-dasharray:5 3; }}
 .well {{ stroke:#444; stroke-width:1.2; }}
@@ -8700,7 +12487,7 @@ svg {{ width:100%; height:610px; border:1px solid #ddd; background:#fbfbfb; }}
 <span id=\"timeInfo\" class=\"badge\"></span>
 </div>
 <svg id=\"svg\" viewBox=\"0 0 1200 610\"></svg>
-<p class=\"note\">The profile uses time series read from the .OUT file: Q, water depth, velocity and filling for each timestep. The critical timestep is the one where the maximum flow is observed among the conduits of the selected pipe path.</p>
+<p class=\"note\">The blue piezometric line represents the hydraulic head at every node for the selected timestep. When hydraulic head is unavailable, the viewer uses invert elevation plus node water depth. The critical timestep is the one where the maximum flow is observed among the conduits of the selected pipe path.</p>
 </div>
 <script>
 const DATA = {js_payload};
@@ -8744,6 +12531,14 @@ function draw(ti) {{
   const xs = b.x || [];
   let ys=[];
   (b.nodes || []).forEach(n=>{{ if(n.ground!==null) ys.push(Number(n.ground)); if(n.invert!==null) ys.push(Number(n.invert)); }});
+  const nodeWaterLevels = (b.nodes || []).map(n=>{{
+    const head = (n.head || [])[ti];
+    if (head !== null && head !== undefined && !Number.isNaN(Number(head))) return Number(head);
+    const depth = (n.depth || [])[ti];
+    if (n.invert !== null && n.invert !== undefined && depth !== null && depth !== undefined && !Number.isNaN(Number(depth))) return Number(n.invert) + Number(depth);
+    return null;
+  }});
+  nodeWaterLevels.forEach(level=>{{ if(level !== null && Number.isFinite(level)) ys.push(level); }});
   (b.links || []).forEach(l=>{{ if(l.z0!==null) {{ ys.push(Number(l.z0)); ys.push(Number(l.z0)+Number(l.diam||0.3)); }} if(l.z1!==null) {{ ys.push(Number(l.z1)); ys.push(Number(l.z1)+Number(l.diam||0.3)); }} }});
   if (!ys.length) ys=[0,1];
   const xmin = Math.min(...xs, 0), xmax = Math.max(...xs, 1);
@@ -8799,11 +12594,31 @@ function draw(ti) {{
     const xm=(X(x0)+X(x1))/2, ym=(Y(z0+d)+Y(z1+d))/2 - 8;
     out += `<text class="small" text-anchor="middle" x="${{xm}}" y="${{ym}}">${{esc(l.id)}} | ${{typ}} | Q=${{num(q,1)}} L/s | h%=${{num(pct,0)}} | v=${{num(v,2)}} m/s</text>`;
   }});
-  out += `<circle class="nodeNormal" cx="${{W-250}}" cy="24" r="6"/><text class="small" x="${{W-238}}" y="28">Nodo senza esondazione</text>`;
-  out += `<circle class="nodeFlood" cx="${{W-250}}" cy="43" r="6"/><text class="small" x="${{W-238}}" y="47">Nodo con esondazione</text>`;
-  if (floodedNodes.length) out += `<text class="floodLabel" x="${{ml}}" y="45">Esondazione nodi: ${{floodedNodes.join(' | ')}}</text>`;
+  let hglSegment = [];
+  const hglSegments = [];
+  nodeWaterLevels.forEach((level,i)=>{{
+    if (level !== null && Number.isFinite(level) && xs[i] !== undefined) {{
+      hglSegment.push(`${{X(xs[i])}},${{Y(level)}}`);
+    }} else {{
+      if (hglSegment.length > 1) hglSegments.push(hglSegment.join(' '));
+      hglSegment = [];
+    }}
+  }});
+  if (hglSegment.length > 1) hglSegments.push(hglSegment.join(' '));
+  hglSegments.forEach(points=>{{ out += `<polyline class="hgl" points="${{points}}"/>`; }});
+  nodeWaterLevels.forEach((level,i)=>{{
+    if (level === null || !Number.isFinite(level) || xs[i] === undefined) return;
+    const x = X(xs[i]), y = Y(level);
+    const node = (b.nodes || [])[i] || {{}};
+    out += `<circle class="hglPoint" cx="${{x}}" cy="${{y}}" r="4"><title>${{esc(node.id)}}\nPiezometric level=${{num(level,3)}} m</title></circle>`;
+    out += `<text class="hglLabel" text-anchor="middle" x="${{x}}" y="${{y-8}}">HGL=${{num(level,2)}} m</text>`;
+  }});
+  out += `<circle class="nodeNormal" cx="${{W-250}}" cy="24" r="6"/><text class="small" x="${{W-238}}" y="28">Node without flooding</text>`;
+  out += `<circle class="nodeFlood" cx="${{W-250}}" cy="43" r="6"/><text class="small" x="${{W-238}}" y="47">Flooded node</text>`;
+  out += `<line class="hgl" x1="${{W-250}}" y1="62" x2="${{W-220}}" y2="62"/><circle class="hglPoint" cx="${{W-235}}" cy="62" r="4"/><text class="small" x="${{W-212}}" y="66">Hydraulic grade line</text>`;
+  if (floodedNodes.length) out += `<text class="floodLabel" x="${{ml}}" y="45">Flooded nodes: ${{floodedNodes.join(' | ')}}</text>`;
   out += `<text class="label" x="${{W/2}}" y="24" text-anchor="middle">${{esc(b.title)}} - ${{esc(DATA.times[ti] || '')}}</text>`;
-  out += `<text class="small" x="${{ml}}" y="${{H-18}}">Distanza progressiva [m]</text>`;
+  out += `<text class="small" x="${{ml}}" y="${{H-18}}">Chainage [m]</text>`;
   svg.innerHTML = out;
   timeInfo.textContent = `${{ti+1}} / ${{DATA.times.length}} - ${{DATA.times[ti] || ''}}`;
 }}
@@ -8914,7 +12729,7 @@ init();
                     cap = rec.get("capacity") or []
                     for i, tm in enumerate(times):
                         w.writerow([tm, lid, q[i] if i < len(q) else None, h[i] if i < len(h) else None, v[i] if i < len(v) else None, cap[i] if i < len(cap) else None])
-            self.log_msg(f"CSV serie temporali link creato: {csv_path}")
+            self.log_msg(f"Link time-series CSV created: {csv_path}")
 
             node_csv_path = os.path.join(dynamic_dir, "node_time_series.csv")
             with open(node_csv_path, "w", newline="", encoding="utf-8-sig") as f:
@@ -8932,7 +12747,7 @@ init();
                             head[i] if i < len(head) else None,
                             flooding[i] if i < len(flooding) else None,
                         ])
-            self.log_msg(f"CSV serie temporali nodi creato: {node_csv_path}")
+            self.log_msg(f"Node time-series CSV created: {node_csv_path}")
 
         branches = []
         for idx, path in enumerate(paths, start=1):
@@ -9001,19 +12816,99 @@ init();
         html = self._write_dynamic_swmm_profile_html(dynamic_dir, payload)
         self.log_msg(f"Dynamic SWMM viewer created from .OUT: {html}")
         return html
-    def load_swmm_results_to_project(self, cond_layer, nodi_layer, rpt_file, outdir, out_file=None, orifice_defs=None, pump_defs=None, weir_defs=None):
+    def _flow_geometry_directions(self, inp_file, nodi_layer, cond_layer):
+        """Read model endpoints in the conduit layer CRS."""
+        from .optimizer import InpDocument
+        document = InpDocument.read(inp_file)
+        points = {row[0].casefold(): QgsPointXY(float(row[1]), float(row[2]))
+                  for _, row, _ in document.rows("COORDINATES")}
+        if nodi_layer.crs() != cond_layer.crs():
+            transform = QgsCoordinateTransform(nodi_layer.crs(), cond_layer.crs(), QgsProject.instance())
+            points = {key: transform.transform(point) for key, point in points.items()}
+        return {row[0].casefold(): (points[row[1].casefold()], points[row[2].casefold()])
+                for _, row, _ in document.rows("CONDUITS")
+                if all(key.casefold() in points for key in row[1:3])}
+
+    def _save_flow_results_style(self, layer, path, title):
+        saved = QgsVectorLayer(path, title, "ogr")
+        if saved.isValid():
+            saved.setRenderer(layer.renderer().clone())
+            error = saved.saveStyleToDatabase(title, "Flow direction at the saved peak", True, "")
+            if error:
+                self.log_msg(f"Warning: could not save the flow direction style: {error}")
+
+    def _save_extra_link_flow_results(self, inp_file, peaks, included, crs, outdir, add_to_project):
+        from .optimizer import InpDocument
+        document = InpDocument.read(inp_file)
+        points = {row[0].casefold(): QgsPointXY(float(row[1]), float(row[2]))
+                  for _, row, _ in document.rows("COORDINATES")}
+        vertices = {}
+        for _, row, _ in document.rows("VERTICES"):
+            vertices.setdefault(row[0].casefold(), []).append(QgsPointXY(float(row[1]), float(row[2])))
+        layer = QgsVectorLayer("LineString", "SWMM · Additional link flow directions", "memory")
+        layer.setCrs(crs)
+        provider = layer.dataProvider()
+        provider.addAttributes([QgsField("link_id", QVariant.String), QgsField("link_type", QVariant.String),
+                                QgsField("qpk_s_lps", QVariant.Double), QgsField("peak_dir", QVariant.Int),
+                                QgsField("flow_rev", QVariant.Int)])
+        layer.updateFields()
+        for section in ("CONDUITS", "PUMPS", "ORIFICES", "WEIRS", "OUTLETS"):
+            for _, row, _ in document.rows(section):
+                key, start, end = (value.casefold() for value in row[:3])
+                if key in included or key not in peaks or start not in points or end not in points:
+                    continue
+                peak, reversal = peaks[key]
+                feature = QgsFeature(layer.fields())
+                feature.setGeometry(QgsGeometry.fromPolylineXY([points[start], *vertices.get(key, ()), points[end]]))
+                feature.setAttributes([row[0], section, peak, flow_direction(peak), int(reversal)])
+                provider.addFeatures([feature])
+        if not layer.featureCount():
+            return
+        layer.updateExtents()
+        symbol = self._make_result_symbol(layer.geometryType(), "#667c91", width=0.65)
+        add_flow_arrow(symbol, "peak_dir")
+        layer.renderer().setSymbol(symbol)
+        path = os.path.join(outdir, "swmm_additional_link_flows.gpkg")
+        QgsVectorFileWriter.writeAsVectorFormat(layer, path, "UTF-8", crs, "GPKG")
+        self._save_flow_results_style(layer, path, "SWMM additional link flows")
+        if add_to_project:
+            QgsProject.instance().addMapLayer(layer)
+        self.log_msg(f"Additional link flow directions saved: {path}")
+
+    def load_swmm_results_to_project(self, cond_layer, nodi_layer, rpt_file, outdir, out_file=None, orifice_defs=None, pump_defs=None, weir_defs=None, inp_file=None, add_to_project=True):
         link_results, node_results = self.parse_swmm_rpt_results(rpt_file)
+        peaks = {}
+        endpoints = {}
+        if out_file and os.path.isfile(out_file):
+            try:
+                peaks = peak_link_flows(out_file)
+                if inp_file and os.path.isfile(inp_file):
+                    endpoints = self._flow_geometry_directions(inp_file, nodi_layer, cond_layer)
+            except Exception as error:
+                self.log_msg(f"Warning: flow direction information is incomplete: {error}")
+        final_diameters = {}
+        if inp_file and os.path.isfile(inp_file):
+            try:
+                from .optimizer import read_circular_diameters
+                final_diameters = read_circular_diameters(inp_file)
+            except Exception as e:
+                self.log_msg(f"Warning: could not read final diameters from the INP: {e}")
         flooded_count = sum(1 for r in node_results.values() if (r.get("flood_m3") or 0) > 0)
-        self.log_msg(f"Results read from RPT: {len(link_results)} condotte con massimi, {len(node_results)} nodi con massimi, {flooded_count} nodi flooded.")
+        self.log_msg(f"Results read from RPT: {len(link_results)} conduits and {len(node_results)} nodes with peak results, {flooded_count} flooded nodes.")
 
         # Conduit layer with Qmax and Vmax
         cond_res_layer, cond_extra = self.make_memory_layer_like(
             cond_layer,
             "condotte_swmm_risultati",
-            [("qmax_lps", QVariant.Double), ("vmax_ms", QVariant.Double), ("hmax_m", QVariant.Double), ("hmax_pct", QVariant.Double)]
+            [("qmax_lps", QVariant.Double), ("vmax_ms", QVariant.Double), ("hmax_m", QVariant.Double), ("hmax_pct", QVariant.Double),
+             ("qpk_s_lps", QVariant.Double), ("peak_dir", QVariant.Int),
+             ("flow_rev", QVariant.Int), ("map_dir", QVariant.Int)]
         )
         cpr = cond_res_layer.dataProvider()
-        q_field, v_field, h_field, hpct_field = cond_extra
+        direction_field = cond_extra[-1]
+        source_field_names = cond_layer.fields().names()
+        updated_diameter_count = 0
+        included = set()
         for f in cond_layer.getFeatures():
             cond_id = self.attr(f, ["cond_id", "COND_ID", "link_id", "id", "Id", "ID", "nome"])
             cond_id = str(cond_id) if cond_id is not None else f"COND_{f.id()}"
@@ -9022,6 +12917,9 @@ init();
             diam_m = self.attr_float(f, ["D", "diam_m"], None)
             if diam_m is None:
                 diam_m = (diam_mm / 1000.0) if diam_mm else None
+            optimized_diameter = final_diameters.get(cond_id)
+            if optimized_diameter is not None:
+                diam_m = optimized_diameter
             max_full_depth = res.get("max_full_depth")
             hmax_m = res.get("hmax_m")
             # If the report does not contain the absolute water depth, use only as fallback
@@ -9034,15 +12932,48 @@ init();
                 hmax_pct = (max_full_depth * 100.0) if max_full_depth is not None else None
             nf = QgsFeature(cond_res_layer.fields())
             nf.setGeometry(f.geometry())
-            attrs = list(f.attributes()) + [res.get("qmax_lps"), res.get("vmax_ms"), hmax_m, hmax_pct]
+            attrs = list(f.attributes())
+            if optimized_diameter is not None:
+                for field_index, field_name in enumerate(source_field_names):
+                    normalized = field_name.lower()
+                    if normalized in ("diam_m", "d"):
+                        attrs[field_index] = optimized_diameter
+                    elif normalized in ("diam_mm", "dn", "diametro", "d_mm"):
+                        attrs[field_index] = optimized_diameter * 1000.0
+                updated_diameter_count += 1
+            attrs += [res.get("qmax_lps"), res.get("vmax_ms"), hmax_m, hmax_pct]
+            key = cond_id.casefold()
+            if key in endpoints:
+                included.add(key)
+            peak, reversal = peaks.get(key, (None, None)) if key in endpoints else (None, None)
+            direction = flow_direction(peak)
+            map_direction = None
+            if direction and key in endpoints:
+                start, end = endpoints[key]
+                geometry = f.geometry()
+                parts = geometry.asMultiPolyline() if geometry.isMultipart() else [geometry.asPolyline()]
+                parts = [part for part in parts if part]
+                if parts:
+                    first, last = QgsPointXY(parts[0][0]), QgsPointXY(parts[-1][-1])
+                    forward = first.sqrDist(start) + last.sqrDist(end)
+                    backward = first.sqrDist(end) + last.sqrDist(start)
+                    if forward != backward:
+                        map_direction = direction if forward < backward else -direction
+            attrs += [peak, direction, int(reversal) if reversal is not None else None, map_direction]
             nf.setAttributes(attrs)
             cpr.addFeature(nf)
         cond_res_layer.updateExtents()
-        self.apply_condotte_results_style(cond_res_layer)
-        QgsProject.instance().addMapLayer(cond_res_layer)
+        if final_diameters:
+            self.log_msg(f"Diameters updated in the results layer from the final INP: {updated_diameter_count}.")
+        self.apply_condotte_results_style(cond_res_layer, direction_field)
+        if add_to_project:
+            QgsProject.instance().addMapLayer(cond_res_layer)
         cond_path = os.path.join(outdir, "condotte_swmm_risultati.gpkg")
         QgsVectorFileWriter.writeAsVectorFormat(cond_res_layer, cond_path, "UTF-8", cond_res_layer.crs(), "GPKG")
-        self.log_msg(f"Conduit results layer loaded and saved: {cond_path}")
+        self._save_flow_results_style(cond_res_layer, cond_path, "SWMM conduit results")
+        self.log_msg(f"Conduit results GeoPackage saved: {cond_path}")
+        if peaks and inp_file and os.path.isfile(inp_file):
+            self._save_extra_link_flow_results(inp_file, peaks, included, nodi_layer.crs(), outdir, add_to_project)
 
         # Node layer with flooding results. Nodes missing from Node Flooding Summary have zero volume.
         nodi_res_layer, nodi_extra = self.make_memory_layer_like(
@@ -9078,25 +13009,26 @@ init();
             npr.addFeature(nf)
         nodi_res_layer.updateExtents()
         self.apply_nodi_results_style(nodi_res_layer)
-        QgsProject.instance().addMapLayer(nodi_res_layer)
+        if add_to_project:
+            QgsProject.instance().addMapLayer(nodi_res_layer)
         nodi_path = os.path.join(outdir, "nodi_swmm_risultati.gpkg")
         QgsVectorFileWriter.writeAsVectorFormat(nodi_res_layer, nodi_path, "UTF-8", nodi_res_layer.crs(), "GPKG")
-        self.log_msg(f"Node results layer loaded and saved: {nodi_path}")
+        self.log_msg(f"Node results GeoPackage saved: {nodi_path}")
 
         # Also create PNG images of longitudinal profiles in SWMM style,
         # using Qmax_lps, hmax_m and hmax_pct read from or derived from the report.
         try:
-            self.create_swmm_profile_images(cond_layer, nodi_layer, link_results, outdir, out_file, orifice_defs, pump_defs, weir_defs)
+            self.create_swmm_profile_images(cond_res_layer, nodi_layer, link_results, outdir, out_file, orifice_defs, pump_defs, weir_defs)
         except Exception as e:
-            self.log_msg(f"Avviso: impossibile creare le immagini dei profili SWMM: {e}")
+            self.log_msg(f"Warning: could not create SWMM profile images: {e}")
 
         # Also create the timestep-by-timestep dynamic profile by reading the .OUT file.
         # Requires PySWMM installed in the QGIS Python environment. If unavailable,
         # the simulation and maximum results remain available.
         try:
-            self.create_swmm_dynamic_profiles_from_out(cond_layer, nodi_layer, out_file, outdir, orifice_defs, pump_defs, weir_defs)
+            self.create_swmm_dynamic_profiles_from_out(cond_res_layer, nodi_layer, out_file, outdir, orifice_defs, pump_defs, weir_defs)
         except Exception as e:
-            self.log_msg(f"Avviso: impossibile creare il profilo dinamico da .OUT: {e}")
+            self.log_msg(f"Warning: could not create the dynamic profile from the OUT file: {e}")
 
 
 class SewerSWMMBuilderPlugin:
@@ -9118,10 +13050,17 @@ class SewerSWMMBuilderPlugin:
         self.iface.addPluginToMenu("&SWMM Sewer Builder", self.action)
 
     def unload(self):
-        if self.action:
+        dialog, self.dialog = self.dialog, None
+        if dialog is not None and not sip.isdeleted(dialog):
+            dialog._close_temporal_dock()
+            dialog.close()
+            dialog.deleteLater()
+        if self.action is not None and not sip.isdeleted(self.action):
             self.iface.removeToolBarIcon(self.action)
             self.iface.removePluginMenu("&SWMM Sewer Builder", self.action)
 
     def run(self):
-        self.dialog = SewerSWMMBuilderDialog(self.iface, self.plugin_dir, self.iface.mainWindow())
+        if self.dialog is None or sip.isdeleted(self.dialog) or (not self.dialog.isVisible() and self.dialog.temporal_source is None):
+            self.dialog = SewerSWMMBuilderDialog(self.iface, self.plugin_dir, self.iface.mainWindow())
         self.dialog.show()
+        self.dialog.raise_()

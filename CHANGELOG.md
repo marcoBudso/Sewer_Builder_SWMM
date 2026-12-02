@@ -53,8 +53,9 @@
   Backflow pushed through the orifice by a surcharged downstream network was
   taken as the orifice peak (report |Qmax|) and could govern the sizing.
 
-- The whole storage verification panel (durations, automatic sizing, storm
-  explanation, run and results buttons) is in tab 4 - Run & Results.
+- The storage verification has its own window (durations, automatic sizing, storm
+  explanation, run and results buttons), opened from More actions in tab 4 -
+  Run & Results.
 
 ## 1.0.5 - Review fixes, single optimizer, storage verification
 

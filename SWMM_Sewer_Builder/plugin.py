@@ -4368,18 +4368,28 @@ class SewerSWMMBuilderDialog(QDialog):
             "orifices (and the storage, if automatic sizing is ticked) and plot the maximum stored "
             "volume of every storage node against the storm duration."
         )
-        self.btn_storage_check.clicked.connect(self.run_storage_verification)
+        self.btn_storage_check.clicked.connect(self._run_storage_verification_from_dialog)
         self.storage_check_actions.addWidget(self.btn_storage_check)
         btn_storage_results = QPushButton("Open verification results…")
         btn_storage_results.clicked.connect(lambda: self.show_storage_verification())
         self.storage_check_actions.addWidget(btn_storage_results)
         self.storage_check_actions.addStretch()
+        btn_storage_close = QPushButton("Close")
+        self.storage_check_actions.addWidget(btn_storage_close)
+        # The storage verification has its own window, opened from More actions.
+        self.storage_check_dialog = QDialog(self)
+        self.storage_check_dialog.setWindowTitle("Storage verification")
+        self.storage_check_dialog.resize(720, 360)
+        QVBoxLayout(self.storage_check_dialog).addWidget(self.box_storage_check)
+        btn_storage_close.clicked.connect(self.storage_check_dialog.close)
         more = QPushButton("More actions")
         self.run_more_menu = QMenu(more)
         duplicate = self.run_more_menu.addAction("Duplicate scenario…")
         duplicate.triggered.connect(self._duplicate_scenario)
         self.action_export_inp = self.run_more_menu.addAction("Export INP only…")
         self.action_export_inp.triggered.connect(lambda: self.generate_model(run_simulation=False))
+        storage_check = self.run_more_menu.addAction("Storage verification (several storm durations)…")
+        storage_check.triggered.connect(self.open_storage_verification_dialog)
         storage_results = self.run_more_menu.addAction("Open storage verification results…")
         storage_results.triggered.connect(lambda: self.show_storage_verification())
         self.btn_optimize = self.run_more_menu.addAction("Load results and optimize network…")
@@ -4393,7 +4403,6 @@ class SewerSWMMBuilderDialog(QDialog):
         simulation_actions.addStretch()
         l_out.addLayout(simulation_actions)
         tab_output.addWidget(box_out)
-        tab_output.addWidget(self.box_storage_check)
 
         box_results = QGroupBox("Results")
         results = QVBoxLayout(box_results)
@@ -10621,6 +10630,16 @@ class SewerSWMMBuilderDialog(QDialog):
         if warnings:
             QMessageBox.warning(self, "Storage verification", "\n".join(warnings))
         self.show_storage_verification(base)
+
+    def open_storage_verification_dialog(self):
+        """Show the storage verification window (durations, sizing, run)."""
+        self.storage_check_dialog.show()
+        self.storage_check_dialog.raise_()
+        self.storage_check_dialog.activateWindow()
+
+    def _run_storage_verification_from_dialog(self):
+        self.storage_check_dialog.close()
+        self.run_storage_verification()
 
     def _write_sized_storage(self, storage_sizing, orifice_results):
         """Write the automatically sized storages and orifices into Manual SWMM

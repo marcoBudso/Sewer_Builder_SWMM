@@ -3636,7 +3636,9 @@ class SewerSWMMBuilderDialog(QDialog):
         row_rain_preview.addWidget(self.lbl_rain_preview_note)
         l_rain_box.addLayout(row_rain_preview)
 
-        box_storage_check = QGroupBox("Storage verification: rectangular storms of several durations")
+        # Built here with the rain settings, shown in tab 4 - Run & Results.
+        self.box_storage_check = box_storage_check = QGroupBox(
+            "Storage verification: rectangular storms of several durations")
         l_storage_check = QVBoxLayout(box_storage_check)
         row_storage_check = QHBoxLayout()
         row_storage_check.addWidget(QLabel("Durations [h]:"))
@@ -3644,7 +3646,7 @@ class SewerSWMMBuilderDialog(QDialog):
         self.txt_storage_durations.setToolTip(
             "Storm durations in hours, separated by commas (e.g. 0.5, 1, 2, 6, 24), from 5 minutes "
             "to 48 hours. One SWMM simulation is run for each, with the rectangular storm "
-            "h = a·D^n, i = h/D from the IDF/LSPP parameters above."
+            "h = a·D^n, i = h/D from the IDF/LSPP parameters of tab 3."
         )
         row_storage_check.addWidget(self.txt_storage_durations, 1)
         l_storage_check.addLayout(row_storage_check)
@@ -3659,17 +3661,17 @@ class SewerSWMMBuilderDialog(QDialog):
         l_storage_check.addWidget(self.chk_storage_autosize)
         lbl_storage_check = QLabel(
             "Storm type: rectangular, i.e. constant intensity. For each duration D [h] the depth "
-            "comes from the IDF/LSPP curve above, h = a·D^n [mm], and falls at the constant "
+            "comes from the IDF/LSPP curve of tab 3, h = a·D^n [mm], and falls at the constant "
             "intensity i = h/D [mm/h] from the start to the end of the storm; after the storm "
-            "the simulation continues without rain for the hours set above. The storm type "
-            "selected above (Chicago, etc.) is ignored here. The runs use the same network, storage "
-            "nodes, orifices (flow limits) and pumps as Run SWMM, and each duration is archived "
-            "as a simulation, so it can be opened in the temporal map. Start it from tab "
-            "4 - Run & Results with Run storage verification."
+            "the simulation continues without rain for the hours set in tab 3. The storm type "
+            "selected in tab 3 (Chicago, etc.) is ignored here. The runs use the same network, "
+            "storage nodes, orifices (flow limits) and pumps as Run SWMM, and each duration is "
+            "archived as a simulation, so it can be opened in the temporal map."
         )
         lbl_storage_check.setWordWrap(True)
         l_storage_check.addWidget(lbl_storage_check)
-        l_rain_box.addWidget(box_storage_check)
+        self.storage_check_actions = QHBoxLayout()
+        l_storage_check.addLayout(self.storage_check_actions)
         rain_split.addWidget(box_rain, 2)
 
         l_params.addLayout(rain_split)
@@ -4362,12 +4364,16 @@ class SewerSWMMBuilderDialog(QDialog):
         simulation_actions.addWidget(self.btn_generate)
         self.btn_storage_check = QPushButton("Run storage verification")
         self.btn_storage_check.setToolTip(
-            "Run one simulation per storm duration set in tab 3 (Storage verification) on the "
-            "current network, size the flow-limited orifices and plot the maximum stored volume "
-            "of every storage node against the storm duration."
+            "Run one simulation per storm duration on the current network, size the flow-limited "
+            "orifices (and the storage, if automatic sizing is ticked) and plot the maximum stored "
+            "volume of every storage node against the storm duration."
         )
         self.btn_storage_check.clicked.connect(self.run_storage_verification)
-        simulation_actions.addWidget(self.btn_storage_check)
+        self.storage_check_actions.addWidget(self.btn_storage_check)
+        btn_storage_results = QPushButton("Open verification results…")
+        btn_storage_results.clicked.connect(lambda: self.show_storage_verification())
+        self.storage_check_actions.addWidget(btn_storage_results)
+        self.storage_check_actions.addStretch()
         more = QPushButton("More actions")
         self.run_more_menu = QMenu(more)
         duplicate = self.run_more_menu.addAction("Duplicate scenario…")
@@ -4387,6 +4393,7 @@ class SewerSWMMBuilderDialog(QDialog):
         simulation_actions.addStretch()
         l_out.addLayout(simulation_actions)
         tab_output.addWidget(box_out)
+        tab_output.addWidget(self.box_storage_check)
 
         box_results = QGroupBox("Results")
         results = QVBoxLayout(box_results)

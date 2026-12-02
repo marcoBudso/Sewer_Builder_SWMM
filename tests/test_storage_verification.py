@@ -1,0 +1,112 @@
+"""Storage verification: rectangular storms of several durations."""
+
+import re
+
+import pytest
+
+from SWMM_Sewer_Builder import storage_verification as sv
+
+from conftest import branch_network, run_swmm
+
+
+def test_parse_durations_sorts_and_validates():
+    assert sv.parse_durations("60, 15;30  15 120") == [15, 30, 60, 120]
+    assert sv.parse_durations(sv.DEFAULT_DURATIONS)[0] == 15
+    for bad in ("", "abc", "2", "30.5", "2000"):
+        with pytest.raises(ValueError):
+            sv.parse_durations(bad)
+
+
+def test_rectangular_storm_follows_idf():
+    depth, intensity = sv.rectangular_storm(45.0, 0.35, 120)
+    assert depth == pytest.approx(45.0 * 2 ** 0.35)
+    assert intensity == pytest.approx(depth / 2)
+
+
+def _storm_depth_mm(inp_text):
+    """Total depth of TS_PIOGGIA, using the rain gage interval."""
+    interval = re.search(r"RG1\s+INTENSITY\s+(\d+):(\d+)", inp_text)
+    step_h = (int(interval[1]) * 60 + int(interval[2])) / 60.0
+    values = [float(line.split()[-1]) for line in inp_text.splitlines() if line.startswith("TS_PIOGGIA")]
+    return sum(values) * step_h
+
+
+def test_override_writes_rectangular_storm_of_each_duration(fake):
+    """The verification overrides the editor storm (here Chicago 60 min)."""
+    dialog = fake(rain_type="Chicago", duration=60, step=5)
+    nodes, conduits, subs, basin = branch_network(0.6)
+    for duration in (15, 45, 62, 240):
+        dialog._storm_override = ("Rectangular", duration)
+        text = dialog.build_inp(nodes, conduits, subs, basin, "N5")
+        intensities = {float(line.split()[-1]) for line in text.splitlines() if line.startswith("TS_PIOGGIA")}
+        depth, intensity = sv.rectangular_storm(45.0, 0.35, duration)
+        assert [round(v, 3) for v in intensities - {0.0}] == [round(intensity, 3)]
+        assert _storm_depth_mm(text) == pytest.approx(depth, rel=1e-3)
+    dialog._storm_override = None
+    assert dialog._storm_type() == "Chicago" and dialog._storm_duration_min() == 60
+
+
+def _storage_model(dialog):
+    nodes, conduits, subs, basin = branch_network(0.6)
+    storage = [{"node_id": "N4", "curve_name": "CV_N4", "curve": [(0.0, 150.0), (2.7, 150.0)]}]
+    orifice = [{"link_id": "OR1", "from_node": "N4", "to_node": "N5", "type": "SIDE", "offset": 0.0,
+                "coeff": 0.65, "shape": "CIRCULAR", "height": 0.12, "width": 0.0, "replace_link": "C4"}]
+    return nodes, conduits, subs, basin, "N5", storage, orifice, [], [], []
+
+
+def _rpt_storage_max_volume(rpt):
+    """Maximum Volume [1000 m3] from the Storage Volume Summary."""
+    with open(rpt) as handle:
+        section = handle.read().split("Storage Volume Summary", 1)[1].split("Outfall Loading", 1)[0]
+    for line in section.splitlines():
+        parts = line.split()
+        if parts and parts[0] == "N4":
+            return float(parts[5]) * 1000.0
+    raise AssertionError("N4 missing from the Storage Volume Summary")
+
+
+def test_storage_maxima_and_critical_duration(fake, tmp_path):
+    dialog = fake(rain_type="Chicago", duration=60, step=5)
+    model = _storage_model(dialog)
+    runs = []
+    for duration in (15, 30, 60, 120, 240, 480):
+        dialog._storm_override = ("Rectangular", duration)
+        text = dialog.build_inp(*model)
+        inp, rpt, out, error = run_swmm(text, tmp_path, f"D{duration}")
+        assert error is None, error
+        maxima = sv.storage_maxima(inp, out)
+        assert set(maxima) == {"N4"}
+        values = maxima["N4"]
+        # Same peak as SWMM's own summary (rounded there to 1 m³).
+        assert values["max_volume_m3"] == pytest.approx(_rpt_storage_max_volume(rpt), abs=1.0)
+        assert values["capacity_m3"] == pytest.approx(150.0 * 2.7)
+        assert values["filled_pct"] == pytest.approx(100 * values["max_volume_m3"] / values["capacity_m3"])
+        assert 0 < values["max_outflow_lps"] < 200
+        depth, intensity = sv.rectangular_storm(45.0, 0.35, duration)
+        runs.append({"duration_min": duration, "depth_mm": depth, "intensity_mm_h": intensity,
+                     "storages": maxima})
+    volumes = [run["storages"]["N4"]["max_volume_m3"] for run in runs]
+    critical = sv.critical_runs(runs)["N4"]
+    assert critical["storages"]["N4"]["max_volume_m3"] == max(volumes)
+    # With a throttled outlet the curve rises then falls: the maximum is inside the range.
+    assert runs[0] is not critical and runs[-1] is not critical, volumes
+
+    csv_path = sv.write_csv(tmp_path / "verification.csv", runs)
+    lines = csv_path.read_text().splitlines()
+    assert len(lines) == 1 + len(runs)
+    assert sum(line.endswith(";yes") for line in lines) == 1
+    orifice = {"link_id": "OR1", "diameter_m": 0.0953, "qmax_lps": 30.0, "peak_lps": 30.09,
+               "governing_duration_min": 180, "converged": True}
+    text = sv.write_csv(tmp_path / "with_orifice.csv", runs, [orifice]).read_text()
+    assert "OR1;0.0953;30.000;30.090;180;yes" in text
+
+
+def test_limited_orifices_and_governing_run():
+    orifices = [{"link_id": "OR1", "qmax_lps": 30.0, "shape": "CIRCULAR"},
+                {"link_id": "OR2", "qmax_lps": 0.0, "shape": "CIRCULAR"},
+                {"link_id": "OR3", "qmax_lps": 10.0, "shape": "RECT_CLOSED"}]
+    limits = sv.limited_orifices(orifices)
+    assert limits == {"OR1": 30.0}
+    runs = [{"duration_min": d, "peaks": {"or1": q}} for d, q in ((30, 25.0), (120, 33.0), (360, 29.0))]
+    run, peak = sv.governing_runs(runs, limits)["OR1"]
+    assert run["duration_min"] == 120 and peak == 33.0

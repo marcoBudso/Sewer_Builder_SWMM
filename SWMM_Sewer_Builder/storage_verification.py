@@ -1,0 +1,249 @@
+"""Storage verification with rectangular storms of several durations.
+
+For every duration D the design storm is the constant-intensity (rectangular)
+event taken from the IDF/LSPP curve h = a * D^n (D in hours, h in mm), so
+i = h / D.  The plugin runs one SWMM simulation per duration and this module
+reads back the maximum stored volume of every storage unit, giving the
+curve "maximum stored volume vs storm duration" whose peak is the critical
+duration of the storage.
+"""
+import csv
+import math
+import re
+from pathlib import Path
+
+MIN_DURATION_MIN = 5
+MAX_DURATION_MIN = 1440
+DEFAULT_DURATIONS = "15, 30, 45, 60, 90, 120, 180, 360"
+MANIFEST = "verification.json"
+
+
+def tabular_volume(points, depth):
+    """Integrate the SWMM depth–area curve up to the specified depth."""
+    if not points or depth <= 0:
+        return 0
+    previous_depth, previous_area = points[0]
+    volume = min(depth, previous_depth) * previous_area
+    slope = 0
+    for level, area in points[1:]:
+        if depth <= previous_depth:
+            return volume
+        top = min(depth, level)
+        slope = (area - previous_area) / (level - previous_depth)
+        dz = top - previous_depth
+        volume += dz * (previous_area + slope * dz / 2)
+        if depth <= level:
+            return volume
+        previous_depth, previous_area = level, area
+    # SWMM extrapolates the final positive slope, or extends the last area.
+    slope = max(0, slope) if len(points) > 1 else 0
+    dz = max(0, depth - previous_depth)
+    return volume + dz * (previous_area + slope * dz / 2)
+
+
+def parse_durations(text):
+    """Return the sorted, de-duplicated storm durations [min] typed by the user.
+
+    Accepts commas, semicolons or spaces as separators.  Raises ValueError with
+    a message suitable for the user on any invalid entry.
+    """
+    tokens = [token for token in re.split(r"[\s,;]+", str(text or "").strip()) if token]
+    if not tokens:
+        raise ValueError("Enter at least one storm duration in minutes, e.g. 15, 30, 60, 120.")
+    durations = set()
+    for token in tokens:
+        try:
+            value = float(token.replace(",", "."))
+        except ValueError:
+            raise ValueError(f"'{token}' is not a valid storm duration in minutes.") from None
+        if not math.isfinite(value) or value != int(value):
+            raise ValueError(f"Storm durations must be whole minutes: '{token}'.")
+        value = int(value)
+        if not MIN_DURATION_MIN <= value <= MAX_DURATION_MIN:
+            raise ValueError(
+                f"Storm duration {value} min is outside the allowed range "
+                f"{MIN_DURATION_MIN}-{MAX_DURATION_MIN} min.")
+        durations.add(value)
+    return sorted(durations)
+
+
+def rectangular_storm(a, n, duration_min):
+    """Total depth [mm] and constant intensity [mm/h] of the rectangular storm."""
+    duration_h = max(float(duration_min) / 60.0, 1e-9)
+    depth = float(a) * duration_h ** float(n)
+    return depth, depth / duration_h
+
+
+def _storage_layout(inp_path):
+    from .optimizer import InpDocument
+
+    document = InpDocument.read(inp_path)
+    curves = {}
+    current = None
+    for _, tokens, _ in document.rows("CURVES"):
+        if len(tokens) >= 4:
+            current = tokens[0].casefold() if tokens[1].upper() == "STORAGE" else None
+        if current and tokens[0].casefold() == current and len(tokens) >= 3:
+            curves.setdefault(current, []).append(tuple(map(float, tokens[-2:])))
+    storages = {}
+    for _, tokens, _ in document.rows("STORAGE"):
+        points = curves.get(tokens[5].casefold(), ()) if len(tokens) > 5 and tokens[4].upper() == "TABULAR" else ()
+        max_depth = float(tokens[2])
+        storages[tokens[0]] = {
+            "max_depth": max_depth,
+            "capacity": tabular_volume(points, max_depth) if points else None,
+        }
+    ends = {tokens[0].casefold(): (tokens[1].casefold(), tokens[2].casefold())
+            for section in ("CONDUITS", "PUMPS", "ORIFICES", "WEIRS", "OUTLETS")
+            for _, tokens, _ in document.rows(section)}
+    return storages, ends
+
+
+def storage_maxima(inp_path, out_path):
+    """Maximum stored volume, depth and outflow of every storage unit.
+
+    Returns {storage_id: {...}} with volumes in m³, depths in m, flows in L/s,
+    and the elapsed time [s] of the volume peak.  Values come from the binary
+    SWMM output, so they are not rounded like the RPT summary tables.
+    """
+    from swmm.toolkit import output, shared_enum
+    from .flow_direction import FLOW_TO_LPS
+
+    storages, ends = _storage_layout(inp_path)
+    if not storages:
+        return {}
+    handle = output.init()
+    try:
+        output.open(handle, str(out_path))
+        count = output.get_times(handle, shared_enum.Time.NUM_PERIODS)
+        step = output.get_times(handle, shared_enum.Time.REPORT_STEP)
+        units = output.get_units(handle)
+        length = 0.3048 if units[0] == 0 else 1.0
+        flow_factor = FLOW_TO_LPS[units[1]]
+        sizes = output.get_proj_size(handle)
+        nodes = {output.get_elem_name(handle, shared_enum.ElementType.NODE, i).casefold(): i
+                 for i in range(sizes[shared_enum.ElementType.NODE.value])}
+        links = {output.get_elem_name(handle, shared_enum.ElementType.LINK, i).casefold(): i
+                 for i in range(sizes[shared_enum.ElementType.LINK.value])}
+        results = {}
+        for name, layout in storages.items():
+            index = nodes.get(name.casefold())
+            if index is None or count < 1:
+                continue
+
+            def series(attribute, index=index):
+                return output.get_node_series(handle, index, attribute, 0, count - 1)
+
+            volume = [v * length ** 3 for v in series(shared_enum.NodeAttribute.PONDED_VOLUME)]
+            depth = [v * length for v in series(shared_enum.NodeAttribute.INVERT_DEPTH)]
+            flooding = [v * flow_factor for v in series(shared_enum.NodeAttribute.FLOODING_LOSSES)]
+            outflow = [0.0] * count
+            key = name.casefold()
+            for link, (start, end) in ends.items():
+                if key not in (start, end) or link not in links:
+                    continue
+                sign = 1 if start == key else -1
+                flows = output.get_link_series(handle, links[link], shared_enum.LinkAttribute.FLOW_RATE, 0, count - 1)
+                for i, value in enumerate(flows):
+                    outflow[i] += max(0.0, sign * value * flow_factor)
+            peak = max(range(count), key=lambda i: volume[i])
+            capacity = layout["capacity"]
+            results[name] = {
+                "max_volume_m3": volume[peak],
+                "max_depth_m": max(depth),
+                "time_of_max_s": (peak + 1) * step,
+                "max_outflow_lps": max(outflow),
+                "flooding_m3": sum(flooding) * step / 1000.0,
+                "capacity_m3": capacity,
+                "filled_pct": 100.0 * volume[peak] / capacity if capacity else None,
+                "storage_depth_m": layout["max_depth"] * length,
+            }
+        return results
+    finally:
+        output.close(handle)
+
+
+def critical_runs(runs):
+    """{storage_id: run} with the largest maximum stored volume per storage."""
+    critical = {}
+    for run in runs:
+        for storage_id, values in run.get("storages", {}).items():
+            best = critical.get(storage_id)
+            if best is None or values["max_volume_m3"] > best["storages"][storage_id]["max_volume_m3"]:
+                critical[storage_id] = run
+    return critical
+
+
+CSV_COLUMNS = (
+    ("storage", "Storage"), ("duration_min", "Duration [min]"), ("depth_mm", "Rain depth [mm]"),
+    ("intensity_mm_h", "Intensity [mm/h]"), ("max_volume_m3", "Max volume [m3]"),
+    ("max_depth_m", "Max depth [m]"), ("filled_pct", "Max filled [%]"),
+    ("time_of_max_s", "Time of max [s]"), ("max_outflow_lps", "Max outflow [L/s]"),
+    ("flooding_m3", "Flooding [m3]"), ("capacity_m3", "Capacity [m3]"), ("critical", "Critical"),
+)
+
+
+def table_rows(runs):
+    """Flat rows (one per storage and duration) sorted by storage then duration."""
+    critical = critical_runs(runs)
+    rows = []
+    for run in sorted(runs, key=lambda item: item["duration_min"]):
+        for storage_id, values in run.get("storages", {}).items():
+            row = {"storage": storage_id, "duration_min": run["duration_min"],
+                   "depth_mm": run["depth_mm"], "intensity_mm_h": run["intensity_mm_h"], **values}
+            row["critical"] = critical.get(storage_id) is run
+            rows.append(row)
+    rows.sort(key=lambda row: (row["storage"].casefold(), row["duration_min"]))
+    return rows
+
+
+def write_csv(path, runs, orifices=()):
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle, delimiter=";")
+        writer.writerow([label for _key, label in CSV_COLUMNS])
+        for row in table_rows(runs):
+            values = []
+            for key, _label in CSV_COLUMNS:
+                value = row.get(key)
+                if key == "critical":
+                    values.append("yes" if value else "")
+                elif isinstance(value, float):
+                    values.append(f"{value:.3f}")
+                else:
+                    values.append("" if value is None else value)
+            writer.writerow(values)
+        if orifices:
+            writer.writerow([])
+            writer.writerow(["Orifice", "Sized diameter [m]", "Qlim [L/s]", "Max discharge [L/s]",
+                             "Governing duration [min]", "Converged"])
+            for orifice in orifices:
+                writer.writerow([orifice["link_id"], f"{orifice['diameter_m']:.4f}", f"{orifice['qmax_lps']:.3f}",
+                                 f"{orifice['peak_lps']:.3f}", orifice["governing_duration_min"],
+                                 "yes" if orifice.get("converged") else "no"])
+    return Path(path)
+
+
+ORIFICE_TOLERANCE = 0.02   # relative error accepted on the limit discharge
+MAX_SIZING_ROUNDS = 5
+
+
+def limited_orifices(orifice_defs):
+    """{link_id: Qlim [L/s]} of the circular orifices that carry a flow limit."""
+    limits = {}
+    for orifice in orifice_defs or []:
+        qmax = float(orifice.get("qmax_lps", 0.0) or 0.0)
+        if qmax > 0 and str(orifice.get("shape", "CIRCULAR")).upper() == "CIRCULAR":
+            limits[str(orifice["link_id"])] = qmax
+    return limits
+
+
+def governing_runs(runs, limits):
+    """{link_id: (run, peak)}: for each limited orifice, the storm with the
+    largest peak discharge.  That event has the highest upstream level, so it
+    is the one where the single orifice must discharge exactly Qlim."""
+    result = {}
+    for link in limits:
+        key = link.casefold()
+        best = max(runs, key=lambda run: run["peaks"].get(key, 0.0))
+        result[link] = (best, best["peaks"].get(key, 0.0))
+    return result

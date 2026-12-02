@@ -21,6 +21,7 @@ from qgis.gui import QgsMapToolIdentify
 from .optimizer import InpDocument
 from .flow_direction import FLOW_TO_LPS, add_flow_arrow, flow_direction
 from .scenarios import saved_archives, read_manifest
+from .storage_verification import tabular_volume  # noqa: F401  (kept importable from here)
 from pathlib import Path
 
 
@@ -38,28 +39,6 @@ NODE_METRICS = (
 )
 COLORS = ("#87939d", "#347db0", "#df972d", "#b52742")
 STRUCTURE_MARKERS = {"Storage": "square", "Pump": "triangle", "Orifice": "diamond", "Weir": "cross2"}
-
-
-def tabular_volume(points, depth):
-    """Integrate the SWMM depth–area curve up to the specified depth."""
-    if not points or depth <= 0:
-        return 0
-    previous_depth, previous_area = points[0]
-    volume = min(depth, previous_depth) * previous_area
-    for level, area in points[1:]:
-        if depth <= previous_depth:
-            return volume
-        top = min(depth, level)
-        slope = (area - previous_area) / (level - previous_depth)
-        dz = top - previous_depth
-        volume += dz * (previous_area + slope * dz / 2)
-        if depth <= level:
-            return volume
-        previous_depth, previous_area = level, area
-    # SWMM extrapolates the final positive slope, or extends the last area.
-    slope = max(0, slope) if len(points) > 1 else 0
-    dz = max(0, depth - previous_depth)
-    return volume + dz * (previous_area + slope * dz / 2)
 
 
 class SeriesChart(QWidget):
@@ -402,7 +381,8 @@ class TemporalMapDock(QDockWidget):
         layout.addWidget(QLabel("Arrows follow flow at the selected time."))
         active_folder = Path(self.out_path).resolve().parent
         manifest = active_folder / "simulation.json"
-        self.active_name = read_manifest(manifest)["name"] if manifest.is_file() else active_folder.name
+        active_record = read_manifest(manifest) if manifest.is_file() else {}
+        self.active_name = active_record.get("name", active_folder.name)
         active_label = QLabel(self.active_name)
         active_label.setTextFormat(Qt.PlainText)
         active_label.setWordWrap(True)
@@ -439,7 +419,54 @@ class TemporalMapDock(QDockWidget):
         self.btn_export_chart.setEnabled(False)
         self.btn_export_chart.clicked.connect(self._export_chart)
         layout.addWidget(self.btn_export_chart)
+        self._build_verification_panel(layout, active_record)
         layout.addStretch()
+
+    def _build_verification_panel(self, layout, active_record):
+        """Max storage vs storm duration, when this run belongs to a storage verification."""
+        from qgis.PyQt.QtWidgets import QGroupBox
+        from .verification_view import VerificationPanel, load_verification
+
+        self.verification_panel = None
+        self.verification = load_verification(active_record.get("verification"))
+        if self.verification is None:
+            return
+        box = QGroupBox("Storage verification · max storage vs storm duration")
+        box_layout = QVBoxLayout(box)
+        duration = (active_record.get("storm") or {}).get("duration_min")
+        self.verification_panel = VerificationPanel(self.verification, current_duration=duration, show_table=False)
+        self.verification_panel.storageChanged.connect(self._verification_storage_changed)
+        box_layout.addWidget(self.verification_panel)
+        self.btn_compare_durations = QPushButton("Overlay all durations in the chart above")
+        self.btn_compare_durations.setToolTip(
+            "Compare this simulation with every other storm duration of the verification: "
+            "pick the storage node to see its stored volume hydrographs.")
+        self.btn_compare_durations.clicked.connect(self._compare_all_durations)
+        box_layout.addWidget(self.btn_compare_durations)
+        layout.addWidget(box)
+
+    def _verification_storage_changed(self, name):
+        kind_layer = self.elements.get("NODE")
+        if kind_layer is None or self.selected == ("NODE", name):
+            return
+        if name in kind_layer[3]:
+            self._select(kind_layer[0], name)
+
+    def _compare_all_durations(self):
+        active = Path(self.out_path).resolve()
+        entries = []
+        for run in self.verification["runs"]:
+            folder = Path(run["folder"])
+            manifest = folder / "simulation.json"
+            if not manifest.is_file() or (folder / run["out"]).resolve() == active:
+                continue
+            try:
+                entries.append((folder, read_manifest(manifest)))
+            except (OSError, ValueError):
+                continue
+        self._set_comparisons(entries)
+        if self.selected is None:
+            self._verification_storage_changed(self.verification_panel.cmb_storage.currentText())
 
     def _metric(self, kind):
         return self.elements[kind][2][self.metric_controls[kind].currentIndex()]
@@ -583,6 +610,11 @@ class TemporalMapDock(QDockWidget):
         self._refresh_series(reset_metric=True)
         self._prepare_comparison_series()
         self._refresh_detail()
+        panel = getattr(self, "verification_panel", None)
+        if panel is not None and self.selected and self.selected[0] == "NODE":
+            panel.blockSignals(True)
+            panel.select_storage(self.selected[1])
+            panel.blockSignals(False)
 
     def _read_series(self, kind, name, attribute):
         names = self.elements[kind][1]

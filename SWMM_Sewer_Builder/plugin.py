@@ -2816,6 +2816,20 @@ class SWMMOptimizationDialog(QDialog):
             "from upstream to downstream using the available diameter catalogue.")
         conduit_note.setWordWrap(True)
         form.addRow(conduit_note)
+        self.chk_pumps = QCheckBox("Also optimize pump capacity")
+        self.chk_pumps.setChecked(True)
+        self.chk_pumps.setToolTip(
+            "When a node at or upstream of a pump wet well floods, the flows of the pump curve are "
+            "multiplied by the next factor, as long as the network downstream of the pump stays "
+            "within the limits and no QMAX_LPS outlet limit is exceeded. Pumps are then reduced "
+            "to the smallest factor that still meets the thresholds. Ideal pumps (*) are not changed.")
+        form.addRow(self.chk_pumps)
+        self.txt_pump_factors = QLineEdit("1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5, 6, 8, 10")
+        self.txt_pump_factors.setToolTip(
+            "Factors applied to the flows of each pump curve, separated by commas. "
+            "1 = the curve as entered; capacity is never reduced below it.")
+        self.chk_pumps.toggled.connect(self.txt_pump_factors.setEnabled)
+        form.addRow("Pump capacity factors:", self.txt_pump_factors)
         self.chk_load_final_results = QCheckBox("Rerun the optimized model and load final results into QGIS")
         self.chk_load_final_results.setChecked(True)
         self.chk_load_final_results.setToolTip(
@@ -2825,7 +2839,8 @@ class SWMMOptimizationDialog(QDialog):
         layout.addLayout(form)
 
         warning = QLabel(
-            "The optimizer only changes conduit diameters from the catalogue. "
+            "The optimizer only changes conduit diameters from the catalogue and, if enabled, "
+            "the capacity of pumps. "
             "The designer must verify elevations, cover, velocities, freeboard, constructability "
             "and the operation of special structures."
         )
@@ -2866,6 +2881,17 @@ class SWMMOptimizationDialog(QDialog):
             max_flood_m3=self.spn_flood.value(), diameters_m=diameters,
         )
         values["max_simulations"] = int(self.spn_max_sims.value())
+        values["optimize_pumps"] = self.chk_pumps.isChecked()
+        if values["optimize_pumps"]:
+            raw = self.txt_pump_factors.text().replace(";", ",")
+            try:
+                factors = tuple(sorted({float(value.strip()) for value in raw.split(",") if value.strip()}))
+            except ValueError:
+                raise ValueError("Pump capacity factors must be numbers separated by commas.")
+            factors = tuple(f for f in factors if f > 1.0)
+            if not factors:
+                raise ValueError("Enter at least one pump capacity factor greater than 1.")
+            values["pump_factors"] = factors
         from .optimizer import OptimizerSettings
         return OptimizerSettings(**values)
 
@@ -9966,6 +9992,20 @@ class SewerSWMMBuilderDialog(QDialog):
 
             progress.close()
             accepted = sum(1 for trial in result.trials if trial.accepted)
+            pump_lines = []
+            for pump_id, info in sorted(result.pumps.items()):
+                if info["factor"] > 1.0 + 1e-9:
+                    pump_lines.append("Pump {}: curve flows x{:.2f}, maximum {:.1f} -> {:.1f} L/s.".format(
+                        pump_id, info["factor"], info["max_flow"], info["new_max_flow"]))
+                else:
+                    pump_lines.append("Pump {}: capacity unchanged.".format(pump_id))
+            for pump_id in result.skipped_pumps:
+                pump_lines.append("Pump {}: not optimized (ideal pump or unreadable curve).".format(pump_id))
+            for line in pump_lines:
+                self.log_msg(line)
+            if any(info["factor"] > 1.0 + 1e-9 for info in result.pumps.values()):
+                self.log_msg("The new pump curves are in the optimized INP; update the pump definitions "
+                             "in the plugin to keep them in the next models.")
             self.log_msg(
                 "Optimization complete: {} simulations, {} accepted changes, model: {}".format(
                     result.simulations, accepted, result.best_inp
@@ -9980,9 +10020,11 @@ class SewerSWMMBuilderDialog(QDialog):
             QMessageBox.information(
                 self, "SWMM optimization",
                 "{}\n\nOptimization simulations: {}\nAccepted changes: {}\n"
-                "Final simulation: complete\n\n{}\n\nOptimized model:\n{}\n\n"
+                "Final simulation: complete\n{}\n{}\n\nOptimized model:\n{}\n\n"
                 "The CSV summary is in the same folder.".format(
-                    status, result.simulations, accepted, display_note, result.best_inp
+                    status, result.simulations, accepted,
+                    ("\n" + "\n".join(pump_lines)) if pump_lines else "",
+                    display_note, result.best_inp
                 )
             )
         except InterruptedError as error:

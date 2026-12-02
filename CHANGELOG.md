@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- The SWMM optimizer can also change pump capacity. When a node at or
+  upstream of a pump wet well floods, the flows of the pump curve are
+  multiplied by the next factor of a catalogue (default 1.25 to 10), before
+  the conduits upstream of the pump are enlarged. A pump is only strengthened
+  while the network downstream of it stays within the flooding and filling
+  limits and no QMAX_LPS outlet limit is exceeded; otherwise it is capped at
+  the previous capacity. In the reduction phase each pump is brought back to
+  the smallest factor that still meets the thresholds. The new curves are
+  written to the optimized INP and listed in the log; ideal pumps (*) are not
+  changed. The option can be switched off in the optimization dialog.
+
 ## 1.0.5 - Review fixes, single optimizer, storage verification
 
 New

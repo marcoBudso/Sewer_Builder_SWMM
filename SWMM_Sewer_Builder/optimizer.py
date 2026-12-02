@@ -1,19 +1,28 @@
 """SWMM network optimisation: the single optimiser used by the plugin.
 
-Only circular conduit diameters are changed, choosing sizes from the user's
-catalogue. Every alternative is a complete SWMM run of the whole network.
+The design variables are the diameters of circular conduits, chosen from the
+user's catalogue, and the capacity of pumps that have a curve, as a factor of
+the flows of the user's curve (from a catalogue of factors, never below 1).
+Every alternative is a complete SWMM run of the whole network.
 
 The search has two phases:
 
 1. Grow. All critical conduits (filling above the limit, or leaving a flooded
-   node) are moved up one catalogue size together and the network is
+   node) are moved up one catalogue size together, and so are the pumps with
+   a flooded node at or upstream of their wet well, and the network is
    simulated again, until the thresholds are met. Moving whole groups at once
    reaches a solution in few runs even when many conduits are far too small.
+   While such a pump can still grow, the conduits upstream of it wait, so
+   the shortfall of a pump is cured by pumping, not by oversized pipes used
+   as storage. A pump is only strengthened while the network below it meets the limits.
+   If more pumped flow floods or overloads that network, or breaks a
+   QMAX_LPS outlet limit, the pump is capped at its previous capacity and
+   the step is repeated without it.
 2. Trim. Starting from the best configuration found, every enlarged conduit
-   is moved back down one size at a time, largest saving first. A reduction is
-   kept only if the network still meets the thresholds (or, when they cannot
-   be met, if the hydraulic score does not get worse). This removes the
-   oversizing that phase 1 introduces downstream of the real bottlenecks.
+   and then every strengthened pump is moved back down one step at a time
+   (largest saving first). A reduction is kept only if the network still
+   meets the thresholds (or, when they cannot be met, if the hydraulic score
+   does not get worse). This removes the oversizing that phase 1 introduces.
 
 A trial is only marked accepted when it improves on (or, in phase 2, does not
 worsen) the configuration it was compared with, and the configuration handed
@@ -46,6 +55,9 @@ class OptimizerSettings:
     max_simulations: int = 150
     # Phase 1 stops after this many consecutive steps without improvement.
     max_grow_stall: int = 3
+    # Pumps with a curve: capacity as a factor of the user's curve flows.
+    optimize_pumps: bool = True
+    pump_factors: tuple = (1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0)
 
 
 @dataclass
@@ -70,6 +82,10 @@ class OptimizerResult:
     feasible: bool
     simulations: int
     trials: list[Trial] = field(default_factory=list)
+    # Pump ID -> {"factor", "max_flow", "new_max_flow"} (flows in the INP units).
+    pumps: dict = field(default_factory=dict)
+    # Pumps left unchanged: ideal pumps ("*") or curves that could not be read.
+    skipped_pumps: list = field(default_factory=list)
 
 
 class InpDocument:
@@ -347,10 +363,18 @@ def _flow_limited_outlets_ok(document, rpt_path):
 
 
 
-class _Network:
-    """Circular conduits of the base model and how to rebuild an INP."""
+_LINK_SECTIONS = ("CONDUITS", "PUMPS", "ORIFICES", "WEIRS", "OUTLETS")
 
-    def __init__(self, base):
+
+class _Network:
+    """Design variables of the base model and how to rebuild an INP.
+
+    The variables are the diameters of circular conduits and, when enabled,
+    the capacity of pumps with a curve, as a factor of the flows of their
+    original curve (1.0 = as entered by the user).
+    """
+
+    def __init__(self, base, with_pumps=True):
         self.base = base
         self.ends = {}
         self.length = {}
@@ -368,22 +392,133 @@ class _Network:
                     self.original[tokens[0]] = float(tokens[2])
                 except ValueError:
                     pass
+        # Every link, to know what lies upstream and downstream of a pump.
+        self.link_ends = {}
+        for section in _LINK_SECTIONS:
+            for _i, tokens, _c in base.rows(section):
+                if len(tokens) >= 3:
+                    self.link_ends[tokens[0]] = (tokens[1], tokens[2], section)
+        self.pumps = {}
+        self.skipped_pumps = []
+        if with_pumps:
+            self._read_pumps()
 
-    def document(self, diameters):
+    def _read_pumps(self):
+        curves = {}
+        for index, tokens, comment in self.base.rows("CURVES"):
+            if len(tokens) >= 3:
+                curves.setdefault(tokens[0], []).append((index, tokens, comment))
+        users = {}
+        for _i, tokens, _c in self.base.rows("PUMPS"):
+            if len(tokens) >= 4:
+                users[tokens[3]] = users.get(tokens[3], 0) + 1
+        for index, tokens, comment in self.base.rows("PUMPS"):
+            if len(tokens) < 4:
+                continue
+            pump_id, curve = tokens[0], tokens[3]
+            rows = curves.get(curve)
+            flows = []
+            for _row, row_tokens, _comment in rows or []:
+                try:
+                    flows.append(float(row_tokens[-1]))
+                except ValueError:
+                    flows = []
+                    break
+            if curve == "*" or not flows or max(flows) <= 0:
+                self.skipped_pumps.append(pump_id)
+                continue
+            self.pumps[pump_id] = {
+                "row": index, "tokens": tokens, "comment": comment, "curve": curve,
+                "curve_rows": rows, "shared": users.get(curve, 0) > 1,
+                "max_flow": max(flows), "from": tokens[1], "to": tokens[2],
+            }
+        self.upstream_nodes = {p: self._walk(info["from"], upstream=True) | {info["from"]}
+                               for p, info in self.pumps.items()}
+        self.downstream = {}
+        for p, info in self.pumps.items():
+            nodes = self._walk(info["to"], upstream=False) | {info["to"]}
+            links = {link for link, (a, b, _s) in self.link_ends.items() if a in nodes and b in nodes}
+            links |= {link for link, (a, _b, _s) in self.link_ends.items() if a == info["to"]}
+            self.downstream[p] = (nodes, links)
+
+    def _walk(self, node, upstream):
+        """Nodes reached from ``node`` following the links (or against them
+        when ``upstream``). Going upstream stops at pumps: a pump separates
+        the network above it from the one below."""
+        found, todo = set(), [node]
+        while todo:
+            current = todo.pop()
+            for _link, (a, b, section) in self.link_ends.items():
+                if upstream and b == current and section != "PUMPS" and a not in found:
+                    found.add(a)
+                    todo.append(a)
+                elif not upstream and a == current and b not in found:
+                    found.add(b)
+                    todo.append(b)
+        found.discard(node)
+        return found
+
+    def initial_design(self):
+        design = dict(self.original)
+        design.update({pump: 1.0 for pump in self.pumps})
+        return design
+
+    def floor(self, link):
+        return 1.0 if link in self.pumps else self.original[link]
+
+    def document(self, design):
         doc = self.base.clone()
         for index, tokens, comment in self.base.rows("XSECTIONS"):
             link = tokens[0] if tokens else None
-            if link in diameters and abs(diameters[link] - self.original[link]) > 1e-9:
+            if link in self.original and link in design and abs(design[link] - self.original[link]) > 1e-9:
                 new_tokens = list(tokens)
-                new_tokens[2] = "{:.3f}".format(diameters[link])
+                new_tokens[2] = "{:.3f}".format(design[link])
                 doc.set_tokens("XSECTIONS", index, new_tokens, comment)
+        new_curves = []
+        for pump, info in self.pumps.items():
+            factor = design.get(pump, 1.0)
+            if abs(factor - 1.0) <= 1e-9:
+                continue
+            curve = info["curve"]
+            if info["shared"]:
+                # The curve is used by other pumps too: give this pump its own copy.
+                curve = "{}_{}".format(info["curve"], pump)
+                pump_tokens = list(info["tokens"])
+                pump_tokens[3] = curve
+                doc.set_tokens("PUMPS", info["row"], pump_tokens, info["comment"])
+            for row, tokens, comment in info["curve_rows"]:
+                scaled = list(tokens)
+                scaled[0] = curve
+                scaled[-1] = "{:.4f}".format(float(tokens[-1]) * factor)
+                if info["shared"]:
+                    new_curves.append("  ".join(scaled))
+                else:
+                    doc.set_tokens("CURVES", row, scaled, comment)
+        if new_curves:
+            doc.body("CURVES").extend(new_curves)
         return doc
 
-    def added_volume(self, diameters):
+    def added_volume(self, design):
         """Extra pipe volume [m3] compared with the base model."""
         return sum(
             self.length.get(link, 0.0) * math.pi / 4.0 * max(0.0, d ** 2 - self.original[link] ** 2)
-            for link, d in diameters.items())
+            for link, d in design.items() if link in self.original)
+
+    def added_pump_flow(self, design):
+        """Extra pump capacity [flow units] compared with the base model."""
+        return sum(info["max_flow"] * max(0.0, design.get(pump, 1.0) - 1.0) for pump, info in self.pumps.items())
+
+    def downstream_ok(self, metrics, pump):
+        """No flooding and no conduit above the filling limit below the pump."""
+        nodes, links = self.downstream[pump]
+        return (not set(metrics["flooded_nodes"]) & nodes and
+                not set(metrics["critical_links"]) & links)
+
+    def describe(self, link, old, new):
+        if link in self.pumps:
+            q = self.pumps[link]["max_flow"]
+            return "pump {} x{:.2f}->x{:.2f} (max {:.1f}->{:.1f})".format(link, old, new, q * old, q * new)
+        return "{} {:.3f}->{:.3f} m".format(link, old, new)
 
 
 def _next_size(sizes, diameter):
@@ -406,17 +541,30 @@ def critical_conduits(network, metrics):
     return sorted(link for link in links if link in network.original)
 
 
+def critical_pumps(network, metrics):
+    """Pumps to strengthen: a node at or upstream of their wet well floods,
+    and the network below them is within the limits (so more pumped flow
+    is not pushed into a network that already fails)."""
+    flooded = set(metrics["flooded_nodes"])
+    return sorted(pump for pump in network.pumps
+                  if flooded & network.upstream_nodes[pump] and network.downstream_ok(metrics, pump))
+
+
 def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=None):
-    """Optimise circular conduit diameters. ``run_solver(inp, rpt, out)`` runs SWMM."""
+    """Optimise circular conduit diameters and pump capacities.
+
+    ``run_solver(inp, rpt, out)`` runs SWMM.
+    """
     if settings.max_simulations < 1:
         raise ValueError("Configure at least one simulation.")
     sizes = sorted(set(float(d) for d in settings.diameters_m))
     if not sizes:
         raise ValueError("Enter at least one available diameter.")
+    factors = sorted({1.0} | {float(f) for f in settings.pump_factors if float(f) > 1.0})
     os.makedirs(output_dir, exist_ok=True)
     base = InpDocument.read(base_inp)
-    network = _Network(base)
-    if not network.original:
+    network = _Network(base, with_pumps=settings.optimize_pumps)
+    if not network.original and not network.pumps:
         raise ValueError("The model has no circular conduits to optimise.")
     conduit_ids = set(network.ends)
     initial = hydraulic_metrics(initial_rpt, settings, conduit_ids)
@@ -429,18 +577,21 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
     # to refuse every alternative; otherwise it must keep holding.
     check_qmax = _flow_limited_outlets_ok(base, initial_rpt)
 
+    def catalogue(link):
+        return factors if link in network.pumps else sizes
+
     trials = []
     seen = {}
 
-    def key(diameters):
-        return tuple(sorted((link, round(d, 6)) for link, d in diameters.items()))
+    def key(design):
+        return tuple(sorted((link, round(d, 6)) for link, d in design.items()))
 
     def rank(state):
         metrics = state["metrics"]
-        return (0 if metrics["feasible"] else 1, metrics["score"], state["volume"])
+        return (0 if metrics["feasible"] else 1, metrics["score"], state["pump_flow"], state["volume"])
 
-    def evaluate(diameters, action):
-        k = key(diameters)
+    def evaluate(design, action):
+        k = key(design)
         if k in seen:
             return seen[k]
         if len(trials) >= settings.max_simulations:
@@ -448,7 +599,7 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
         number = len(trials) + 1
         stem = "trial_{:03d}".format(number)
         paths = [os.path.join(output_dir, stem + ext) for ext in (".inp", ".rpt", ".out")]
-        network.document(diameters).write(paths[0])
+        network.document(design).write(paths[0])
         run_solver(*paths)
         metrics = hydraulic_metrics(paths[1], settings, conduit_ids)
         valid = metrics["reliable"]
@@ -463,35 +614,70 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
         trial = Trial(number, action, metrics["score"], metrics["flood_m3"], metrics["overload_pct"],
                       False, paths[0], paths[1], paths[2], reason)
         trials.append(trial)
-        state = {"diameters": dict(diameters), "metrics": metrics, "volume": network.added_volume(diameters),
+        state = {"design": dict(design), "metrics": metrics, "volume": network.added_volume(design),
+                 "pump_flow": network.added_pump_flow(design),
                  "trial": trial, "rpt": paths[1], "out": paths[2]}
         seen[k] = state
         if progress:
             progress(number, action, metrics)
         return state
 
-    start = {"diameters": dict(network.original), "metrics": initial, "volume": 0.0,
+    start = {"design": network.initial_design(), "metrics": initial, "volume": 0.0, "pump_flow": 0.0,
              "trial": None, "rpt": initial_rpt, "out": ""}
-    seen[key(start["diameters"])] = start
+    seen[key(start["design"])] = start
     best = start
 
-    # Phase 1: grow critical conduits together until the thresholds are met.
+    # Phase 1: grow critical conduits and pumps together until the
+    # thresholds are met. A pump whose larger capacity floods or overloads
+    # the network below it, or breaks a QMAX_LPS limit, is capped.
     current = start
+    capped = {}
     stall = 0
     while not best["metrics"]["feasible"] and len(trials) < settings.max_simulations:
         upgrades = []
-        diameters = dict(current["diameters"])
-        for link in critical_conduits(network, current["metrics"]):
-            bigger = _next_size(sizes, diameters[link])
-            if bigger is not None:
-                upgrades.append((link, diameters[link], bigger))
-                diameters[link] = bigger
+        design = dict(current["design"])
+        pumps = [p for p in critical_pumps(network, current["metrics"])
+                 if design[p] < capped.get(p, float("inf")) - 1e-9 and _next_size(factors, design[p]) is not None]
+        # While a pump can still grow, its upstream conduits wait: flooding
+        # above a pump that is too small is cured by pumping, not by
+        # turning the pipes into storage. A pump held back by the network
+        # below it may grow once that network is fixed, so they wait for
+        # that too, but only while there is something else to do.
+        flooded = set(current["metrics"]["flooded_nodes"])
+        waiting = set()
+        for p in network.pumps:
+            if (flooded & network.upstream_nodes[p] and design[p] < capped.get(p, float("inf")) - 1e-9
+                    and _next_size(factors, design[p]) is not None):
+                waiting |= network.upstream_nodes[p]
+        critical = critical_conduits(network, current["metrics"])
+        for hold in (waiting, set()):
+            conduits = [link for link in critical if not (set(network.ends[link]) <= hold)]
+            for link in conduits + pumps:
+                bigger = _next_size(catalogue(link), design[link])
+                if bigger is not None and bigger <= capped.get(link, float("inf")) + 1e-9:
+                    upgrades.append((link, design[link], bigger))
+                    design[link] = bigger
+            if upgrades:
+                break
         if not upgrades:
             break
-        action = "Enlarge: " + ", ".join("{} {:.3f}->{:.3f} m".format(*u) for u in upgrades)
-        state = evaluate(diameters, action)
+        action = "Enlarge: " + ", ".join(network.describe(*u) for u in upgrades)
+        state = evaluate(design, action)
         if state is None:
             break
+        grown_pumps = [link for link, _old, _new in upgrades if link in network.pumps]
+        harmful = [
+            p for p in grown_pumps
+            if state["metrics"]["score"] == float("inf") or
+            (network.downstream_ok(current["metrics"], p) and not network.downstream_ok(state["metrics"], p))
+        ]
+        if harmful and state["trial"] is not None and not state["trial"].accepted:
+            # Keep the pumps at their previous capacity and try again without them.
+            for p in harmful:
+                capped[p] = current["design"][p]
+            state["trial"].reason = state["trial"].reason or (
+                "More pumped flow overloads the network downstream of " + ", ".join(harmful))
+            continue
         if rank(state) < rank(best):
             state["trial"].accepted = True
             state["trial"].reason = state["trial"].reason or "Improves the best configuration so far"
@@ -504,24 +690,28 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
                 break
         current = state
 
-    # Phase 2: shrink enlarged conduits back while the result stays as good.
+    # Phase 2: reduce enlarged conduits, then pumps, while the result stays as good.
     current = best
     improved = True
     while improved and len(trials) < settings.max_simulations:
         improved = False
-        enlarged = [
-            link for link, d in current["diameters"].items()
-            if d > network.original[link] + 1e-9
-        ]
-        enlarged.sort(key=lambda link: -network.length.get(link, 0.0) * (
-            current["diameters"][link] ** 2 - (_previous_size(sizes, current["diameters"][link], network.original[link]) or 0.0) ** 2))
+
+        def saving(link):
+            d = current["design"][link]
+            smaller = _previous_size(catalogue(link), d, network.floor(link)) or 0.0
+            if link in network.pumps:
+                return (1, -(d - smaller))
+            return (0, -network.length.get(link, 0.0) * (d ** 2 - smaller ** 2))
+
+        enlarged = sorted((link for link, d in current["design"].items() if d > network.floor(link) + 1e-9),
+                          key=saving)
         for link in enlarged:
-            smaller = _previous_size(sizes, current["diameters"][link], network.original[link])
+            smaller = _previous_size(catalogue(link), current["design"][link], network.floor(link))
             if smaller is None:
                 continue
-            diameters = dict(current["diameters"])
-            diameters[link] = smaller
-            state = evaluate(diameters, "Reduce: {} {:.3f}->{:.3f} m".format(link, current["diameters"][link], smaller))
+            design = dict(current["design"])
+            design[link] = smaller
+            state = evaluate(design, "Reduce: " + network.describe(link, current["design"][link], smaller))
             if state is None:
                 break
             if state["trial"] is None:
@@ -533,7 +723,7 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
             if keep:
                 if not state["trial"].accepted:
                     state["trial"].accepted = True
-                    state["trial"].reason = state["trial"].reason or "Smaller pipe, result not worse"
+                    state["trial"].reason = state["trial"].reason or "Smaller, result not worse"
                 current = state
                 improved = True
             elif not state["trial"].reason:
@@ -543,7 +733,7 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
     best_inp = os.path.join(output_dir, "modello_swmm_ottimizzato.inp")
     final_rpt = os.path.join(output_dir, "modello_swmm_ottimizzato.rpt")
     final_out = os.path.join(output_dir, "modello_swmm_ottimizzato.out")
-    network.document(best["diameters"]).write(best_inp)
+    network.document(best["design"]).write(best_inp)
     if os.path.isfile(best["rpt"]):
         shutil.copy2(best["rpt"], final_rpt)
     if best["out"] and os.path.isfile(best["out"]):
@@ -557,6 +747,11 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
         for trial in trials:
             writer.writerow((trial.run, trial.action, trial.score, trial.flood_m3, trial.overload_pct,
                              "SI" if trial.accepted else "NO", trial.inp_path, trial.reason))
+    pumps = {
+        pump: {"factor": best["design"][pump], "max_flow": info["max_flow"],
+               "new_max_flow": info["max_flow"] * best["design"][pump]}
+        for pump, info in network.pumps.items()
+    }
     return OptimizerResult(best_inp, final_rpt if os.path.isfile(final_rpt) else best["rpt"],
                            final_out if os.path.isfile(final_out) else best["out"],
-                           best["metrics"]["feasible"], len(trials), trials)
+                           best["metrics"]["feasible"], len(trials), trials, pumps, list(network.skipped_pumps))

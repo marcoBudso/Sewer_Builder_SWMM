@@ -28,6 +28,30 @@
   name>"), so "Compare simulations" in the temporal map can overlay it on the
   original run. Pumps show a new "Pumped volume [m³]" series (cumulative)
   next to the discharge, and their peak discharge and total pumped volume.
+- Storage verification: storm durations are typed and shown in hours (input,
+  chart, summary, table, CSV, log and archive names; e.g. 0.5, 1, 2, 6, 24,
+  from 5 minutes to 48 hours). The default list is 0.5, 1, 2, 3, 6, 12, 24 h.
+  The panel now explains the storm type: a rectangular storm of constant
+  intensity i = h/D, with h = a·D^n from the IDF/LSPP curve.
+- Storage verification: the summary compares the storage volume in the model
+  with the required volume (largest stored plus flooded volume over all
+  durations). A new "Size storage to required volume" button scales the
+  depth–area curve of the storage in Manual SWMM additions (same maximum
+  depth) to the required volume plus 10 % and saves a new revision; the
+  verification itself never changes the model. The "Run storage verification"
+  button moved to tab 4 - Run & Results, next to Run SWMM; the durations stay
+  with the rain settings in tab 3.
+- Storage verification: automatic storage sizing (on by default). When the
+  storage floods, or stays more than 3 % below full, its depth–area curve is
+  scaled (same maximum depth) and the whole verification is repeated, orifice
+  included, until the storage never floods and is full at the critical
+  duration. A secant estimate of the fixed point V = required(V) keeps the
+  rounds few (3 in the test network, from 210 to 540 m³). The result is shown
+  as the storage volume to guarantee, and the sized storage and orifice are
+  written into Manual SWMM additions as a new revision.
+- Flow-limited orifices are sized on their flow in the downstream direction.
+  Backflow pushed through the orifice by a surcharged downstream network was
+  taken as the orifice peak (report |Qmax|) and could govern the sizing.
 
 ## 1.0.5 - Review fixes, single optimizer, storage verification
 

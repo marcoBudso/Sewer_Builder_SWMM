@@ -10,7 +10,7 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from .scenarios import read_manifest
-from .storage_verification import MANIFEST, critical_runs
+from .storage_verification import MANIFEST, critical_runs, hours, hours_label, required_volume
 
 # (label, key in the run results, capacity key giving the reference line, unit format)
 METRICS = (
@@ -82,7 +82,8 @@ class DurationChart(QWidget):
             return
         values = [v for _, v in points] + ([self.reference] if self.reference else [])
         y_ticks = self._ticks(min(0.0, min(values)), max(values) * 1.05 if max(values) > 0 else 1.0)
-        durations = [d for d, _ in points]
+        # Durations are stored in minutes and drawn in hours.
+        durations = [d / 60.0 for d, _ in points]
         x_ticks = self._ticks(0.0, max(durations), 5)
         font = painter.fontMetrics()
         line = font.height() + 3
@@ -100,7 +101,7 @@ class DurationChart(QWidget):
         y_low, y_span = y_ticks[0], y_ticks[-1] - y_ticks[0]
 
         def position(duration, value):
-            return QPointF(plot.left() + (duration - x_low) * plot.width() / x_span,
+            return QPointF(plot.left() + (duration / 60.0 - x_low) * plot.width() / x_span,
                            plot.bottom() - (value - y_low) * plot.height() / y_span)
 
         grid = QColor(ink)
@@ -113,7 +114,7 @@ class DurationChart(QWidget):
             painter.drawText(QRectF(left - label_width - 6, y - line / 2, label_width, line),
                              Qt.AlignRight | Qt.AlignVCenter, text)
         for tick in x_ticks:
-            x = position(tick, y_low).x()
+            x = position(tick * 60.0, y_low).x()
             painter.setPen(grid)
             painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
             painter.setPen(ink)
@@ -121,7 +122,7 @@ class DurationChart(QWidget):
         painter.drawLine(plot.bottomLeft(), plot.bottomRight())
         painter.drawLine(plot.bottomLeft(), plot.topLeft())
         painter.drawText(QRectF(plot.left(), plot.bottom() + line + 2, plot.width(), line),
-                         Qt.AlignCenter, "Storm duration [min]")
+                         Qt.AlignCenter, "Storm duration [h]")
         painter.save()
         painter.translate(line / 2, plot.center().y())
         painter.rotate(-90)
@@ -159,7 +160,7 @@ class DurationChart(QWidget):
                 painter.setPen(QPen(accent, 1.2))
                 painter.setBrush(QBrush(accent))
                 painter.drawEllipse(point, 5.5, 5.5)
-                text = f"Critical: {d:g} min · {self.value_format.format(v)}"
+                text = f"Critical: {hours_label(d)} · {self.value_format.format(v)}"
                 width = font.horizontalAdvance(text) + 8
                 x = min(max(point.x() - width / 2, plot.left()), plot.right() - width)
                 # Below the point when the curve is near the top or the reference line is just above.
@@ -274,22 +275,38 @@ class VerificationPanel(QWidget):
             self.summary.setText("No results for this storage node.")
             return
         values = critical["storages"][storage]
-        text = (f"Critical duration <b>{critical['duration_min']:g} min</b> "
+        text = (f"Critical duration (the storm that fills the storage most) "
+                f"<b>{hours_label(critical['duration_min'])}</b> "
                 f"(h = {critical['depth_mm']:.1f} mm, i = {critical['intensity_mm_h']:.1f} mm/h): "
-                f"required storage volume <b>{values['max_volume_m3']:.1f} m³</b>, "
-                f"max depth {values['max_depth_m']:.2f} m")
+                f"max stored volume <b>{values['max_volume_m3']:.1f} m³</b>, "
+                f"max depth {values['max_depth_m']:.2f} m.")
         capacity = values.get("capacity_m3")
+        required, _run = required_volume(self.runs, storage)
         if capacity:
-            text += f", {values['filled_pct']:.0f} % of the {capacity:.1f} m³ capacity"
-            if values["max_volume_m3"] > capacity * 1.0001 or values.get("flooding_m3", 0) > 0.01:
-                text += ". <b style='color:#b52742'>The storage is insufficient.</b>"
+            text += (f"<br/>Storage volume in the model <b>{capacity:.1f} m³</b> · required volume "
+                     f"<b>{required:.1f} m³</b> (max stored + flooded) · "
+                     f"{100.0 * required / capacity:.0f} % used. ")
+            if required > capacity * 1.0001 or any(
+                    (run["storages"].get(storage) or {}).get("flooding_m3", 0) > 0.01 for run in self.runs):
+                text += "<b style='color:#b52742'>The storage is insufficient.</b>"
             else:
-                text += ". The storage is sufficient for every duration tested."
+                text += "The storage is sufficient for every duration tested."
+            if not (self.record.get("storage_sizing") or {}).get(storage):
+                text += (" The verification does not change the model: tick the automatic sizing "
+                         "or use <i>Size storage to required volume</i> to write it.")
+        sizing = (self.record.get("storage_sizing") or {}).get(storage)
+        if sizing:
+            text += ("<br/><b style='color:#176399'>Storage volume to guarantee: {:.1f} m³</b> "
+                     "(automatic sizing in {} verifications, critical duration {}; the storage "
+                     "and the orifice are written into the model as a new revision).").format(
+                sizing["volume_m3"], len(sizing["rounds"]), hours_label(sizing["critical_duration_min"]))
+            if not sizing.get("converged"):
+                text += " <b style='color:#b52742'>The sizing did not converge: check the log.</b>"
         for orifice in self.record.get("orifices") or []:
             text += ("<br/>Orifice <b>{}</b> sized with the storage: <b>Ø {:.3f} m</b> "
-                     "(same for every duration), max discharge {:.1f} L/s at D {:g} min, Qlim {:g} L/s.").format(
+                     "(same for every duration), max discharge {:.1f} L/s at D {}, Qlim {:g} L/s.").format(
                 orifice["link_id"], orifice["diameter_m"], orifice["peak_lps"],
-                orifice["governing_duration_min"], orifice["qmax_lps"])
+                hours_label(orifice["governing_duration_min"]), orifice["qmax_lps"])
             if not orifice.get("converged", True):
                 text += " <b style='color:#b52742'>Sizing did not converge: check the log.</b>"
         if critical is self.runs[-1] and len(self.runs) > 1:
@@ -300,7 +317,7 @@ class VerificationPanel(QWidget):
     def _refresh_table(self, storage):
         if self.table is None:
             return
-        headers = ["Duration [min]", "h [mm]", "i [mm/h]", "Max volume [m³]", "Max depth [m]",
+        headers = ["Duration [h]", "h [mm]", "i [mm/h]", "Max volume [m³]", "Max depth [m]",
                    "Filled [%]", "Max outflow [L/s]", "Flooding [m³]"]
         rows = [run for run in self.runs if storage in run.get("storages", {})]
         self.table.clear()
@@ -310,7 +327,7 @@ class VerificationPanel(QWidget):
         critical = self.critical.get(storage)
         for r, run in enumerate(rows):
             values = run["storages"][storage]
-            cells = [f"{run['duration_min']:g}", f"{run['depth_mm']:.1f}", f"{run['intensity_mm_h']:.1f}",
+            cells = [hours(run['duration_min']), f"{run['depth_mm']:.1f}", f"{run['intensity_mm_h']:.1f}",
                      f"{values['max_volume_m3']:.1f}", f"{values['max_depth_m']:.2f}",
                      "" if values.get("filled_pct") is None else f"{values['filled_pct']:.1f}",
                      f"{values['max_outflow_lps']:.1f}", f"{values['flooding_m3']:.1f}"]

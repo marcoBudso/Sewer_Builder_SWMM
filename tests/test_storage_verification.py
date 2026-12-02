@@ -9,12 +9,20 @@ from SWMM_Sewer_Builder import storage_verification as sv
 from conftest import branch_network, run_swmm
 
 
-def test_parse_durations_sorts_and_validates():
-    assert sv.parse_durations("60, 15;30  15 120") == [15, 30, 60, 120]
-    assert sv.parse_durations(sv.DEFAULT_DURATIONS)[0] == 15
-    for bad in ("", "abc", "2", "30.5", "2000"):
+def test_parse_durations_reads_hours():
+    assert sv.parse_durations("1, 0.25 0.5  0.25 2") == [15, 30, 60, 120]
+    assert sv.parse_durations("0,5; 1; 1,5; 24") == [30, 60, 90, 1440]
+    assert sv.parse_durations(sv.DEFAULT_DURATIONS) == [30, 60, 120, 180, 360, 720, 1440]
+    assert sv.parse_durations("0.33") == [20]       # rounded to whole minutes
+    assert sv.parse_durations("48") == [2880]
+    for bad in ("", "abc", "0.05", "49", "-1", "nan"):
         with pytest.raises(ValueError):
             sv.parse_durations(bad)
+
+
+def test_hours_labels():
+    assert [sv.hours(m) for m in (15, 20, 60, 90, 1440)] == ["0.25", "0.33", "1", "1.5", "24"]
+    assert sv.hours_label(120) == "2 h"
 
 
 def test_rectangular_storm_follows_idf():
@@ -98,7 +106,8 @@ def test_storage_maxima_and_critical_duration(fake, tmp_path):
     orifice = {"link_id": "OR1", "diameter_m": 0.0953, "qmax_lps": 30.0, "peak_lps": 30.09,
                "governing_duration_min": 180, "converged": True}
     text = sv.write_csv(tmp_path / "with_orifice.csv", runs, [orifice]).read_text()
-    assert "OR1;0.0953;30.000;30.090;180;yes" in text
+    assert "OR1;0.0953;30.000;30.090;3;yes" in text
+    assert lines[0].split(";")[1] == "Duration [h]" and lines[1].split(";")[1] == "0.25"
 
 
 def test_limited_orifices_and_governing_run():
@@ -110,3 +119,50 @@ def test_limited_orifices_and_governing_run():
     runs = [{"duration_min": d, "peaks": {"or1": q}} for d, q in ((30, 25.0), (120, 33.0), (360, 29.0))]
     run, peak = sv.governing_runs(runs, limits)["OR1"]
     assert run["duration_min"] == 120 and peak == 33.0
+
+
+def test_required_volume_counts_flooding_and_resizes_the_curve():
+    runs = [{"duration_min": 60, "storages": {"S1": {"max_volume_m3": 300.0, "flooding_m3": 0.0}}},
+            {"duration_min": 120, "storages": {"S1": {"max_volume_m3": 280.0, "flooding_m3": 50.0}}}]
+    volume, run = sv.required_volume(runs, "S1")
+    assert volume == pytest.approx(330.0) and run["duration_min"] == 120
+    assert sv.required_volume(runs, "missing") == (None, None)
+    curve = [(0.0, 100.0), (2.0, 200.0)]
+    capacity = sv.tabular_volume(curve, 2.0)
+    new_curve, factor = sv.resized_curve(curve, capacity, 330.0)
+    assert [d for d, _a in new_curve] == [0.0, 2.0]
+    assert sv.tabular_volume(new_curve, 2.0) == pytest.approx(330.0 * 1.1, rel=1e-4)
+    assert factor == pytest.approx(363.0 / capacity)
+    with pytest.raises(ValueError):
+        sv.resized_curve(curve, None, 330.0)
+
+
+def test_storage_sizing_reaches_the_fixed_point():
+    # Required volume grows with the storage: required(V) = 200 + 0.6·V -> V* = 500.
+    def required(volume):
+        return 200.0 + 0.6 * volume
+    history = [(210.0, required(210.0))]
+    for _ in range(8):
+        volume = sv.next_storage_volume(history)
+        history.append((volume, required(volume)))
+        if sv.storage_converged(volume, required(volume), 0.0 if required(volume) <= volume else 1.0):
+            break
+    assert len(history) <= 4
+    assert history[-1][0] == pytest.approx(505.0, rel=0.01)   # 1 % above V*
+    assert sv.storage_converged(505.0, required(505.0), 0.0)
+    assert not sv.storage_converged(505.0, 400.0, 0.0)         # oversized: shrink
+    assert not sv.storage_converged(505.0, 505.0, 3.0)         # flooding
+
+
+def test_orifice_sizing_ignores_backflow(tmp_path):
+    from SWMM_Sewer_Builder.optimizer import InpDocument, apply_orifice_flow_limits
+
+    text = ("[ORIFICES]\nOR1  9  10  SIDE  0  0.65  NO  0  ; QMAX_LPS=100.000\n\n"
+            "[XSECTIONS]\nOR1  CIRCULAR  0.200000  0  0  0\n")
+    rpt = tmp_path / "empty.rpt"
+    rpt.write_text("no link table\n")
+    # The report |Qmax| would be the backflow; the forward peak drives the sizing.
+    assert apply_orifice_flow_limits(InpDocument(text), str(rpt), 0.01) == []
+    changes = apply_orifice_flow_limits(InpDocument(text), str(rpt), 0.01, peaks={"or1": 81.0})
+    assert len(changes) == 1 and changes[0]["simulated_lps"] == 81.0
+    assert changes[0]["new_diameter_m"] == pytest.approx(0.2 * (100 / 81) ** 0.5)

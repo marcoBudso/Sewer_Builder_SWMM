@@ -5,7 +5,7 @@
 Wrong results
 - Node flooding is read from the Total Flood Volume column of the SWMM report.
   It was read from Maximum Ponded Depth, so flooded nodes showed 0.
-- The optimizers no longer read outfall volumes as flooding when SWMM reports
+- The optimizer no longer reads outfall volumes as flooding when SWMM reports
   "No nodes were flooded".
 - After a run, the runoff and flow-routing continuity errors are checked. Above
   5 % the plugin shows a warning that the results are not reliable instead of
@@ -36,14 +36,16 @@ INP export and optimizer
   the manhole spacing cannot be set below 5 m, manual profile nodes and branch
   connections that would create a shorter conduit are refused, and the export
   log lists any conduit shorter than 5 m.
-- The optimization dialog now uses the whole-network search of `optimizer.py`
-  (until now never called). Default "Automatic": the whole-network search runs
-  first; if it cannot meet the thresholds within the simulation budget, the
-  classic 1.2.4 algorithm also runs and the better plan is kept (feasible
-  first, then hydraulic score, then smaller total diameter). Either algorithm
-  can also be chosen on its own; the simulation budget is configurable.
-- The classic optimizer never returns a configuration worse than one it has
-  already simulated, and only marks improving trials as accepted.
+- A single SWMM optimizer replaces the two previous ones (the classic 1.2.4
+  algorithm and the unused whole-network search) and the algorithm selector.
+  Phase 1 enlarges together, one catalogue size per run, every conduit that is
+  overloaded or leaves a flooded manhole, until flooding and filling limits are
+  met. Phase 2 reduces each enlarged conduit one size at a time and keeps the
+  reduction only if the result stays within the limits. It never returns a
+  configuration worse than the starting model or than one already simulated,
+  only marks improving trials as accepted, refuses a numerically unstable
+  starting model and discards unstable trials. The simulation budget is
+  configurable (default 150).
 - Added automated tests (`tests/`, real PyQGIS + SWMM 5.2) and a GitHub
   Actions workflow.
 

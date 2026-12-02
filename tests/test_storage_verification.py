@@ -9,12 +9,20 @@ from SWMM_Sewer_Builder import storage_verification as sv
 from conftest import branch_network, run_swmm
 
 
-def test_parse_durations_sorts_and_validates():
-    assert sv.parse_durations("60, 15;30  15 120") == [15, 30, 60, 120]
-    assert sv.parse_durations(sv.DEFAULT_DURATIONS)[0] == 15
-    for bad in ("", "abc", "2", "30.5", "2000"):
+def test_parse_durations_reads_hours():
+    assert sv.parse_durations("1, 0.25 0.5  0.25 2") == [15, 30, 60, 120]
+    assert sv.parse_durations("0,5; 1; 1,5; 24") == [30, 60, 90, 1440]
+    assert sv.parse_durations(sv.DEFAULT_DURATIONS) == [30, 60, 120, 180, 360, 720, 1440]
+    assert sv.parse_durations("0.33") == [20]       # rounded to whole minutes
+    assert sv.parse_durations("48") == [2880]
+    for bad in ("", "abc", "0.05", "49", "-1", "nan"):
         with pytest.raises(ValueError):
             sv.parse_durations(bad)
+
+
+def test_hours_labels():
+    assert [sv.hours(m) for m in (15, 20, 60, 90, 1440)] == ["0.25", "0.33", "1", "1.5", "24"]
+    assert sv.hours_label(120) == "2 h"
 
 
 def test_rectangular_storm_follows_idf():
@@ -98,7 +106,8 @@ def test_storage_maxima_and_critical_duration(fake, tmp_path):
     orifice = {"link_id": "OR1", "diameter_m": 0.0953, "qmax_lps": 30.0, "peak_lps": 30.09,
                "governing_duration_min": 180, "converged": True}
     text = sv.write_csv(tmp_path / "with_orifice.csv", runs, [orifice]).read_text()
-    assert "OR1;0.0953;30.000;30.090;180;yes" in text
+    assert "OR1;0.0953;30.000;30.090;3;yes" in text
+    assert lines[0].split(";")[1] == "Duration [h]" and lines[1].split(";")[1] == "0.25"
 
 
 def test_limited_orifices_and_governing_run():

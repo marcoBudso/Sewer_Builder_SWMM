@@ -2,7 +2,10 @@
 
 For every duration D the design storm is the constant-intensity (rectangular)
 event taken from the IDF/LSPP curve h = a * D^n (D in hours, h in mm), so
-i = h / D.  The plugin runs one SWMM simulation per duration and this module
+i = h / D: the whole depth falls at the same intensity from the start to the
+end of the storm, then the simulation goes on without rain.  Durations are
+typed and shown in hours; internally (manifests, run records) they are kept in
+whole minutes.  The plugin runs one SWMM simulation per duration and this module
 reads back the maximum stored volume of every storage unit, giving the
 curve "maximum stored volume vs storm duration" whose peak is the critical
 duration of the storage.
@@ -13,8 +16,19 @@ import re
 from pathlib import Path
 
 MIN_DURATION_MIN = 5
-MAX_DURATION_MIN = 1440
-DEFAULT_DURATIONS = "15, 30, 45, 60, 90, 120, 180, 360"
+MAX_DURATION_MIN = 2880
+# Storm durations in hours.
+DEFAULT_DURATIONS = "0.5, 1, 2, 3, 6, 12, 24"
+
+
+def hours(duration_min):
+    """Duration in minutes as hours text: 90 -> '1.5', 20 -> '0.33'."""
+    return f"{round(float(duration_min) / 60.0, 2):g}"
+
+
+def hours_label(duration_min):
+    """'D 1.5 h' style label of a duration in minutes."""
+    return f"{hours(duration_min)} h"
 MANIFEST = "verification.json"
 
 
@@ -42,28 +56,33 @@ def tabular_volume(points, depth):
 
 
 def parse_durations(text):
-    """Return the sorted, de-duplicated storm durations [min] typed by the user.
+    """Return the sorted, de-duplicated storm durations typed by the user.
 
-    Accepts commas, semicolons or spaces as separators.  Raises ValueError with
-    a message suitable for the user on any invalid entry.
+    The user types hours (``0.5, 1, 2, 6, 24``); the result is in whole
+    minutes, rounded to the nearest minute.  Accepts commas or spaces as
+    separators, or semicolons with a decimal comma ("0,5; 1; 2").  Raises
+    ValueError with a message suitable for the user on any invalid entry.
     """
-    tokens = [token for token in re.split(r"[\s,;]+", str(text or "").strip()) if token]
+    text = str(text or "").strip()
+    # "0,5; 1; 2" uses a decimal comma, "0.5, 1, 2" a decimal point.
+    separators = r"[\s;]+" if ";" in text else r"[\s,]+"
+    tokens = [token for token in re.split(separators, text) if token]
     if not tokens:
-        raise ValueError("Enter at least one storm duration in minutes, e.g. 15, 30, 60, 120.")
+        raise ValueError("Enter at least one storm duration in hours, e.g. 0.5, 1, 2, 6, 24.")
     durations = set()
     for token in tokens:
         try:
             value = float(token.replace(",", "."))
         except ValueError:
-            raise ValueError(f"'{token}' is not a valid storm duration in minutes.") from None
-        if not math.isfinite(value) or value != int(value):
-            raise ValueError(f"Storm durations must be whole minutes: '{token}'.")
-        value = int(value)
-        if not MIN_DURATION_MIN <= value <= MAX_DURATION_MIN:
+            raise ValueError(f"'{token}' is not a valid storm duration in hours.") from None
+        if not math.isfinite(value):
+            raise ValueError(f"'{token}' is not a valid storm duration in hours.")
+        minutes = int(round(value * 60.0))
+        if not MIN_DURATION_MIN <= minutes <= MAX_DURATION_MIN:
             raise ValueError(
-                f"Storm duration {value} min is outside the allowed range "
-                f"{MIN_DURATION_MIN}-{MAX_DURATION_MIN} min.")
-        durations.add(value)
+                f"Storm duration {token} h is outside the allowed range "
+                f"{hours(MIN_DURATION_MIN)}-{hours(MAX_DURATION_MIN)} h.")
+        durations.add(minutes)
     return sorted(durations)
 
 
@@ -175,7 +194,7 @@ def critical_runs(runs):
 
 
 CSV_COLUMNS = (
-    ("storage", "Storage"), ("duration_min", "Duration [min]"), ("depth_mm", "Rain depth [mm]"),
+    ("storage", "Storage"), ("duration_h", "Duration [h]"), ("depth_mm", "Rain depth [mm]"),
     ("intensity_mm_h", "Intensity [mm/h]"), ("max_volume_m3", "Max volume [m3]"),
     ("max_depth_m", "Max depth [m]"), ("filled_pct", "Max filled [%]"),
     ("time_of_max_s", "Time of max [s]"), ("max_outflow_lps", "Max outflow [L/s]"),
@@ -190,6 +209,7 @@ def table_rows(runs):
     for run in sorted(runs, key=lambda item: item["duration_min"]):
         for storage_id, values in run.get("storages", {}).items():
             row = {"storage": storage_id, "duration_min": run["duration_min"],
+                   "duration_h": hours(run["duration_min"]),
                    "depth_mm": run["depth_mm"], "intensity_mm_h": run["intensity_mm_h"], **values}
             row["critical"] = critical.get(storage_id) is run
             rows.append(row)
@@ -215,10 +235,10 @@ def write_csv(path, runs, orifices=()):
         if orifices:
             writer.writerow([])
             writer.writerow(["Orifice", "Sized diameter [m]", "Qlim [L/s]", "Max discharge [L/s]",
-                             "Governing duration [min]", "Converged"])
+                             "Governing duration [h]", "Converged"])
             for orifice in orifices:
                 writer.writerow([orifice["link_id"], f"{orifice['diameter_m']:.4f}", f"{orifice['qmax_lps']:.3f}",
-                                 f"{orifice['peak_lps']:.3f}", orifice["governing_duration_min"],
+                                 f"{orifice['peak_lps']:.3f}", hours(orifice["governing_duration_min"]),
                                  "yes" if orifice.get("converged") else "no"])
     return Path(path)
 

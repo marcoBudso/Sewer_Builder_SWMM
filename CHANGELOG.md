@@ -28,6 +28,11 @@
   name>"), so "Compare simulations" in the temporal map can overlay it on the
   original run. Pumps show a new "Pumped volume [m³]" series (cumulative)
   next to the discharge, and their peak discharge and total pumped volume.
+- Storage verification: storm durations are typed and shown in hours (input,
+  chart, summary, table, CSV, log and archive names; e.g. 0.5, 1, 2, 6, 24,
+  from 5 minutes to 48 hours). The default list is 0.5, 1, 2, 3, 6, 12, 24 h.
+  The panel now explains the storm type: a rectangular storm of constant
+  intensity i = h/D, with h = a·D^n from the IDF/LSPP curve.
 
 ## 1.0.5 - Review fixes, single optimizer, storage verification
 

@@ -193,6 +193,21 @@ def test_dialog_has_a_single_optimizer(tmp_path):
     settings = dialog.settings()
     assert isinstance(settings, optimizer.OptimizerSettings)
     assert settings.max_simulations == 40 and settings.max_fill_pct == 75.0
+    assert settings.optimize_pumps and settings.pump_factors[0] == 1.25 and settings.pump_factors[-1] == 10.0
+    dialog.txt_pump_factors.setText("2; 1.5, 0.8")
+    assert dialog.settings().pump_factors == (1.5, 2.0)
+    assert settings.max_starts_per_hour == 10 and settings.max_duty_pumps == 3 and settings.standby_pump
+    assert settings.wet_well_min_level_m == 0 and settings.wet_well_max_level_m == 0
+    dialog.spn_max_starts.setValue(12)
+    dialog.spn_duty_pumps.setValue(2)
+    dialog.chk_standby.setChecked(False)
+    dialog.spn_well_max.setValue(1.8)
+    station = dialog.settings()
+    assert (station.max_starts_per_hour, station.max_duty_pumps, station.standby_pump,
+            station.wet_well_max_level_m) == (12, 2, False, 1.8)
+    dialog.chk_pumps.setChecked(False)
+    assert not dialog.txt_pump_factors.isEnabled() and not dialog.spn_max_starts.isEnabled()
+    assert not dialog.settings().optimize_pumps
     assert not os.path.exists(os.path.join(os.path.dirname(plugin.__file__), "legacy_optimizer.py"))
     assert not hasattr(optimizer, "optimize_system") and not hasattr(optimizer, "optimize_auto")
 
@@ -205,3 +220,241 @@ def test_pumps_and_orifices_do_not_count_as_conduit_filling(tmp_path, flooded_mo
     assert set(only_c1["overload_by_link"]) <= {"C1"}
     assert only_c1["overload_pct"] <= everything["overload_pct"]
     assert copy.deepcopy(only_c1["flood_m3"]) == everything["flood_m3"]
+
+
+def pump_model(tmp_path, name, pump_lps, downstream_d):
+    """Branch N1-N2 -> wet well N3 (storage) -> pump P1 -> N4 -> C4 -> N5.
+
+    The wet well is 2 m deeper than the incoming sewer; P1 is a PUMP4 curve
+    delivering ``pump_lps`` above 0.5 m of water.
+    """
+    nodes, conduits, subs, basin = branch_network(0.6)
+    nodes["N3"]["quota_fondo"] -= 2.0
+    nodes["N3"]["max_depth"] += 2.0
+    for c in conduits:
+        if c["cond_id"] == "C2":
+            c["out_offset"] = 2.0
+        if c["cond_id"] == "C4":
+            c["geom1"] = c["diam_m"] = downstream_d
+    pump = dict(pump_id="P1", from_node="N3", to_node="N4", curve="PC1", curve_type="PUMP4",
+                curve_points=[(0.0, 0.0), (0.5, pump_lps), (5.0, pump_lps)], startup=1.0, shutoff=0.3,
+                status="ON", replace_link="C3", rules=[])
+    storage = dict(node_id="N3", curve_name="WW", curve=[(0.0, 12.0), (4.5, 12.0)])
+    text = FakeDialog().build_inp(nodes, conduits, subs, basin, "N5", storage_defs=[storage], pump_defs=[pump])
+    inp, rpt, _out, error = run_swmm(text, tmp_path, name)
+    assert error is None, error
+    return inp, rpt
+
+
+def pump_curve(inp, curve="PC1"):
+    doc = optimizer.InpDocument.read(inp)
+    return [float(tokens[-1]) for _i, tokens, _c in doc.rows("CURVES") if tokens[0] == curve]
+
+
+def test_pump_capacity_is_increased_instead_of_pipes(tmp_path):
+    """40 L/s against a 2.4 ha catchment: the wet well and N1-N2 flood."""
+    inp, rpt = pump_model(tmp_path, "pump", 40.0, 1.0)
+    settings = optimizer.OptimizerSettings()
+    initial = optimizer.hydraulic_metrics(rpt, settings, {"C1", "C2", "C4"})
+    assert {"N3"} & set(initial["flooded_nodes"])
+    result = optimizer.optimize(inp, rpt, str(tmp_path / "opt"), settings, _run)
+    check_invariants(result, rpt, settings)
+    assert result.feasible
+    factor = result.pumps["P1"]["factor"]
+    assert factor > 1.0
+    # The delivered INP carries the scaled curve, shared by the duty pumps.
+    duty = result.pumps["P1"]["duty_pumps"]
+    assert pump_curve(result.best_inp) == pytest.approx([v * factor / duty for v in pump_curve(inp)], abs=1e-3)
+    # The pump was reduced to the smallest catalogue factor that works.
+    factors = sorted({1.0} | set(settings.pump_factors))
+    smaller = factors[factors.index(factor) - 1]
+    tried = [t for t in result.trials if "pump P1 x{:.2f}->x{:.2f}".format(factor, smaller) in t.action]
+    assert tried and not any(t.accepted for t in tried)
+    # Pumping, not oversized pipes used as storage, cured the flooding.
+    _base, final = check_diameters(result, inp)
+    assert final["C1"] == pytest.approx(0.6)
+
+
+def test_pump_does_not_overload_the_network_downstream(tmp_path):
+    """C4 (DN600) carries 200 L/s at most: the pump must stop there."""
+    inp, rpt = pump_model(tmp_path, "pump_down", 100.0, 0.6)
+    settings = optimizer.OptimizerSettings()
+    assert optimizer.hydraulic_metrics(rpt, settings, {"C1", "C2", "C4"})["overload_by_link"]["C4"] == 0.0
+    result = optimizer.optimize(inp, rpt, str(tmp_path / "opt"), settings, _run)
+    check_invariants(result, rpt, settings)
+    assert result.feasible
+    refused = [t for t in result.trials if "downstream of P1" in t.reason]
+    assert refused and not any(t.accepted for t in refused)
+    final = optimizer.hydraulic_metrics(result.best_rpt, settings, {"C1", "C2", "C4"})
+    assert final["overload_by_link"]["C4"] == 0.0
+    # C4 was not enlarged to take more pumped flow; the pump stayed below the refused size.
+    assert optimizer.read_circular_diameters(result.best_inp)["C4"] == pytest.approx(0.6)
+    assert result.pumps["P1"]["factor"] < 2.5
+
+
+def test_pumps_can_be_left_out(tmp_path):
+    inp, rpt = pump_model(tmp_path, "pump_off", 40.0, 1.0)
+    settings = optimizer.OptimizerSettings(optimize_pumps=False)
+    result = optimizer.optimize(inp, rpt, str(tmp_path / "opt"), settings, _run)
+    check_invariants(result, rpt, settings)
+    assert result.pumps == {}
+    assert pump_curve(result.best_inp) == pump_curve(inp)
+    assert not any("pump" in t.action for t in result.trials)
+
+
+SHARED_CURVE_INP = """[JUNCTIONS]
+A  10  2
+B  10  2
+[OUTFALLS]
+O  9  FREE
+[CONDUITS]
+C1  A  B  50  0.013  0  0
+[PUMPS]
+P1  A  O  PC  ON  1  0.2
+P2  B  O  PC  ON  1  0.2
+PX  B  O  *   ON  1  0.2
+[XSECTIONS]
+C1  CIRCULAR  0.4  0  0  0  1
+[CURVES]
+PC  PUMP4  0.0  0.0
+PC         1.0  20.0
+"""
+
+
+def test_shared_pump_curve_gets_its_own_copy(tmp_path):
+    base = optimizer.InpDocument(SHARED_CURVE_INP)
+    network = optimizer._Network(base, settings=optimizer.OptimizerSettings(max_starts_per_hour=0))
+    assert set(network.pumps) == {"P1", "P2"} and network.skipped_pumps == ["PX"]
+    design = network.initial_design()
+    design["P2"] = 2.0
+    doc = network.document(design)
+    pumps = {tokens[0]: tokens[3] for _i, tokens, _c in doc.rows("PUMPS")}
+    assert pumps == {"P1": "PC", "P2": "PC_P2", "PX": "*"}
+    curves = {}
+    for _i, tokens, _c in doc.rows("CURVES"):
+        curves.setdefault(tokens[0], []).append(float(tokens[-1]))
+    assert curves == {"PC": [0.0, 20.0], "PC_P2": [0.0, 40.0]}
+    # Going upstream stops at pumps; downstream of P1 is only the outfall.
+    assert network.upstream_nodes["P2"] == {"A", "B"} and network.upstream_nodes["P1"] == {"A"}
+    assert network.downstream["P1"][0] == {"O"}
+
+
+def _pumping_summary_volume(rpt, pump):
+    """Total pumped volume [m3] from the RPT Pumping Summary (10^6 ltr)."""
+    lines = open(rpt).read().split("Pumping Summary", 1)[1].splitlines()
+    row = next(line.split() for line in lines if line.split()[:1] == [pump])
+    return float(row[6]) * 1000.0
+
+
+def test_temporal_map_compares_pumped_flow_and_volume(tmp_path):
+    """Original vs optimized pump: discharge and cumulative pumped volume."""
+    from qgis.PyQt.QtWidgets import QMainWindow
+    from qgis.core import QgsCoordinateReferenceSystem
+    from qgis.gui import QgsMapCanvas
+    from SWMM_Sewer_Builder.temporal_map import TemporalMapDock
+
+    inp, rpt = pump_model(tmp_path, "pump_map", 40.0, 1.0)
+    result = optimizer.optimize(inp, rpt, str(tmp_path / "opt"), optimizer.OptimizerSettings(), _run)
+    window, canvas = QMainWindow(), QgsMapCanvas()
+    iface = type("Iface", (), {"mainWindow": lambda s: window, "mapCanvas": lambda s: canvas})()
+    crs = QgsCoordinateReferenceSystem("EPSG:32633")
+    readers = {
+        "original": TemporalMapDock(iface, inp, inp[:-4] + ".out", crs, reader_only=True),
+        "optimized": TemporalMapDock(iface, result.best_inp, result.best_out, crs, reader_only=True),
+    }
+    ids = {"original": ["P1"], "optimized": result.pumps["P1"]["pump_ids"]}
+    peaks, volumes = {}, {}
+    try:
+        for label, reader in readers.items():
+            flows, total = None, 0.0
+            for pump in ids[label]:
+                assert reader.structures["LINK", pump.casefold()][0] == "Pump"
+                data = reader._special_series("LINK", pump, "Pump", None)
+                flow = data["Discharge [L/s]"][0]
+                volume = data["Pumped volume [m³]"][0]
+                assert all(b >= a for a, b in zip(volume, volume[1:]))
+                flows = flow if flows is None else [a + b for a, b in zip(flows, flow)]
+                total += volume[-1]
+            peaks[label], volumes[label] = max(flows), total
+    finally:
+        for reader in readers.values():
+            reader.close()
+    factor = result.pumps["P1"]["factor"]
+    assert peaks["original"] == pytest.approx(40.0, rel=0.02)
+    assert peaks["optimized"] == pytest.approx(40.0 * factor, rel=0.02)
+    assert volumes["optimized"] > volumes["original"]
+    # The cumulative series agrees with SWMM's own Pumping Summary.
+    assert volumes["original"] == pytest.approx(_pumping_summary_volume(rpt, "P1"), rel=0.05)
+    assert volumes["optimized"] == pytest.approx(
+        sum(_pumping_summary_volume(result.best_rpt, p) for p in ids["optimized"]), rel=0.05)
+
+
+def pump_rows(inp):
+    doc = optimizer.InpDocument.read(inp)
+    return {tokens[0]: tokens for _i, tokens, _c in doc.rows("PUMPS")}
+
+
+def test_strengthened_pump_is_split_into_staggered_duty_pumps(tmp_path):
+    """400 L/s in a 12 m2 wet well: V = 900 Q / Z does not fit one pump."""
+    inp, rpt = pump_model(tmp_path, "station", 40.0, 1.0)
+    settings = optimizer.OptimizerSettings(max_starts_per_hour=10, max_duty_pumps=3)
+    result = optimizer.optimize(inp, rpt, str(tmp_path / "opt"), settings, _run)
+    check_invariants(result, rpt, settings)
+    assert result.feasible
+    station = result.pumps["P1"]
+    assert station["duty_pumps"] >= 2 and station["standby_pumps"] == 1
+    assert station["flow_per_pump"] * station["duty_pumps"] == pytest.approx(station["new_max_flow"])
+    rows = pump_rows(result.best_inp)
+    assert set(station["pump_ids"]) <= set(rows)
+    levels = [(float(rows[p][5]), float(rows[p][6])) for p in station["pump_ids"]]
+    assert [v for pair in levels for v in pair] == pytest.approx([v for pair in station["levels"] for v in pair], abs=1e-3)
+    # Staggered: each pump starts and stops higher than the previous one,
+    # the last start stays below the inlet sewer (2.0 m) and the first stop
+    # is the user's stop level.
+    assert all(b[0] > a[0] and b[1] > a[1] for a, b in zip(levels, levels[1:]))
+    assert levels[-1][0] <= 2.0 + 1e-9 and levels[0][1] == pytest.approx(0.3)
+    # V = 900 Q / Z for one pump: dh = 900 * Q / Z / A, unless capped by the inlet.
+    q = station["flow_per_pump"] / 1000.0
+    dh = levels[0][0] - levels[0][1]
+    assert dh == pytest.approx(min(900 * q / 10 / 12.0, 2.0 - 0.3 - 0.1 * (station["duty_pumps"] - 1)), abs=1e-3)
+    # Start-ups are within the limit, per SWMM's own report too.
+    from SWMM_Sewer_Builder import pump_station
+    assert station["starts_ok"] and station["starts_per_hour"] <= 10
+    starts = pump_station.report_startups(result.best_rpt)
+    assert all(starts[p] <= 10 for p in station["pump_ids"])
+
+
+def test_too_many_start_ups_enlarge_the_wet_well(tmp_path):
+    """2 starts/h with at most 2 pumps: differential is capped by the inlet,
+    so the wet well must grow."""
+    inp, rpt = pump_model(tmp_path, "starts", 40.0, 1.0)
+    settings = optimizer.OptimizerSettings(max_starts_per_hour=2, max_duty_pumps=2)
+    result = optimizer.optimize(inp, rpt, str(tmp_path / "opt"), settings, _run)
+    check_invariants(result, rpt, settings)
+    station = result.pumps["P1"]
+    assert result.feasible and station["starts_ok"]
+    assert station["duty_pumps"] == 2 and station["wet_well_area_factor"] > 1.0
+    phase3 = [t for t in result.trials if t.action.startswith("Start-ups P1")]
+    assert phase3 and phase3[-1].accepted
+    doc = optimizer.InpDocument.read(result.best_inp)
+    areas = [float(tokens[-1]) for _i, tokens, _c in doc.rows("CURVES") if tokens[0] == "WW"]
+    assert areas == pytest.approx([12.0 * station["wet_well_area_factor"]] * 2)
+
+
+def test_start_up_check_off_keeps_the_user_levels(tmp_path):
+    inp, rpt = pump_model(tmp_path, "nostarts", 40.0, 1.0)
+    settings = optimizer.OptimizerSettings(max_starts_per_hour=0)
+    result = optimizer.optimize(inp, rpt, str(tmp_path / "opt"), settings, _run)
+    station = result.pumps["P1"]
+    assert station["duty_pumps"] == 1 and station["starts_ok"] is None
+    assert pump_rows(result.best_inp)["P1"][5:7] == pump_rows(inp)["P1"][5:7]
+
+
+def test_start_up_readers_agree_with_the_report(tmp_path):
+    from SWMM_Sewer_Builder import pump_station
+    inp, rpt = pump_model(tmp_path, "readers", 400.0, 1.0)
+    total = pump_station.report_startups(rpt)["P1"]
+    best, seen = pump_station.hourly_startups(inp[:-4] + ".out", ["P1"])["P1"]
+    assert total >= 2 and seen <= total and 1 <= best <= seen
+    assert pump_station.startups_per_hour(rpt, inp[:-4] + ".out", ["P1"])["P1"] <= total
+    assert pump_station.startups_per_hour(rpt, "", ["P1"])["P1"] == total

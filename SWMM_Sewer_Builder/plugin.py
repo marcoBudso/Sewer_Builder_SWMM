@@ -2764,14 +2764,15 @@ class SWMMOptimizationDialog(QDialog):
     def __init__(self, default_dir, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Automatic SWMM network optimization")
-        self.resize(650, 430)
+        self.resize(720, 760)
         layout = QVBoxLayout(self)
         note = QLabel(
             "Select the simulation report for the network to optimize. The matching INP file "
             "is suggested automatically. Each alternative is simulated, and the "
             "original model is kept intact. Critical conduits are first enlarged together, "
             "one catalogue size at a time, until the thresholds are met; then each enlarged "
-            "conduit is reduced again as long as the network still meets them."
+            "conduit is reduced again as long as the network still meets them. Pumps can be "
+            "strengthened too, split into duty pumps and checked against the start-ups per hour."
         )
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -2809,13 +2810,63 @@ class SWMMOptimizationDialog(QDialog):
         self.spn_flood.setSuffix(" m³/node")
         form.addRow("Allowable flooding:", self.spn_flood)
         self.txt_diameters = QLineEdit("0.20, 0.25, 0.30, 0.40, 0.50, 0.60, 0.80, 1.00, 1.20, 1.50, 2.00, 2.50")
-        self.txt_diameters.setToolTip("Enter available internal diameters in metres, separated by commas.")
+        self.txt_diameters.setToolTip(
+            "Enter available internal diameters in metres, separated by commas. The algorithm "
+            "automatically selects critical conduits and checks them from upstream to downstream "
+            "using this catalogue.")
         form.addRow("Diameter catalogue [m]:", self.txt_diameters)
-        conduit_note = QLabel(
-            "The algorithm automatically selects critical conduits and checks them "
-            "from upstream to downstream using the available diameter catalogue.")
-        conduit_note.setWordWrap(True)
-        form.addRow(conduit_note)
+        self.chk_pumps = QCheckBox("Also optimize pump capacity")
+        self.chk_pumps.setChecked(True)
+        self.chk_pumps.setToolTip(
+            "When a node at or upstream of a pump wet well floods, the flows of the pump curve are "
+            "multiplied by the next factor, as long as the network downstream of the pump stays "
+            "within the limits and no QMAX_LPS outlet limit is exceeded. Pumps are then reduced "
+            "to the smallest factor that still meets the thresholds. Ideal pumps (*) are not changed.")
+        form.addRow(self.chk_pumps)
+        self.txt_pump_factors = QLineEdit("1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5, 6, 8, 10")
+        self.txt_pump_factors.setToolTip(
+            "Factors applied to the flows of each pump curve, separated by commas. "
+            "1 = the curve as entered; capacity is never reduced below it.")
+        self.chk_pumps.toggled.connect(self.txt_pump_factors.setEnabled)
+        form.addRow("Pump capacity factors:", self.txt_pump_factors)
+        self.spn_max_starts = QDoubleSpinBox()
+        self.spn_max_starts.setRange(0.0, 60.0)
+        self.spn_max_starts.setDecimals(0)
+        self.spn_max_starts.setValue(10.0)
+        self.spn_max_starts.setSuffix(" /h")
+        self.spn_max_starts.setToolTip(
+            "Maximum start-ups per hour of each pump (typically 10-15). Start and stop levels of a "
+            "strengthened pump station are planned from V = 900·Q/Z and checked against the start-ups "
+            "simulated by SWMM; if exceeded, the start/stop differential is raised, then the flow is "
+            "split over one more duty pump, then the wet well is enlarged. 0 = no check, keep the "
+            "levels entered by the user.")
+        form.addRow("Maximum start-ups per pump:", self.spn_max_starts)
+        self.spn_duty_pumps = QSpinBox()
+        self.spn_duty_pumps.setRange(1, 6)
+        self.spn_duty_pumps.setValue(3)
+        self.spn_duty_pumps.setToolTip("Identical duty pumps that can be installed in one wet well.")
+        form.addRow("Installable duty pumps:", self.spn_duty_pumps)
+        self.chk_standby = QCheckBox("Plus one standby pump (not counted in the capacity)")
+        self.chk_standby.setChecked(True)
+        form.addRow(self.chk_standby)
+        self.spn_well_min = QDoubleSpinBox()
+        self.spn_well_min.setRange(0.0, 50.0)
+        self.spn_well_min.setDecimals(2)
+        self.spn_well_min.setSuffix(" m")
+        self.spn_well_min.setSpecialValueText("pump stop level")
+        self.spn_well_min.setToolTip("Lowest stop level above the wet-well invert. 0 = the stop level entered for the pump.")
+        form.addRow("Wet well lowest stop level:", self.spn_well_min)
+        self.spn_well_max = QDoubleSpinBox()
+        self.spn_well_max.setRange(0.0, 50.0)
+        self.spn_well_max.setDecimals(2)
+        self.spn_well_max.setSuffix(" m")
+        self.spn_well_max.setSpecialValueText("inlet sewer invert")
+        self.spn_well_max.setToolTip(
+            "Highest start level above the wet-well invert. 0 = the invert of the lowest sewer entering "
+            "the wet well (or its depth minus 0.30 m).")
+        form.addRow("Wet well highest start level:", self.spn_well_max)
+        for widget in (self.spn_max_starts, self.spn_duty_pumps, self.chk_standby, self.spn_well_min, self.spn_well_max):
+            self.chk_pumps.toggled.connect(widget.setEnabled)
         self.chk_load_final_results = QCheckBox("Rerun the optimized model and load final results into QGIS")
         self.chk_load_final_results.setChecked(True)
         self.chk_load_final_results.setToolTip(
@@ -2825,7 +2876,8 @@ class SWMMOptimizationDialog(QDialog):
         layout.addLayout(form)
 
         warning = QLabel(
-            "The optimizer only changes conduit diameters from the catalogue. "
+            "The optimizer only changes conduit diameters from the catalogue and, if enabled, "
+            "the capacity of pumps. "
             "The designer must verify elevations, cover, velocities, freeboard, constructability "
             "and the operation of special structures."
         )
@@ -2866,6 +2918,22 @@ class SWMMOptimizationDialog(QDialog):
             max_flood_m3=self.spn_flood.value(), diameters_m=diameters,
         )
         values["max_simulations"] = int(self.spn_max_sims.value())
+        values["optimize_pumps"] = self.chk_pumps.isChecked()
+        if values["optimize_pumps"]:
+            raw = self.txt_pump_factors.text().replace(";", ",")
+            try:
+                factors = tuple(sorted({float(value.strip()) for value in raw.split(",") if value.strip()}))
+            except ValueError:
+                raise ValueError("Pump capacity factors must be numbers separated by commas.")
+            factors = tuple(f for f in factors if f > 1.0)
+            if not factors:
+                raise ValueError("Enter at least one pump capacity factor greater than 1.")
+            values["pump_factors"] = factors
+            values["max_starts_per_hour"] = float(self.spn_max_starts.value())
+            values["max_duty_pumps"] = int(self.spn_duty_pumps.value())
+            values["standby_pump"] = self.chk_standby.isChecked()
+            values["wet_well_min_level_m"] = float(self.spn_well_min.value())
+            values["wet_well_max_level_m"] = float(self.spn_well_max.value())
         from .optimizer import OptimizerSettings
         return OptimizerSettings(**values)
 
@@ -9939,11 +10007,23 @@ class SewerSWMMBuilderDialog(QDialog):
             result.best_out = final_out
             self._set_temporal_source(result.best_inp, final_out, self.get_layer(self.cmb_nodi))
             if self.temporal_source is not None:
-                folder = Path(final_out).parent.resolve()
-                self.optimized_result = (folder, {"name": "Optimized model", "inp": Path(result.best_inp).name,
-                                                   "out": Path(final_out).name,
-                                                   "crs": self.temporal_source[2].toWkt()})
-                self._refresh_simulation_results(preferred=folder)
+                archive = self._archive_optimized_model(inp_path, result.best_inp, final_rpt, final_out,
+                                                        self.temporal_source[2].toWkt())
+                if archive is not None:
+                    self._set_temporal_source(str(archive / "modello_swmm_ottimizzato.inp"),
+                                              str(archive / "modello_swmm_ottimizzato.out"),
+                                              self.get_layer(self.cmb_nodi))
+                    self._refresh_simulation_results(preferred=archive)
+                    self.log_msg(
+                        "Optimized model archived with the simulations: {}. In the temporal map, "
+                        "\"Compare simulations\" overlays it on the original run (e.g. pump discharge "
+                        "and pumped volume).".format(archive))
+                else:
+                    folder = Path(final_out).parent.resolve()
+                    self.optimized_result = (folder, {"name": "Optimized model", "inp": Path(result.best_inp).name,
+                                                       "out": Path(final_out).name,
+                                                       "crs": self.temporal_source[2].toWkt()})
+                    self._refresh_simulation_results(preferred=folder)
             self.log_msg("Final simulation of the optimized model completed.")
 
             results_loaded = False
@@ -9966,6 +10046,35 @@ class SewerSWMMBuilderDialog(QDialog):
 
             progress.close()
             accepted = sum(1 for trial in result.trials if trial.accepted)
+            pump_lines = []
+            for pump_id, info in sorted(result.pumps.items()):
+                if not info.get("changed"):
+                    line = "Pump {}: unchanged".format(pump_id)
+                else:
+                    line = "Pump station {}: total {:.1f} -> {:.1f} L/s (x{:.2f}), {} duty pump(s) of {:.1f} L/s{}".format(
+                        pump_id, info["max_flow"], info["new_max_flow"], info["factor"], info["duty_pumps"],
+                        info["flow_per_pump"], " + {} standby".format(info["standby_pumps"]) if info["standby_pumps"] else "")
+                    levels = "; ".join("{} start {:.2f} m / stop {:.2f} m".format(p, *lv)
+                                       for p, lv in zip(info["pump_ids"], info["levels"]) if lv[0] is not None)
+                    if levels:
+                        line += ". Levels above the wet-well invert: " + levels
+                    if info["wet_well_area_m2"]:
+                        line += ". Wet well {:.1f} m²{}".format(
+                            info["wet_well_area_m2"],
+                            " (x{:.2f})".format(info["wet_well_area_factor"]) if info["wet_well_area_factor"] > 1 else "")
+                    if info["useful_volume_m3"]:
+                        line += ", useful volume per pump {:.1f} m³".format(info["useful_volume_m3"])
+                if info.get("starts_per_hour") is not None and info.get("starts_limit"):
+                    line += ". Start-ups: {} per hour (limit {:g}){}".format(
+                        info["starts_per_hour"], info["starts_limit"], "" if info["starts_ok"] else " - LIMIT EXCEEDED")
+                pump_lines.append(line + ".")
+            for pump_id in result.skipped_pumps:
+                pump_lines.append("Pump {}: not optimized (ideal pump or unreadable curve).".format(pump_id))
+            for line in pump_lines:
+                self.log_msg(line)
+            if any(info.get("changed") for info in result.pumps.values()):
+                self.log_msg("The new pumps, curves, levels and wet-well areas are in the optimized INP; update "
+                             "the pump and storage definitions in the plugin to keep them in the next models.")
             self.log_msg(
                 "Optimization complete: {} simulations, {} accepted changes, model: {}".format(
                     result.simulations, accepted, result.best_inp
@@ -9980,9 +10089,11 @@ class SewerSWMMBuilderDialog(QDialog):
             QMessageBox.information(
                 self, "SWMM optimization",
                 "{}\n\nOptimization simulations: {}\nAccepted changes: {}\n"
-                "Final simulation: complete\n\n{}\n\nOptimized model:\n{}\n\n"
+                "Final simulation: complete\n{}\n{}\n\nOptimized model:\n{}\n\n"
                 "The CSV summary is in the same folder.".format(
-                    status, result.simulations, accepted, display_note, result.best_inp
+                    status, result.simulations, accepted,
+                    ("\n" + "\n".join(pump_lines)) if pump_lines else "",
+                    display_note, result.best_inp
                 )
             )
         except InterruptedError as error:
@@ -9991,6 +10102,43 @@ class SewerSWMMBuilderDialog(QDialog):
             self.log_msg("Optimization error: {}".format(error))
             self._show_run_error()
             QMessageBox.critical(self, "SWMM optimization error", str(error))
+
+    def _archive_optimized_model(self, source_inp, best_inp, final_rpt, final_out, crs_wkt):
+        """Copy the optimized model into the Simulations archive, next to the
+        original run, so the temporal map can compare the two.
+
+        Scenario settings are taken from the original simulation when it was
+        archived, otherwise from the current dialog. Returns the archive
+        folder, or None when there is no output folder.
+        """
+        import shutil
+
+        root = self.txt_outdir.text().strip()
+        if not root or not all(os.path.isfile(path) for path in (best_inp, final_out)):
+            return None
+        source_manifest = Path(source_inp).resolve().parent / "simulation.json"
+        source = {}
+        if source_manifest.is_file():
+            try:
+                source = read_manifest(source_manifest)
+            except (ValueError, OSError):
+                source = {}
+        base_name = source.get("name") or Path(source_inp).stem
+        name = "Optimized · " + base_name
+        archive = new_archive(root, "Simulations", name)
+        for path in (best_inp, final_rpt, final_out):
+            if os.path.isfile(path):
+                shutil.copy2(path, archive / Path(path).name)
+        write_manifest(archive, "simulation.json", {
+            "schema": 1, "name": name,
+            "settings": source.get("settings") or self._scenario_settings(),
+            "additions": source.get("additions", self.applied_additions),
+            "completed_at": datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"),
+            "revision": source.get("revision"),
+            "inp": Path(best_inp).name, "out": Path(final_out).name, "crs": crs_wkt,
+            "optimized_from": str(Path(source_inp).resolve()),
+        })
+        return archive
 
     def run_storage_verification(self):
         """Run one rectangular storm per user duration and plot the maximum

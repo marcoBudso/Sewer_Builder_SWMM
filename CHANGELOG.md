@@ -12,6 +12,18 @@
   the smallest factor that still meets the thresholds. The new curves are
   written to the optimized INP and listed in the log; ideal pumps (*) are not
   changed. The option can be switched off in the optimization dialog.
+- Pump stations and start-ups per hour. With a start-up limit (default
+  10/h), a strengthened pump becomes a station of identical duty pumps with
+  staggered start/stop levels: the start/stop differential comes from
+  V = 900·Q/Z and the area of the wet well, and the fewest pumps whose levels
+  fit between the lowest stop level and the inlet sewer are used. After the
+  diameters and capacities are set, the start-ups simulated by SWMM (highest
+  count in any hour, from the output series and the Pumping Summary) are
+  checked; if a station exceeds the limit the differential is raised, then
+  the flow is split over one more pump, then the wet well is enlarged, keeping
+  only changes that do not worsen the hydraulics. The log lists duty pumps,
+  flow per pump, levels, start-ups per hour, wet-well area and useful volume,
+  plus an optional standby pump that is not counted in the capacity.
 - The optimized model is archived with the simulations ("Optimized · <original
   name>"), so "Compare simulations" in the temporal map can overlay it on the
   original run. Pumps show a new "Pumped volume [m³]" series (cumulative)

@@ -42,6 +42,8 @@ import re
 import shutil
 from dataclasses import dataclass, field
 
+from . import pump_station as stations
+
 
 _NUMBER = re.compile(r"^[+-]?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?$")
 
@@ -58,6 +60,15 @@ class OptimizerSettings:
     # Pumps with a curve: capacity as a factor of the user's curve flows.
     optimize_pumps: bool = True
     pump_factors: tuple = (1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0)
+    # Pump stations (see pump_station.py). 0 start-ups per hour = no check,
+    # and a strengthened pump keeps the user's start/stop levels.
+    max_starts_per_hour: float = 10.0
+    max_duty_pumps: int = 3
+    standby_pump: bool = True
+    # Wet-well levels above its invert [m]; 0 = the pump's own stop level /
+    # the invert of the lowest sewer entering the wet well.
+    wet_well_min_level_m: float = 0.0
+    wet_well_max_level_m: float = 0.0
 
 
 @dataclass
@@ -374,8 +385,16 @@ class _Network:
     original curve (1.0 = as entered by the user).
     """
 
-    def __init__(self, base, with_pumps=True):
+    def __init__(self, base, with_pumps=True, settings=None):
         self.base = base
+        settings = settings or OptimizerSettings()
+        self.starts_limit = float(settings.max_starts_per_hour or 0.0)
+        self.max_pumps = max(1, int(settings.max_duty_pumps))
+        self.min_level = float(settings.wet_well_min_level_m or 0.0)
+        self.max_level = float(settings.wet_well_max_level_m or 0.0)
+        options = {t[0].upper(): t[1].upper() for _i, t, _c in base.rows("OPTIONS") if len(t) >= 2}
+        self.flow_units = options.get("FLOW_UNITS", "LPS")
+        self.flow_to_cms = stations.FLOW_TO_CMS.get(self.flow_units, 0.001)
         self.ends = {}
         self.length = {}
         for _i, tokens, _c in base.rows("CONDUITS"):
@@ -431,6 +450,9 @@ class _Network:
                 "row": index, "tokens": tokens, "comment": comment, "curve": curve,
                 "curve_rows": rows, "shared": users.get(curve, 0) > 1,
                 "max_flow": max(flows), "from": tokens[1], "to": tokens[2],
+                "startup": stations._float(tokens[5]) if len(tokens) > 5 else None,
+                "shutoff": stations._float(tokens[6]) if len(tokens) > 6 else None,
+                "well": stations.WetWell(self.base, tokens[1], self.flow_units),
             }
         self.upstream_nodes = {p: self._walk(info["from"], upstream=True) | {info["from"]}
                                for p, info in self.pumps.items()}
@@ -466,6 +488,47 @@ class _Network:
     def floor(self, link):
         return 1.0 if link in self.pumps else self.original[link]
 
+    def level_range(self, pump):
+        """Lowest stop and highest start level [m above the wet-well invert]."""
+        info = self.pumps[pump]
+        lowest = self.min_level if self.min_level > 0 else (info["shutoff"] or 0.0)
+        return lowest, info["well"].highest_start(self.max_level)
+
+    def station(self, design, pump):
+        """How the pump station is built in ``design``; None = as in the base model."""
+        info = self.pumps[pump]
+        factor = design.get(pump, 1.0)
+        explicit = any(pump + suffix in design for suffix in ("#n", "#k", "#a"))
+        if not explicit and abs(factor - 1.0) <= 1e-9:
+            return None
+        plain = {"n": 1, "k": 1.0, "a": 1.0, "scale": factor, "levels": None, "fits": True,
+                 "q_pump": info["max_flow"] * factor, "area_m2": None, "differential": None}
+        lowest, highest = self.level_range(pump)
+        if self.starts_limit <= 0 or highest is None or highest <= lowest + 0.1:
+            return plain
+        well = info["well"]
+        area_factor = design.get(pump + "#a", 1.0)
+        k = design.get(pump + "#k", 1.0)
+        q_total = info["max_flow"] * factor * self.flow_to_cms
+        area = well.area((lowest + highest) / 2.0, area_factor)
+        n = int(design.get(pump + "#n") or stations.first_guess_pumps(
+            q_total, self.max_pumps, self.starts_limit, area, lowest, highest))
+        levels, fits, differential = stations.plan_levels(
+            q_total / n, n, self.starts_limit, area, lowest, highest, k)
+        return {"n": n, "k": k, "a": area_factor, "scale": factor / n, "levels": levels, "fits": fits,
+                "q_pump": info["max_flow"] * factor / n, "area_m2": area, "differential": differential}
+
+    def station_pumps(self, design, pump):
+        station = self.station(design, pump)
+        n = station["n"] if station else 1
+        return [pump] + ["{}_{}".format(pump, i) for i in range(2, n + 1)]
+
+    def all_pumps(self, design):
+        ids = []
+        for pump in self.pumps:
+            ids.extend(self.station_pumps(design, pump))
+        return ids
+
     def document(self, design):
         doc = self.base.clone()
         for index, tokens, comment in self.base.rows("XSECTIONS"):
@@ -474,29 +537,71 @@ class _Network:
                 new_tokens = list(tokens)
                 new_tokens[2] = "{:.3f}".format(design[link])
                 doc.set_tokens("XSECTIONS", index, new_tokens, comment)
-        new_curves = []
+        new_curves, new_pumps = [], []
         for pump, info in self.pumps.items():
-            factor = design.get(pump, 1.0)
-            if abs(factor - 1.0) <= 1e-9:
+            station = self.station(design, pump)
+            if station is None:
                 continue
-            curve = info["curve"]
-            if info["shared"]:
-                # The curve is used by other pumps too: give this pump its own copy.
-                curve = "{}_{}".format(info["curve"], pump)
-                pump_tokens = list(info["tokens"])
-                pump_tokens[3] = curve
-                doc.set_tokens("PUMPS", info["row"], pump_tokens, info["comment"])
-            for row, tokens, comment in info["curve_rows"]:
-                scaled = list(tokens)
-                scaled[0] = curve
-                scaled[-1] = "{:.4f}".format(float(tokens[-1]) * factor)
+            pump_tokens = list(info["tokens"])
+            scale = station["scale"]
+            if abs(scale - 1.0) > 1e-9:
+                curve = info["curve"]
                 if info["shared"]:
+                    # The curve is used by other pumps too: give this station its own copy.
+                    curve = "{}_{}".format(info["curve"], pump)
+                pump_tokens[3] = curve
+                for row, tokens, comment in info["curve_rows"]:
+                    scaled = list(tokens)
+                    scaled[0] = curve
+                    scaled[-1] = "{:.4f}".format(float(tokens[-1]) * scale)
+                    if info["shared"]:
+                        new_curves.append("  ".join(scaled))
+                    else:
+                        doc.set_tokens("CURVES", row, scaled, comment)
+            if station["levels"]:
+                while len(pump_tokens) < 7:
+                    pump_tokens.append("ON" if len(pump_tokens) == 4 else "0")
+                start, stop = station["levels"][0]
+                pump_tokens[5], pump_tokens[6] = "{:.3f}".format(start), "{:.3f}".format(stop)
+            doc.set_tokens("PUMPS", info["row"], pump_tokens, info["comment"])
+            for number, (start, stop) in enumerate(station["levels"] or [], start=1):
+                if number == 1:
+                    continue
+                extra = list(pump_tokens)
+                extra[0] = "{}_{}".format(pump, number)
+                extra[5], extra[6] = "{:.3f}".format(start), "{:.3f}".format(stop)
+                new_pumps.append("  ".join(extra) + "  ;duty pump {} of station {}".format(number, pump))
+            if abs(station["a"] - 1.0) > 1e-9:
+                self._scale_wet_well(doc, info["well"], pump, station["a"], new_curves)
+        if new_curves:
+            doc.body("CURVES").extend(new_curves)
+        if new_pumps:
+            doc.body("PUMPS").extend(new_pumps)
+        return doc
+
+    @staticmethod
+    def _scale_wet_well(doc, well, pump, factor, new_curves):
+        if not well.can_grow:
+            return
+        tokens = list(well.storage_tokens)
+        if well.curve_rows:
+            curve = well.curve
+            if well.curve_shared:
+                curve = "{}_{}".format(well.curve, pump)
+                tokens[5] = curve
+                doc.set_tokens("STORAGE", well.storage_row, tokens, well.storage_comment)
+            for row, curve_tokens, comment in well.curve_rows:
+                scaled = list(curve_tokens)
+                scaled[0] = curve
+                scaled[-1] = "{:.3f}".format(float(curve_tokens[-1]) * factor)
+                if well.curve_shared:
                     new_curves.append("  ".join(scaled))
                 else:
                     doc.set_tokens("CURVES", row, scaled, comment)
-        if new_curves:
-            doc.body("CURVES").extend(new_curves)
-        return doc
+        else:
+            tokens[5] = "{:.4f}".format(well.functional[0] * factor)
+            tokens[7] = "{:.4f}".format(well.functional[2] * factor)
+            doc.set_tokens("STORAGE", well.storage_row, tokens, well.storage_comment)
 
     def added_volume(self, design):
         """Extra pipe volume [m3] compared with the base model."""
@@ -514,11 +619,49 @@ class _Network:
         return (not set(metrics["flooded_nodes"]) & nodes and
                 not set(metrics["critical_links"]) & links)
 
+    def describe_station(self, design, pump):
+        station = self.station(design, pump)
+        if station is None or not station["levels"]:
+            return "station {}: as entered".format(pump)
+        levels = ", ".join("{:.2f}/{:.2f}".format(*pair) for pair in station["levels"])
+        return "station {}: {} x {:.1f}, start/stop {} m, wet well x{:.2f}".format(
+            pump, station["n"], station["q_pump"], levels, station["a"])
+
     def describe(self, link, old, new):
         if link in self.pumps:
             q = self.pumps[link]["max_flow"]
             return "pump {} x{:.2f}->x{:.2f} (max {:.1f}->{:.1f})".format(link, old, new, q * old, q * new)
         return "{} {:.3f}->{:.3f} m".format(link, old, new)
+
+
+def _next_station_config(network, design, pump, cursor):
+    """Next (duty pumps, differential factor, wet-well area factor) to try
+    against too many start-ups: a larger differential, then one more duty
+    pump, then a larger wet well. None when nothing is left."""
+    if cursor is None:
+        station = network.station(dict(design, **{pump + "#k": design.get(pump + "#k", 1.0)}), pump)
+        if station is None or not station["levels"]:
+            return None
+        current = network.station(design, pump)
+        if current is None or not current["levels"]:
+            # The base model's own levels: start from the planned station.
+            return station["n"], 1.0, 1.0
+        cursor = (current["n"], current["k"], current["a"])
+    n, k, a = cursor
+    for k_next in stations.DIFFERENTIAL_FACTORS:
+        if k_next > k + 1e-9:
+            trial = dict(design, **{pump + "#n": n, pump + "#k": k_next, pump + "#a": a})
+            if network.station(trial, pump)["fits"]:
+                return n, k_next, a
+            break
+    if n < network.max_pumps:
+        return n + 1, 1.0, a
+    well = network.pumps[pump]["well"]
+    if well.can_grow:
+        bigger = [f for f in stations.AREA_FACTORS if f > a + 1e-9]
+        if bigger:
+            return n, 1.0, bigger[0]
+    return None
 
 
 def _next_size(sizes, diameter):
@@ -563,7 +706,7 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
     factors = sorted({1.0} | {float(f) for f in settings.pump_factors if float(f) > 1.0})
     os.makedirs(output_dir, exist_ok=True)
     base = InpDocument.read(base_inp)
-    network = _Network(base, with_pumps=settings.optimize_pumps)
+    network = _Network(base, with_pumps=settings.optimize_pumps, settings=settings)
     if not network.original and not network.pumps:
         raise ValueError("The model has no circular conduits to optimise.")
     conduit_ids = set(network.ends)
@@ -615,6 +758,7 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
                       False, paths[0], paths[1], paths[2], reason)
         trials.append(trial)
         state = {"design": dict(design), "metrics": metrics, "volume": network.added_volume(design),
+                 "starts": stations.startups_per_hour(paths[1], paths[2], network.all_pumps(design)),
                  "pump_flow": network.added_pump_flow(design),
                  "trial": trial, "rpt": paths[1], "out": paths[2]}
         seen[k] = state
@@ -622,7 +766,10 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
             progress(number, action, metrics)
         return state
 
+    initial_out = os.path.splitext(initial_rpt)[0] + ".out"
     start = {"design": network.initial_design(), "metrics": initial, "volume": 0.0, "pump_flow": 0.0,
+             "starts": stations.startups_per_hour(
+                 initial_rpt, initial_out if os.path.isfile(initial_out) else "", list(network.pumps)),
              "trial": None, "rpt": initial_rpt, "out": ""}
     seen[key(start["design"])] = start
     best = start
@@ -703,7 +850,8 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
                 return (1, -(d - smaller))
             return (0, -network.length.get(link, 0.0) * (d ** 2 - smaller ** 2))
 
-        enlarged = sorted((link for link, d in current["design"].items() if d > network.floor(link) + 1e-9),
+        enlarged = sorted((link for link, d in current["design"].items()
+                           if (link in network.pumps or link in network.original) and d > network.floor(link) + 1e-9),
                           key=saving)
         for link in enlarged:
             smaller = _previous_size(catalogue(link), current["design"][link], network.floor(link))
@@ -730,6 +878,44 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
                 state["trial"].reason = "Reduction would worsen the result"
     best = current
 
+    # Phase 3: start-ups per hour of every pump station. Raise the start/stop
+    # differential, then split the flow over one more duty pump, then enlarge
+    # the wet well, keeping only changes that do not worsen the hydraulics.
+    limit = network.starts_limit
+    if limit > 0:
+        for pump in network.pumps:
+            def station_starts(state):
+                ids = network.station_pumps(state["design"], pump)
+                return max((state["starts"].get(i, 0) for i in ids), default=0)
+
+            cursor = None
+            while station_starts(current) > limit and len(trials) < settings.max_simulations:
+                cursor = _next_station_config(network, current["design"], pump, cursor)
+                if cursor is None:
+                    break
+                design = dict(current["design"])
+                design[pump + "#n"], design[pump + "#k"], design[pump + "#a"] = cursor
+                before = station_starts(current)
+                state = evaluate(design, "Start-ups {} > {:g}/h, {}".format(
+                    pump, limit, network.describe_station(design, pump)))
+                if state is None:
+                    break
+                if state["trial"] is None:
+                    continue
+                if current["metrics"]["feasible"]:
+                    hydraulics_ok = state["metrics"]["feasible"]
+                else:
+                    hydraulics_ok = state["metrics"]["score"] <= current["metrics"]["score"] + 1e-9
+                after = station_starts(state)
+                if hydraulics_ok and after < before:
+                    state["trial"].accepted = True
+                    state["trial"].reason = state["trial"].reason or "Fewer start-ups per hour ({} -> {})".format(before, after)
+                    current = state
+                elif not state["trial"].reason:
+                    state["trial"].reason = ("Start-ups not reduced ({} -> {})".format(before, after) if hydraulics_ok
+                                             else "Would worsen the hydraulic result")
+    best = current
+
     best_inp = os.path.join(output_dir, "modello_swmm_ottimizzato.inp")
     final_rpt = os.path.join(output_dir, "modello_swmm_ottimizzato.rpt")
     final_out = os.path.join(output_dir, "modello_swmm_ottimizzato.out")
@@ -747,11 +933,28 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
         for trial in trials:
             writer.writerow((trial.run, trial.action, trial.score, trial.flood_m3, trial.overload_pct,
                              "SI" if trial.accepted else "NO", trial.inp_path, trial.reason))
-    pumps = {
-        pump: {"factor": best["design"][pump], "max_flow": info["max_flow"],
-               "new_max_flow": info["max_flow"] * best["design"][pump]}
-        for pump, info in network.pumps.items()
-    }
+    pumps = {}
+    for pump, info in network.pumps.items():
+        station = network.station(best["design"], pump)
+        ids = network.station_pumps(best["design"], pump)
+        starts = max((best["starts"].get(i, 0) for i in ids), default=None) if best.get("starts") else None
+        levels = station["levels"] if station and station["levels"] else [(info["startup"], info["shutoff"])]
+        area = station["area_m2"] if station and station["area_m2"] else None
+        pumps[pump] = {
+            "factor": best["design"][pump], "max_flow": info["max_flow"],
+            "new_max_flow": info["max_flow"] * best["design"][pump],
+            "duty_pumps": station["n"] if station else 1,
+            "standby_pumps": 1 if settings.standby_pump else 0,
+            "pump_ids": ids,
+            "flow_per_pump": station["q_pump"] if station else info["max_flow"],
+            "levels": levels,
+            "starts_per_hour": starts, "starts_limit": limit or None,
+            "starts_ok": None if not limit or starts is None else starts <= limit,
+            "wet_well_area_factor": station["a"] if station else 1.0,
+            "wet_well_area_m2": area,
+            "useful_volume_m3": (area * station["differential"]) if area and station["differential"] else None,
+            "changed": station is not None,
+        }
     return OptimizerResult(best_inp, final_rpt if os.path.isfile(final_rpt) else best["rpt"],
                            final_out if os.path.isfile(final_out) else best["out"],
                            best["metrics"]["feasible"], len(trials), trials, pumps, list(network.skipped_pumps))

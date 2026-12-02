@@ -2830,6 +2830,44 @@ class SWMMOptimizationDialog(QDialog):
             "1 = the curve as entered; capacity is never reduced below it.")
         self.chk_pumps.toggled.connect(self.txt_pump_factors.setEnabled)
         form.addRow("Pump capacity factors:", self.txt_pump_factors)
+        self.spn_max_starts = QDoubleSpinBox()
+        self.spn_max_starts.setRange(0.0, 60.0)
+        self.spn_max_starts.setDecimals(0)
+        self.spn_max_starts.setValue(10.0)
+        self.spn_max_starts.setSuffix(" /h")
+        self.spn_max_starts.setToolTip(
+            "Maximum start-ups per hour of each pump (typically 10-15). Start and stop levels of a "
+            "strengthened pump station are planned from V = 900·Q/Z and checked against the start-ups "
+            "simulated by SWMM; if exceeded, the start/stop differential is raised, then the flow is "
+            "split over one more duty pump, then the wet well is enlarged. 0 = no check, keep the "
+            "levels entered by the user.")
+        form.addRow("Maximum start-ups per pump:", self.spn_max_starts)
+        self.spn_duty_pumps = QSpinBox()
+        self.spn_duty_pumps.setRange(1, 6)
+        self.spn_duty_pumps.setValue(3)
+        self.spn_duty_pumps.setToolTip("Identical duty pumps that can be installed in one wet well.")
+        form.addRow("Installable duty pumps:", self.spn_duty_pumps)
+        self.chk_standby = QCheckBox("Plus one standby pump (not counted in the capacity)")
+        self.chk_standby.setChecked(True)
+        form.addRow(self.chk_standby)
+        self.spn_well_min = QDoubleSpinBox()
+        self.spn_well_min.setRange(0.0, 50.0)
+        self.spn_well_min.setDecimals(2)
+        self.spn_well_min.setSuffix(" m")
+        self.spn_well_min.setSpecialValueText("pump stop level")
+        self.spn_well_min.setToolTip("Lowest stop level above the wet-well invert. 0 = the stop level entered for the pump.")
+        form.addRow("Wet well lowest stop level:", self.spn_well_min)
+        self.spn_well_max = QDoubleSpinBox()
+        self.spn_well_max.setRange(0.0, 50.0)
+        self.spn_well_max.setDecimals(2)
+        self.spn_well_max.setSuffix(" m")
+        self.spn_well_max.setSpecialValueText("inlet sewer invert")
+        self.spn_well_max.setToolTip(
+            "Highest start level above the wet-well invert. 0 = the invert of the lowest sewer entering "
+            "the wet well (or its depth minus 0.30 m).")
+        form.addRow("Wet well highest start level:", self.spn_well_max)
+        for widget in (self.spn_max_starts, self.spn_duty_pumps, self.chk_standby, self.spn_well_min, self.spn_well_max):
+            self.chk_pumps.toggled.connect(widget.setEnabled)
         self.chk_load_final_results = QCheckBox("Rerun the optimized model and load final results into QGIS")
         self.chk_load_final_results.setChecked(True)
         self.chk_load_final_results.setToolTip(
@@ -2892,6 +2930,11 @@ class SWMMOptimizationDialog(QDialog):
             if not factors:
                 raise ValueError("Enter at least one pump capacity factor greater than 1.")
             values["pump_factors"] = factors
+            values["max_starts_per_hour"] = float(self.spn_max_starts.value())
+            values["max_duty_pumps"] = int(self.spn_duty_pumps.value())
+            values["standby_pump"] = self.chk_standby.isChecked()
+            values["wet_well_min_level_m"] = float(self.spn_well_min.value())
+            values["wet_well_max_level_m"] = float(self.spn_well_max.value())
         from .optimizer import OptimizerSettings
         return OptimizerSettings(**values)
 
@@ -10006,18 +10049,33 @@ class SewerSWMMBuilderDialog(QDialog):
             accepted = sum(1 for trial in result.trials if trial.accepted)
             pump_lines = []
             for pump_id, info in sorted(result.pumps.items()):
-                if info["factor"] > 1.0 + 1e-9:
-                    pump_lines.append("Pump {}: curve flows x{:.2f}, maximum {:.1f} -> {:.1f} L/s.".format(
-                        pump_id, info["factor"], info["max_flow"], info["new_max_flow"]))
+                if not info.get("changed"):
+                    line = "Pump {}: unchanged".format(pump_id)
                 else:
-                    pump_lines.append("Pump {}: capacity unchanged.".format(pump_id))
+                    line = "Pump station {}: total {:.1f} -> {:.1f} L/s (x{:.2f}), {} duty pump(s) of {:.1f} L/s{}".format(
+                        pump_id, info["max_flow"], info["new_max_flow"], info["factor"], info["duty_pumps"],
+                        info["flow_per_pump"], " + {} standby".format(info["standby_pumps"]) if info["standby_pumps"] else "")
+                    levels = "; ".join("{} start {:.2f} m / stop {:.2f} m".format(p, *lv)
+                                       for p, lv in zip(info["pump_ids"], info["levels"]) if lv[0] is not None)
+                    if levels:
+                        line += ". Levels above the wet-well invert: " + levels
+                    if info["wet_well_area_m2"]:
+                        line += ". Wet well {:.1f} m²{}".format(
+                            info["wet_well_area_m2"],
+                            " (x{:.2f})".format(info["wet_well_area_factor"]) if info["wet_well_area_factor"] > 1 else "")
+                    if info["useful_volume_m3"]:
+                        line += ", useful volume per pump {:.1f} m³".format(info["useful_volume_m3"])
+                if info.get("starts_per_hour") is not None and info.get("starts_limit"):
+                    line += ". Start-ups: {} per hour (limit {:g}){}".format(
+                        info["starts_per_hour"], info["starts_limit"], "" if info["starts_ok"] else " - LIMIT EXCEEDED")
+                pump_lines.append(line + ".")
             for pump_id in result.skipped_pumps:
                 pump_lines.append("Pump {}: not optimized (ideal pump or unreadable curve).".format(pump_id))
             for line in pump_lines:
                 self.log_msg(line)
-            if any(info["factor"] > 1.0 + 1e-9 for info in result.pumps.values()):
-                self.log_msg("The new pump curves are in the optimized INP; update the pump definitions "
-                             "in the plugin to keep them in the next models.")
+            if any(info.get("changed") for info in result.pumps.values()):
+                self.log_msg("The new pumps, curves, levels and wet-well areas are in the optimized INP; update "
+                             "the pump and storage definitions in the plugin to keep them in the next models.")
             self.log_msg(
                 "Optimization complete: {} simulations, {} accepted changes, model: {}".format(
                     result.simulations, accepted, result.best_inp

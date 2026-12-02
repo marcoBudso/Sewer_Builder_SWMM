@@ -3647,13 +3647,6 @@ class SewerSWMMBuilderDialog(QDialog):
             "h = a·D^n, i = h/D from the IDF/LSPP parameters above."
         )
         row_storage_check.addWidget(self.txt_storage_durations, 1)
-        self.btn_storage_check = QPushButton("Run storage verification")
-        self.btn_storage_check.setToolTip(
-            "Run one simulation per duration on the current network and plot the maximum "
-            "stored volume of every storage node against the storm duration."
-        )
-        self.btn_storage_check.clicked.connect(self.run_storage_verification)
-        row_storage_check.addWidget(self.btn_storage_check)
         l_storage_check.addLayout(row_storage_check)
         lbl_storage_check = QLabel(
             "Storm type: rectangular, i.e. constant intensity. For each duration D [h] the depth "
@@ -3662,7 +3655,8 @@ class SewerSWMMBuilderDialog(QDialog):
             "the simulation continues without rain for the hours set above. The storm type "
             "selected above (Chicago, etc.) is ignored here. The runs use the same network, storage "
             "nodes, orifices (flow limits) and pumps as Run SWMM, and each duration is archived "
-            "as a simulation, so it can be opened in the temporal map."
+            "as a simulation, so it can be opened in the temporal map. Start it from tab "
+            "4 - Run & Results with Run storage verification."
         )
         lbl_storage_check.setWordWrap(True)
         l_storage_check.addWidget(lbl_storage_check)
@@ -4357,14 +4351,20 @@ class SewerSWMMBuilderDialog(QDialog):
         )
         self.btn_generate.clicked.connect(self.generate_model)
         simulation_actions.addWidget(self.btn_generate)
+        self.btn_storage_check = QPushButton("Run storage verification")
+        self.btn_storage_check.setToolTip(
+            "Run one simulation per storm duration set in tab 3 (Storage verification) on the "
+            "current network, size the flow-limited orifices and plot the maximum stored volume "
+            "of every storage node against the storm duration."
+        )
+        self.btn_storage_check.clicked.connect(self.run_storage_verification)
+        simulation_actions.addWidget(self.btn_storage_check)
         more = QPushButton("More actions")
         self.run_more_menu = QMenu(more)
         duplicate = self.run_more_menu.addAction("Duplicate scenario…")
         duplicate.triggered.connect(self._duplicate_scenario)
         self.action_export_inp = self.run_more_menu.addAction("Export INP only…")
         self.action_export_inp.triggered.connect(lambda: self.generate_model(run_simulation=False))
-        storage_check = self.run_more_menu.addAction("Storage verification (several storm durations)…")
-        storage_check.triggered.connect(self.run_storage_verification)
         storage_results = self.run_more_menu.addAction("Open storage verification results…")
         storage_results.triggered.connect(lambda: self.show_storage_verification())
         self.btn_optimize = self.run_more_menu.addAction("Load results and optimize network…")

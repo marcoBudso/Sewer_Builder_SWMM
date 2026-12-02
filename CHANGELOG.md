@@ -38,7 +38,9 @@
   durations). A new "Size storage to required volume" button scales the
   depth–area curve of the storage in Manual SWMM additions (same maximum
   depth) to the required volume plus 10 % and saves a new revision; the
-  verification itself never changes the model.
+  verification itself never changes the model. The "Run storage verification"
+  button moved to tab 4 - Run & Results, next to Run SWMM; the durations stay
+  with the rain settings in tab 3.
 
 ## 1.0.5 - Review fixes, single optimizer, storage verification
 

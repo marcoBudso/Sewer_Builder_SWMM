@@ -2764,14 +2764,15 @@ class SWMMOptimizationDialog(QDialog):
     def __init__(self, default_dir, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Automatic SWMM network optimization")
-        self.resize(650, 430)
+        self.resize(720, 760)
         layout = QVBoxLayout(self)
         note = QLabel(
             "Select the simulation report for the network to optimize. The matching INP file "
             "is suggested automatically. Each alternative is simulated, and the "
             "original model is kept intact. Critical conduits are first enlarged together, "
             "one catalogue size at a time, until the thresholds are met; then each enlarged "
-            "conduit is reduced again as long as the network still meets them."
+            "conduit is reduced again as long as the network still meets them. Pumps can be "
+            "strengthened too, split into duty pumps and checked against the start-ups per hour."
         )
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -2809,13 +2810,11 @@ class SWMMOptimizationDialog(QDialog):
         self.spn_flood.setSuffix(" m³/node")
         form.addRow("Allowable flooding:", self.spn_flood)
         self.txt_diameters = QLineEdit("0.20, 0.25, 0.30, 0.40, 0.50, 0.60, 0.80, 1.00, 1.20, 1.50, 2.00, 2.50")
-        self.txt_diameters.setToolTip("Enter available internal diameters in metres, separated by commas.")
+        self.txt_diameters.setToolTip(
+            "Enter available internal diameters in metres, separated by commas. The algorithm "
+            "automatically selects critical conduits and checks them from upstream to downstream "
+            "using this catalogue.")
         form.addRow("Diameter catalogue [m]:", self.txt_diameters)
-        conduit_note = QLabel(
-            "The algorithm automatically selects critical conduits and checks them "
-            "from upstream to downstream using the available diameter catalogue.")
-        conduit_note.setWordWrap(True)
-        form.addRow(conduit_note)
         self.chk_pumps = QCheckBox("Also optimize pump capacity")
         self.chk_pumps.setChecked(True)
         self.chk_pumps.setToolTip(

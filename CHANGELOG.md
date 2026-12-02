@@ -41,6 +41,17 @@
   verification itself never changes the model. The "Run storage verification"
   button moved to tab 4 - Run & Results, next to Run SWMM; the durations stay
   with the rain settings in tab 3.
+- Storage verification: automatic storage sizing (on by default). When the
+  storage floods, or stays more than 3 % below full, its depth–area curve is
+  scaled (same maximum depth) and the whole verification is repeated, orifice
+  included, until the storage never floods and is full at the critical
+  duration. A secant estimate of the fixed point V = required(V) keeps the
+  rounds few (3 in the test network, from 210 to 540 m³). The result is shown
+  as the storage volume to guarantee, and the sized storage and orifice are
+  written into Manual SWMM additions as a new revision.
+- Flow-limited orifices are sized on their flow in the downstream direction.
+  Backflow pushed through the orifice by a surcharged downstream network was
+  taken as the orifice peak (report |Qmax|) and could govern the sizing.
 
 ## 1.0.5 - Review fixes, single optimizer, storage verification
 

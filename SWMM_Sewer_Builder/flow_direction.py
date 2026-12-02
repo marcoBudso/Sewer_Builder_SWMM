@@ -39,6 +39,32 @@ def peak_link_flows(path):
         output.close(handle)
 
 
+def peak_forward_flows(path):
+    """{link (casefolded): largest flow [L/s] in the link's own direction}.
+
+    Backflow (negative flow) is ignored: a flow-limited outlet must respect
+    its limit downstream, while water pushed back through it from a surcharged
+    downstream network must not size it."""
+    from swmm.toolkit import output, shared_enum
+
+    handle = output.init()
+    try:
+        output.open(handle, str(path))
+        count = output.get_times(handle, shared_enum.Time.NUM_PERIODS)
+        if count == 0:
+            return {}
+        factor = FLOW_TO_LPS[output.get_units(handle)[1]]
+        links = {}
+        for index in range(output.get_proj_size(handle)[shared_enum.ElementType.LINK.value]):
+            name = output.get_elem_name(handle, shared_enum.ElementType.LINK, index)
+            samples = output.get_link_series(handle, index, shared_enum.LinkAttribute.FLOW_RATE, 0, count - 1)
+            valid = [value * factor for value in samples if math.isfinite(value)]
+            links[name.casefold()] = max([0.0] + valid)
+        return links
+    finally:
+        output.close(handle)
+
+
 def add_flow_arrow(symbol, direction_field, lateral_offset=0):
     """Place one arrow relative to the stored geometry, with no arrow at zero flow."""
     field = '"' + direction_field.replace('"', '""') + '"'

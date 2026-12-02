@@ -135,3 +135,34 @@ def test_required_volume_counts_flooding_and_resizes_the_curve():
     assert factor == pytest.approx(363.0 / capacity)
     with pytest.raises(ValueError):
         sv.resized_curve(curve, None, 330.0)
+
+
+def test_storage_sizing_reaches_the_fixed_point():
+    # Required volume grows with the storage: required(V) = 200 + 0.6·V -> V* = 500.
+    def required(volume):
+        return 200.0 + 0.6 * volume
+    history = [(210.0, required(210.0))]
+    for _ in range(8):
+        volume = sv.next_storage_volume(history)
+        history.append((volume, required(volume)))
+        if sv.storage_converged(volume, required(volume), 0.0 if required(volume) <= volume else 1.0):
+            break
+    assert len(history) <= 4
+    assert history[-1][0] == pytest.approx(505.0, rel=0.01)   # 1 % above V*
+    assert sv.storage_converged(505.0, required(505.0), 0.0)
+    assert not sv.storage_converged(505.0, 400.0, 0.0)         # oversized: shrink
+    assert not sv.storage_converged(505.0, 505.0, 3.0)         # flooding
+
+
+def test_orifice_sizing_ignores_backflow(tmp_path):
+    from SWMM_Sewer_Builder.optimizer import InpDocument, apply_orifice_flow_limits
+
+    text = ("[ORIFICES]\nOR1  9  10  SIDE  0  0.65  NO  0  ; QMAX_LPS=100.000\n\n"
+            "[XSECTIONS]\nOR1  CIRCULAR  0.200000  0  0  0\n")
+    rpt = tmp_path / "empty.rpt"
+    rpt.write_text("no link table\n")
+    # The report |Qmax| would be the backflow; the forward peak drives the sizing.
+    assert apply_orifice_flow_limits(InpDocument(text), str(rpt), 0.01) == []
+    changes = apply_orifice_flow_limits(InpDocument(text), str(rpt), 0.01, peaks={"or1": 81.0})
+    assert len(changes) == 1 and changes[0]["simulated_lps"] == 81.0
+    assert changes[0]["new_diameter_m"] == pytest.approx(0.2 * (100 / 81) ** 0.5)

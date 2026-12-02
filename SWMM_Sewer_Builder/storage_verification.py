@@ -221,6 +221,37 @@ def resized_curve(curve, capacity_m3, required_m3, margin=STORAGE_MARGIN):
     return [(float(depth), round(float(area) * factor, 3)) for depth, area in curve], factor
 
 
+STORAGE_TOLERANCE = 0.03   # the sized storage may stay this much below full
+MAX_STORAGE_ROUNDS = 8
+
+
+def storage_converged(volume_m3, required_m3, flooding_m3):
+    """True when the storage never floods and is (almost) full at the
+    critical duration: it is just the volume to guarantee."""
+    return flooding_m3 <= 0.01 and required_m3 >= (1.0 - STORAGE_TOLERANCE) * volume_m3
+
+
+def next_storage_volume(history):
+    """Next storage volume [m³] from [(volume, required), ...].
+
+    The required volume grows with the storage (a larger storage keeps a lower
+    level, so the orifice discharges less), so the volume to guarantee is the
+    fixed point V = required(V).  The last two points give a secant estimate of
+    it; with one point the required volume itself is used.  The target is 1 %
+    above the estimate so that the storage ends just not flooding.
+    """
+    volume, required = history[-1]
+    target = required
+    if len(history) >= 2:
+        previous_volume, previous_required = history[-2]
+        if abs(volume - previous_volume) > 1e-6:
+            slope = (required - previous_required) / (volume - previous_volume)
+            if 0.0 <= slope < 0.95:
+                target = (required - slope * volume) / (1.0 - slope)
+    target *= 1.01
+    return min(max(target, 0.3 * volume), 10.0 * volume)
+
+
 CSV_COLUMNS = (
     ("storage", "Storage"), ("duration_h", "Duration [h]"), ("depth_mm", "Rain depth [mm]"),
     ("intensity_mm_h", "Intensity [mm/h]"), ("max_volume_m3", "Max volume [m3]"),

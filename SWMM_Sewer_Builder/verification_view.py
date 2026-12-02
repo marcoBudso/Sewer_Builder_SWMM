@@ -291,8 +291,17 @@ class VerificationPanel(QWidget):
                 text += "<b style='color:#b52742'>The storage is insufficient.</b>"
             else:
                 text += "The storage is sufficient for every duration tested."
-            text += (" The verification does not change the model: "
-                     "use <i>Size storage to required volume</i> to write it.")
+            if not (self.record.get("storage_sizing") or {}).get(storage):
+                text += (" The verification does not change the model: tick the automatic sizing "
+                         "or use <i>Size storage to required volume</i> to write it.")
+        sizing = (self.record.get("storage_sizing") or {}).get(storage)
+        if sizing:
+            text += ("<br/><b style='color:#176399'>Storage volume to guarantee: {:.1f} m³</b> "
+                     "(automatic sizing in {} verifications, critical duration {}; the storage "
+                     "and the orifice are written into the model as a new revision).").format(
+                sizing["volume_m3"], len(sizing["rounds"]), hours_label(sizing["critical_duration_min"]))
+            if not sizing.get("converged"):
+                text += " <b style='color:#b52742'>The sizing did not converge: check the log.</b>"
         for orifice in self.record.get("orifices") or []:
             text += ("<br/>Orifice <b>{}</b> sized with the storage: <b>Ø {:.3f} m</b> "
                      "(same for every duration), max discharge {:.1f} L/s at D {}, Qlim {:g} L/s.").format(

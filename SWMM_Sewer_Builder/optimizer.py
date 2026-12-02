@@ -278,12 +278,15 @@ def routing_continuity_error(path):
     return float(match.group(1)) if match else None
 
 
-def apply_orifice_flow_limits(document, report_path, relative_tolerance=0.01):
+def apply_orifice_flow_limits(document, report_path, relative_tolerance=0.01, peaks=None):
     """Resize flow-limited circular orifices from their simulated peak flow.
 
     QMAX_LPS metadata is stored in the [ORIFICES] row comment. Because the
     simulated upstream head changes when the outlet changes, callers rerun SWMM
-    and invoke this function until it returns no changes.
+    and invoke this function until it returns no changes. ``peaks`` maps the
+    casefolded link IDs to their peak flow [L/s] in the forward direction (from
+    the binary output); without it the report |Qmax| is used, which also counts
+    backflow.
     """
     links, _nodes = parse_report(report_path)
     targets = {}
@@ -298,7 +301,10 @@ def apply_orifice_flow_limits(document, report_path, relative_tolerance=0.01):
     for index, tokens, comment in document.rows("XSECTIONS"):
         if len(tokens) < 3 or tokens[0] not in targets or tokens[1].upper() != "CIRCULAR":
             continue
-        simulated = (links.get(tokens[0]) or {}).get("qmax")
+        if peaks is not None and tokens[0].casefold() in peaks:
+            simulated = peaks[tokens[0].casefold()]
+        else:
+            simulated = (links.get(tokens[0]) or {}).get("qmax")
         if simulated is None or simulated <= 0:
             continue
         target = targets[tokens[0]]

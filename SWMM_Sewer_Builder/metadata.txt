@@ -1,0 +1,26 @@
+[general]
+name=SWMM Sewer Builder
+qgisMinimumVersion=3.16
+qgisMaximumVersion=3.99
+version=1.0.5
+author=Marco Buoso
+email=marco.buoso91@gmail.com
+category=Analysis
+icon=icon.png
+experimental=False
+deprecated=False
+hasProcessingProvider=False
+
+description=Professional QGIS plugin for sewer network design, longitudinal profile generation, drainage catchment delineation, cost estimation and EPA SWMM model creation.
+
+about=SWMM Sewer Builder is a QGIS plugin for designing and analysing gravity sewer networks. It supports interactive pipe and manhole editing, longitudinal profile generation, hydraulic checks, drainage catchment creation, design storm definition, EPA SWMM INP export, SWMM simulation, storage nodes, pumps, weirs, orifices and GIS-based result mapping.
+
+tags=sewer,swmm,stormwater,wastewater,drainage,hydraulics,qgis,gis,pipe,manhole,outfall,storage,pump,weir,orifice,subcatchment,cost-estimation,civil-engineering
+
+homepage=https://github.com/marcoBudso/Sewer_Builder_SWMM#readme
+repository=https://github.com/marcoBudso/Sewer_Builder_SWMM
+tracker=https://github.com/marcoBudso/Sewer_Builder_SWMM/issues
+
+changelog=1.0.5 - Fixes from the v1.0.4 review: node flooding read from the flood volume column, unreliable runs (continuity error above 5 %) flagged, weir crash fixed, ERROR 159 with storm durations that are not a whole number of rain steps fixed, invalid IDs reported before export, 5 m minimum conduit length, profile diameters and slopes exported as verified. A single SWMM optimizer (enlarge critical conduits, then reduce oversizing). Storage verification with rectangular storms of several durations, with the flow-limited orifice sized together with the storage.
+    1.0.4 - English interface and messages, a separate Manual SWMM additions window, Curve Number input from polygon layers, configurable post-rainfall simulation time, and corrected default weir crest offset.
+    1.0.3 - Adds dynamic hydraulic-grade-line display, preserves invert drops when exporting verified existing networks to SWMM, and includes the required LICENSE and Bandit configuration files.

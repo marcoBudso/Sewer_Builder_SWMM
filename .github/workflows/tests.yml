@@ -1,0 +1,30 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PyQGIS 3.34 LTR (Ubuntu 24.04 packages)
+        run: |
+          # Skip man-page index rebuilds, which make large apt installs very slow.
+          echo "set man-db/auto-update false" | sudo debconf-communicate
+          sudo dpkg-reconfigure man-db
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-qgis
+      - name: Install EPA SWMM 5.2 (swmm-toolkit) and pytest
+        run: python3 -m pip install --break-system-packages --ignore-installed packaging swmm-toolkit pytest
+      - name: Run tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: /usr/bin/python3 -m pytest tests -q

@@ -1,5 +1,61 @@
 # Changelog
 
+## 1.0.5 - Review fixes, single optimizer, storage verification
+
+New
+- Storage verification: N rectangular storms from the LSPP curve, one SWMM
+  run per duration, maximum stored volume vs duration curve in a summary
+  dialog and on the temporal map. The flow-limited (QMAX) orifice is sized
+  together with the storage, with one diameter for all durations.
+
+
+Wrong results
+- Node flooding is read from the Total Flood Volume column of the SWMM report.
+  It was read from Maximum Ponded Depth, so flooded nodes showed 0.
+- The optimizer no longer reads outfall volumes as flooding when SWMM reports
+  "No nodes were flooded".
+- After a run, the runoff and flow-routing continuity errors are checked. Above
+  5 % the plugin shows a warning that the results are not reliable instead of
+  "SWMM simulation completed". The optimizer treats such runs as unusable.
+- Conduits created from the profile take the diameter and material of the
+  segment from its downstream row, as the profile editor verifies it (a
+  segment verified as DN250 was exported as DN160).
+- The profile editor writes the real slope back to a row when a fixed invert
+  makes it differ from the typed slope, so checks and export agree.
+
+Crashes
+- Adding any weir no longer fails with "could not convert string to float",
+  which also broke Apply revision, Run SWMM and Restore revision.
+
+INP export and optimizer
+- Storm durations that are not a whole number of rain steps (e.g. 62/5 min,
+  90/20 min, 45/60 min) no longer stop SWMM with ERROR 159, and the total rain
+  depth still matches the IDF curve. Whole-step storms are written exactly as
+  before.
+- IDs containing spaces, tabs or ";", empty IDs, and node or link IDs that
+  differ only by case are reported before export with a clear message.
+- A conduit end without a valid node ID is connected only to a manhole within
+  1 m of it. Conduits from a manhole outside the catchment, and conduits with
+  the same node at both ends, are skipped with a warning (B2 -> B2 bug).
+- Minimum conduit length of 5 m: "Create manholes from alignment" merges a
+  last stretch shorter than 5 m into the previous one (a 500.1 m alignment at
+  50 m spacing created a 0.1 m conduit and a -445 % routing continuity error),
+  the manhole spacing cannot be set below 5 m, manual profile nodes and branch
+  connections that would create a shorter conduit are refused, and the export
+  log lists any conduit shorter than 5 m.
+- A single SWMM optimizer replaces the two previous ones (the classic 1.2.4
+  algorithm and the unused whole-network search) and the algorithm selector.
+  Phase 1 enlarges together, one catalogue size per run, every conduit that is
+  overloaded or leaves a flooded manhole, until flooding and filling limits are
+  met. Phase 2 reduces each enlarged conduit one size at a time and keeps the
+  reduction only if the result stays within the limits. It never returns a
+  configuration worse than the starting model or than one already simulated,
+  only marks improving trials as accepted, refuses a numerically unstable
+  starting model and discards unstable trials. The simulation budget is
+  configurable (default 150).
+- Added automated tests (`tests/`, real PyQGIS + SWMM 5.2) and a GitHub
+  Actions workflow.
+
 ## 1.0.0 - First public international release
 
 - International English interface.

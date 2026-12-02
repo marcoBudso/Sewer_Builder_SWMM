@@ -327,3 +327,47 @@ def test_shared_pump_curve_gets_its_own_copy(tmp_path):
     # Going upstream stops at pumps; downstream of P1 is only the outfall.
     assert network.upstream_nodes["P2"] == {"A", "B"} and network.upstream_nodes["P1"] == {"A"}
     assert network.downstream["P1"][0] == {"O"}
+
+
+def _pumping_summary_volume(rpt, pump):
+    """Total pumped volume [m3] from the RPT Pumping Summary (10^6 ltr)."""
+    lines = open(rpt).read().split("Pumping Summary", 1)[1].splitlines()
+    row = next(line.split() for line in lines if line.split()[:1] == [pump])
+    return float(row[6]) * 1000.0
+
+
+def test_temporal_map_compares_pumped_flow_and_volume(tmp_path):
+    """Original vs optimized pump: discharge and cumulative pumped volume."""
+    from qgis.PyQt.QtWidgets import QMainWindow
+    from qgis.core import QgsCoordinateReferenceSystem
+    from qgis.gui import QgsMapCanvas
+    from SWMM_Sewer_Builder.temporal_map import TemporalMapDock
+
+    inp, rpt = pump_model(tmp_path, "pump_map", 40.0, 1.0)
+    result = optimizer.optimize(inp, rpt, str(tmp_path / "opt"), optimizer.OptimizerSettings(), _run)
+    window, canvas = QMainWindow(), QgsMapCanvas()
+    iface = type("Iface", (), {"mainWindow": lambda s: window, "mapCanvas": lambda s: canvas})()
+    crs = QgsCoordinateReferenceSystem("EPSG:32633")
+    readers = {
+        "original": TemporalMapDock(iface, inp, inp[:-4] + ".out", crs, reader_only=True),
+        "optimized": TemporalMapDock(iface, result.best_inp, result.best_out, crs, reader_only=True),
+    }
+    peaks, volumes = {}, {}
+    try:
+        for label, reader in readers.items():
+            assert reader.structures["LINK", "p1"][0] == "Pump"
+            data = reader._special_series("LINK", "P1", "Pump", None)
+            flow = data["Discharge [L/s]"][0]
+            volume = data["Pumped volume [m³]"][0]
+            assert all(b >= a for a, b in zip(volume, volume[1:]))
+            peaks[label], volumes[label] = max(flow), volume[-1]
+    finally:
+        for reader in readers.values():
+            reader.close()
+    factor = result.pumps["P1"]["factor"]
+    assert peaks["original"] == pytest.approx(40.0, rel=0.02)
+    assert peaks["optimized"] == pytest.approx(40.0 * factor, rel=0.02)
+    assert volumes["optimized"] > volumes["original"]
+    # The cumulative series agrees with SWMM's own Pumping Summary.
+    assert volumes["original"] == pytest.approx(_pumping_summary_volume(rpt, "P1"), rel=0.05)
+    assert volumes["optimized"] == pytest.approx(_pumping_summary_volume(result.best_rpt, "P1"), rel=0.05)

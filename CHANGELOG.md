@@ -12,6 +12,10 @@
   the smallest factor that still meets the thresholds. The new curves are
   written to the optimized INP and listed in the log; ideal pumps (*) are not
   changed. The option can be switched off in the optimization dialog.
+- The optimized model is archived with the simulations ("Optimized · <original
+  name>"), so "Compare simulations" in the temporal map can overlay it on the
+  original run. Pumps show a new "Pumped volume [m³]" series (cumulative)
+  next to the discharge, and their peak discharge and total pumped volume.
 
 ## 1.0.5 - Review fixes, single optimizer, storage verification
 

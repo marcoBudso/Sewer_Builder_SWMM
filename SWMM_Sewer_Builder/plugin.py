@@ -9965,11 +9965,23 @@ class SewerSWMMBuilderDialog(QDialog):
             result.best_out = final_out
             self._set_temporal_source(result.best_inp, final_out, self.get_layer(self.cmb_nodi))
             if self.temporal_source is not None:
-                folder = Path(final_out).parent.resolve()
-                self.optimized_result = (folder, {"name": "Optimized model", "inp": Path(result.best_inp).name,
-                                                   "out": Path(final_out).name,
-                                                   "crs": self.temporal_source[2].toWkt()})
-                self._refresh_simulation_results(preferred=folder)
+                archive = self._archive_optimized_model(inp_path, result.best_inp, final_rpt, final_out,
+                                                        self.temporal_source[2].toWkt())
+                if archive is not None:
+                    self._set_temporal_source(str(archive / "modello_swmm_ottimizzato.inp"),
+                                              str(archive / "modello_swmm_ottimizzato.out"),
+                                              self.get_layer(self.cmb_nodi))
+                    self._refresh_simulation_results(preferred=archive)
+                    self.log_msg(
+                        "Optimized model archived with the simulations: {}. In the temporal map, "
+                        "\"Compare simulations\" overlays it on the original run (e.g. pump discharge "
+                        "and pumped volume).".format(archive))
+                else:
+                    folder = Path(final_out).parent.resolve()
+                    self.optimized_result = (folder, {"name": "Optimized model", "inp": Path(result.best_inp).name,
+                                                       "out": Path(final_out).name,
+                                                       "crs": self.temporal_source[2].toWkt()})
+                    self._refresh_simulation_results(preferred=folder)
             self.log_msg("Final simulation of the optimized model completed.")
 
             results_loaded = False
@@ -10033,6 +10045,43 @@ class SewerSWMMBuilderDialog(QDialog):
             self.log_msg("Optimization error: {}".format(error))
             self._show_run_error()
             QMessageBox.critical(self, "SWMM optimization error", str(error))
+
+    def _archive_optimized_model(self, source_inp, best_inp, final_rpt, final_out, crs_wkt):
+        """Copy the optimized model into the Simulations archive, next to the
+        original run, so the temporal map can compare the two.
+
+        Scenario settings are taken from the original simulation when it was
+        archived, otherwise from the current dialog. Returns the archive
+        folder, or None when there is no output folder.
+        """
+        import shutil
+
+        root = self.txt_outdir.text().strip()
+        if not root or not all(os.path.isfile(path) for path in (best_inp, final_out)):
+            return None
+        source_manifest = Path(source_inp).resolve().parent / "simulation.json"
+        source = {}
+        if source_manifest.is_file():
+            try:
+                source = read_manifest(source_manifest)
+            except (ValueError, OSError):
+                source = {}
+        base_name = source.get("name") or Path(source_inp).stem
+        name = "Optimized · " + base_name
+        archive = new_archive(root, "Simulations", name)
+        for path in (best_inp, final_rpt, final_out):
+            if os.path.isfile(path):
+                shutil.copy2(path, archive / Path(path).name)
+        write_manifest(archive, "simulation.json", {
+            "schema": 1, "name": name,
+            "settings": source.get("settings") or self._scenario_settings(),
+            "additions": source.get("additions", self.applied_additions),
+            "completed_at": datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"),
+            "revision": source.get("revision"),
+            "inp": Path(best_inp).name, "out": Path(final_out).name, "crs": crs_wkt,
+            "optimized_from": str(Path(source_inp).resolve()),
+        })
+        return archive
 
     def run_storage_verification(self):
         """Run one rectangular storm per user duration and plot the maximum

@@ -659,9 +659,24 @@ class TemporalMapDock(QDockWidget):
                 for u, d in zip(upstream, downstream)]
         data = {"Discharge [L/s]": (flow, []),
                 ("Head gain [m]" if structure == "Pump" else "Upstream − downstream head [m]"): (head, [])}
+        if structure == "Pump":
+            data["Pumped volume [m³]"] = (self._cumulative_volume(flow), [])
         if structure == "Weir":
             data["Upstream head above crest [m]"] = ([max(0, h - reference) if h is not None else None for h in upstream], [])
         return data
+
+    def _cumulative_volume(self, flow):
+        """Volume [m³] delivered since the start, from a flow series in L/s.
+
+        Each reported flow is taken as constant over the reporting step that
+        ends at it, so the last value is the total volume pumped.
+        """
+        total, volume, previous = 0.0, [], 0
+        for elapsed, value in zip(self.elapsed, flow):
+            total += abs(value or 0.0) * max(0, elapsed - previous) / 1000.0
+            previous = elapsed
+            volume.append(total)
+        return volume
 
     def _refresh_series(self, reset_metric=False):
         if self.selected is None:
@@ -868,9 +883,13 @@ class TemporalMapDock(QDockWidget):
         if structure == "Storage" and reference is not None:
             lines.append(f"Capacity at maximum depth [m³]: {reference:.2f}")
         elif structure == "Pump":
-            flow = self.special_data["Discharge [L/s]"][0][self.chart.index]
+            flows = self.special_data["Discharge [L/s]"][0]
+            flow = flows[self.chart.index]
             if flow is not None:
                 lines.append("Pumping" if abs(flow) > 1e-6 else "No reported flow")
+            peak = max((abs(value) for value in flows if value is not None), default=0.0)
+            total = self.special_data["Pumped volume [m³]"][0][-1]
+            lines.append(f"Peak discharge [L/s]: {peak:.2f} · total pumped volume [m³]: {total:.1f}")
         elif structure == "Orifice" and reference is not None:
             lines.append(f"Configured flow limit [L/s]: {reference:.2f}")
         elif structure == "Weir":

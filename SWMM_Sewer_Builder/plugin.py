@@ -10581,6 +10581,13 @@ class SewerSWMMBuilderDialog(QDialog):
         btn_orifice.setToolTip("Write the sized orifice diameter into Manual SWMM additions and apply it as a new revision.")
         btn_orifice.setVisible(bool(record.get("orifices")))
         buttons.addWidget(btn_orifice)
+        btn_storage = QPushButton("Size storage to required volume")
+        btn_storage.setToolTip(
+            "Scale the depth–area curve of the selected storage in Manual SWMM additions (same "
+            "maximum depth) so that its volume equals the required volume plus 10 %, and apply "
+            "it as a new revision. Run the verification again to confirm: a different volume "
+            "changes the levels and the outflow.")
+        buttons.addWidget(btn_storage)
         btn_folder = QPushButton("Open folder")
         buttons.addWidget(btn_folder)
         buttons.addStretch()
@@ -10631,6 +10638,45 @@ class SewerSWMMBuilderDialog(QDialog):
             QMessageBox.information(dialog, "Sized orifice",
                                     "Orifice diameter updated in Manual SWMM additions:\n" + "\n".join(changed))
 
+        def use_required_volume():
+            from .storage_verification import STORAGE_MARGIN, required_volume, resized_curve
+            storage = panel.cmb_storage.currentText()
+            required, run = required_volume(panel.runs, storage)
+            values = (run or {}).get("storages", {}).get(storage) or {}
+            definition = next((item for item in self.storage_definitions
+                               if str(item.get("node_id", "")).casefold() == storage.casefold()), None)
+            if required is None or definition is None:
+                QMessageBox.warning(dialog, "Storage volume",
+                                    f"Storage {storage} is no longer in Manual SWMM additions.")
+                return
+            try:
+                curve, factor = resized_curve(definition.get("curve") or [], values.get("capacity_m3"), required)
+            except ValueError as error:
+                QMessageBox.warning(dialog, "Storage volume", str(error))
+                return
+            capacity = values["capacity_m3"]
+            new_volume = capacity * factor
+            answer = QMessageBox.question(
+                dialog, "Storage volume",
+                "Storage {}: volume in the model {:.1f} m³, required {:.1f} m³.\n\n"
+                "Scale every area of its curve by {:.3f} (same maximum depth) to get {:.1f} m³ "
+                "(required + {:.0f} %)?".format(storage, capacity, required, factor, new_volume,
+                                                 STORAGE_MARGIN * 100))
+            if answer != QMessageBox.Yes:
+                return
+            definition["curve"] = curve
+            self._refresh_storage_definitions_table()
+            self._refresh_additional_previews()
+            self._save_revision()
+            self.log_msg("Storage {} resized: {:.1f} m³ -> {:.1f} m³ (areas × {:.3f}). "
+                         "Run the storage verification again to confirm.".format(
+                             storage, capacity, new_volume, factor))
+            QMessageBox.information(
+                dialog, "Storage volume",
+                "Storage {} updated in Manual SWMM additions: {:.1f} m³.\n"
+                "Run the storage verification again to confirm it.".format(storage, new_volume))
+
+        btn_storage.clicked.connect(use_required_volume)
         btn_orifice.clicked.connect(use_sized_orifice)
         btn_map.clicked.connect(open_critical)
         btn_png.clicked.connect(export_png)

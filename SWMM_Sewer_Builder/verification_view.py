@@ -10,7 +10,7 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from .scenarios import read_manifest
-from .storage_verification import MANIFEST, critical_runs, hours, hours_label
+from .storage_verification import MANIFEST, critical_runs, hours, hours_label, required_volume
 
 # (label, key in the run results, capacity key giving the reference line, unit format)
 METRICS = (
@@ -275,17 +275,24 @@ class VerificationPanel(QWidget):
             self.summary.setText("No results for this storage node.")
             return
         values = critical["storages"][storage]
-        text = (f"Critical duration <b>{hours_label(critical['duration_min'])}</b> "
+        text = (f"Critical duration (the storm that fills the storage most) "
+                f"<b>{hours_label(critical['duration_min'])}</b> "
                 f"(h = {critical['depth_mm']:.1f} mm, i = {critical['intensity_mm_h']:.1f} mm/h): "
-                f"required storage volume <b>{values['max_volume_m3']:.1f} m³</b>, "
-                f"max depth {values['max_depth_m']:.2f} m")
+                f"max stored volume <b>{values['max_volume_m3']:.1f} m³</b>, "
+                f"max depth {values['max_depth_m']:.2f} m.")
         capacity = values.get("capacity_m3")
+        required, _run = required_volume(self.runs, storage)
         if capacity:
-            text += f", {values['filled_pct']:.0f} % of the {capacity:.1f} m³ capacity"
-            if values["max_volume_m3"] > capacity * 1.0001 or values.get("flooding_m3", 0) > 0.01:
-                text += ". <b style='color:#b52742'>The storage is insufficient.</b>"
+            text += (f"<br/>Storage volume in the model <b>{capacity:.1f} m³</b> · required volume "
+                     f"<b>{required:.1f} m³</b> (max stored + flooded) · "
+                     f"{100.0 * required / capacity:.0f} % used. ")
+            if required > capacity * 1.0001 or any(
+                    (run["storages"].get(storage) or {}).get("flooding_m3", 0) > 0.01 for run in self.runs):
+                text += "<b style='color:#b52742'>The storage is insufficient.</b>"
             else:
-                text += ". The storage is sufficient for every duration tested."
+                text += "The storage is sufficient for every duration tested."
+            text += (" The verification does not change the model: "
+                     "use <i>Size storage to required volume</i> to write it.")
         for orifice in self.record.get("orifices") or []:
             text += ("<br/>Orifice <b>{}</b> sized with the storage: <b>Ø {:.3f} m</b> "
                      "(same for every duration), max discharge {:.1f} L/s at D {}, Qlim {:g} L/s.").format(

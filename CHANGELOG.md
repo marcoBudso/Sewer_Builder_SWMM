@@ -33,6 +33,12 @@
   from 5 minutes to 48 hours). The default list is 0.5, 1, 2, 3, 6, 12, 24 h.
   The panel now explains the storm type: a rectangular storm of constant
   intensity i = h/D, with h = a·D^n from the IDF/LSPP curve.
+- Storage verification: the summary compares the storage volume in the model
+  with the required volume (largest stored plus flooded volume over all
+  durations). A new "Size storage to required volume" button scales the
+  depth–area curve of the storage in Manual SWMM additions (same maximum
+  depth) to the required volume plus 10 % and saves a new revision; the
+  verification itself never changes the model.
 
 ## 1.0.5 - Review fixes, single optimizer, storage verification
 

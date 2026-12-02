@@ -119,3 +119,19 @@ def test_limited_orifices_and_governing_run():
     runs = [{"duration_min": d, "peaks": {"or1": q}} for d, q in ((30, 25.0), (120, 33.0), (360, 29.0))]
     run, peak = sv.governing_runs(runs, limits)["OR1"]
     assert run["duration_min"] == 120 and peak == 33.0
+
+
+def test_required_volume_counts_flooding_and_resizes_the_curve():
+    runs = [{"duration_min": 60, "storages": {"S1": {"max_volume_m3": 300.0, "flooding_m3": 0.0}}},
+            {"duration_min": 120, "storages": {"S1": {"max_volume_m3": 280.0, "flooding_m3": 50.0}}}]
+    volume, run = sv.required_volume(runs, "S1")
+    assert volume == pytest.approx(330.0) and run["duration_min"] == 120
+    assert sv.required_volume(runs, "missing") == (None, None)
+    curve = [(0.0, 100.0), (2.0, 200.0)]
+    capacity = sv.tabular_volume(curve, 2.0)
+    new_curve, factor = sv.resized_curve(curve, capacity, 330.0)
+    assert [d for d, _a in new_curve] == [0.0, 2.0]
+    assert sv.tabular_volume(new_curve, 2.0) == pytest.approx(330.0 * 1.1, rel=1e-4)
+    assert factor == pytest.approx(363.0 / capacity)
+    with pytest.raises(ValueError):
+        sv.resized_curve(curve, None, 330.0)

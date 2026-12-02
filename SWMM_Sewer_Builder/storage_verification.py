@@ -193,6 +193,34 @@ def critical_runs(runs):
     return critical
 
 
+STORAGE_MARGIN = 0.10      # extra volume when the storage is resized
+
+
+def required_volume(runs, storage_id):
+    """(volume [m³], run): the largest stored plus flooded volume of a storage
+    over all durations.  The flooded part is the volume the storage could not
+    hold, so it counts as missing storage."""
+    best = (None, None)
+    for run in runs:
+        values = run.get("storages", {}).get(storage_id)
+        if values is None:
+            continue
+        volume = values["max_volume_m3"] + max(0.0, values.get("flooding_m3") or 0.0)
+        if best[0] is None or volume > best[0]:
+            best = (volume, run)
+    return best
+
+
+def resized_curve(curve, capacity_m3, required_m3, margin=STORAGE_MARGIN):
+    """Depth–area curve with every area scaled so that the capacity at the same
+    maximum depth becomes ``required_m3 · (1 + margin)``.  Returns
+    (curve, factor)."""
+    if not capacity_m3 or capacity_m3 <= 0 or required_m3 is None:
+        raise ValueError("The storage capacity is unknown.")
+    factor = required_m3 * (1.0 + margin) / capacity_m3
+    return [(float(depth), round(float(area) * factor, 3)) for depth, area in curve], factor
+
+
 CSV_COLUMNS = (
     ("storage", "Storage"), ("duration_h", "Duration [h]"), ("depth_mm", "Rain depth [mm]"),
     ("intensity_mm_h", "Intensity [mm/h]"), ("max_volume_m3", "Max volume [m3]"),

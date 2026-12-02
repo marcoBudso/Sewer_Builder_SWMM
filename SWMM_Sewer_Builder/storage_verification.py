@@ -197,7 +197,7 @@ def table_rows(runs):
     return rows
 
 
-def write_csv(path, runs):
+def write_csv(path, runs, orifices=()):
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle, delimiter=";")
         writer.writerow([label for _key, label in CSV_COLUMNS])
@@ -212,4 +212,38 @@ def write_csv(path, runs):
                 else:
                     values.append("" if value is None else value)
             writer.writerow(values)
+        if orifices:
+            writer.writerow([])
+            writer.writerow(["Orifice", "Sized diameter [m]", "Qlim [L/s]", "Max discharge [L/s]",
+                             "Governing duration [min]", "Converged"])
+            for orifice in orifices:
+                writer.writerow([orifice["link_id"], f"{orifice['diameter_m']:.4f}", f"{orifice['qmax_lps']:.3f}",
+                                 f"{orifice['peak_lps']:.3f}", orifice["governing_duration_min"],
+                                 "yes" if orifice.get("converged") else "no"])
     return Path(path)
+
+
+ORIFICE_TOLERANCE = 0.02   # relative error accepted on the limit discharge
+MAX_SIZING_ROUNDS = 5
+
+
+def limited_orifices(orifice_defs):
+    """{link_id: Qlim [L/s]} of the circular orifices that carry a flow limit."""
+    limits = {}
+    for orifice in orifice_defs or []:
+        qmax = float(orifice.get("qmax_lps", 0.0) or 0.0)
+        if qmax > 0 and str(orifice.get("shape", "CIRCULAR")).upper() == "CIRCULAR":
+            limits[str(orifice["link_id"])] = qmax
+    return limits
+
+
+def governing_runs(runs, limits):
+    """{link_id: (run, peak)}: for each limited orifice, the storm with the
+    largest peak discharge.  That event has the highest upstream level, so it
+    is the one where the single orifice must discharge exactly Qlim."""
+    result = {}
+    for link in limits:
+        key = link.casefold()
+        best = max(runs, key=lambda run: run["peaks"].get(key, 0.0))
+        result[link] = (best, best["peaks"].get(key, 0.0))
+    return result

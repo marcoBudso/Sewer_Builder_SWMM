@@ -10257,40 +10257,56 @@ class SewerSWMMBuilderDialog(QDialog):
             QMessageBox.critical(self, "Error", str(e))
 
     def _run_storage_durations(self, durations, base, results_root, name, settings, applied, nodi_layer, model):
-        """Run the network once per rectangular storm duration and archive each run."""
+        """Run the network once per rectangular storm duration and archive each run.
+
+        Orifices with a flow limit (QMAX) are sized together with the storage:
+        one single orifice is used for every duration, and its diameter is
+        iterated until the largest peak discharge over all durations (the
+        critical event, with the highest water level) equals the limit.
+        """
         import copy
-        from .storage_verification import MANIFEST, critical_runs, rectangular_storm, storage_maxima, write_csv
+        import shutil
+        from .optimizer import InpDocument
+        from .flow_direction import peak_link_flows
+        from .storage_verification import (
+            MANIFEST, ORIFICE_TOLERANCE, MAX_SIZING_ROUNDS, critical_runs, governing_runs,
+            limited_orifices, rectangular_storm, storage_maxima, write_csv)
 
         a = float(self.spn_ch_a.value())
         n = float(self.spn_ch_n.value())
         crs_wkt = nodi_layer.crs().toWkt()
-        runs = []
-        warnings = []
+        orifices = copy.deepcopy(model[6])
+        limits = limited_orifices(orifices)
+        sizing_root = Path(base) / "orifice_sizing"
         self.log_msg(
             "Storage verification: {} rectangular storms from IDF h = {:g}·D^{:g} (durations {} min).".format(
                 len(durations), a, n, ", ".join(str(d) for d in durations)))
-        progress = QProgressDialog("Preparing storage verification...", "Cancel", 0, len(durations), self)
+        if limits:
+            self.log_msg("Orifices sized with the storage (one diameter for every duration): {}.".format(
+                ", ".join(f"{link} Qlim {qmax:g} L/s" for link, qmax in limits.items())))
+        progress = QProgressDialog("Preparing storage verification...", "Cancel", 0, 0, self)
         progress.setWindowTitle("Storage verification")
         progress.setWindowModality(Qt.WindowModal)
         progress.setMinimumDuration(0)
-        try:
+
+        def step(text):
+            progress.setLabelText(text)
+            QApplication.processEvents()
+            if progress.wasCanceled():
+                raise InterruptedError("Storage verification cancelled by the user.")
+
+        def run_round(round_no):
+            runs = []
+            diameters = ", ".join(f"{o['link_id']} Ø {float(o['height']):.3f} m"
+                                  for o in orifices if str(o["link_id"]) in limits)
             for index, duration in enumerate(durations):
-                depth, intensity = rectangular_storm(a, n, duration)
-                progress.setValue(index)
-                progress.setLabelText(
-                    "Storm {}/{}: {} min, h = {:.1f} mm, i = {:.1f} mm/h".format(
-                        index + 1, len(durations), duration, depth, intensity))
-                QApplication.processEvents()
-                if progress.wasCanceled():
-                    raise InterruptedError("Storage verification cancelled by the user.")
-                run_name = f"{name} · D {duration} min"
-                folder = new_archive(results_root, "Simulations", f"{name}-D{duration}min")
+                step("Round {}{}\nStorm {}/{}: {} min".format(
+                    round_no, f" · {diameters}" if diameters else "", index + 1, len(durations), duration))
+                folder = sizing_root / f"round_{round_no}" / f"D{duration}min"
+                folder.mkdir(parents=True, exist_ok=True)
                 inp_file = str(folder / "modello_swmm.inp")
-                rpt_file = str(folder / "modello_swmm.rpt")
-                out_file = str(folder / "modello_swmm.out")
                 args = list(model)
-                # QMAX calibration edits orifice sizes: start every duration from the editor values.
-                args[6] = copy.deepcopy(model[6])
+                args[6] = copy.deepcopy(orifices)
                 self._storm_override = ("Rectangular", duration)
                 try:
                     inp_text = self.build_inp(*args)
@@ -10298,11 +10314,71 @@ class SewerSWMMBuilderDialog(QDialog):
                     self._storm_override = None
                 with open(inp_file, "w", encoding="utf-8") as handle:
                     handle.write(inp_text)
-                try:
-                    self.run_swmm_with_orifice_flow_limits(inp_file, rpt_file, out_file)
-                finally:
-                    if self._capture_additions() != applied:
-                        self._restore_additions(applied)
+                rpt_file, out_file = inp_file[:-4] + ".rpt", inp_file[:-4] + ".out"
+                self.run_swmm_qgis_python(inp_file, rpt_file, out_file)
+                peaks = {link: abs(value) for link, (value, _rev) in peak_link_flows(out_file).items()}
+                runs.append({"duration_min": duration, "inp": inp_file, "rpt": rpt_file, "out": out_file,
+                             "peaks": peaks})
+            return runs
+
+        sizing = []
+        orifice_results = []
+        try:
+            for round_no in range(1, MAX_SIZING_ROUNDS + 1):
+                runs = run_round(round_no)
+                if not limits:
+                    break
+                governing = governing_runs(runs, limits)
+                record = {"round": round_no, "orifices": {}}
+                converged = True
+                for link, (run, peak) in governing.items():
+                    diameter = next(float(o["height"]) for o in orifices if str(o["link_id"]) == link)
+                    error = abs(peak - limits[link]) / limits[link]
+                    converged = converged and error <= ORIFICE_TOLERANCE
+                    record["orifices"][link] = {"diameter_m": diameter, "peak_lps": peak,
+                                                "governing_duration_min": run["duration_min"]}
+                    self.log_msg(
+                        "Sizing round {} - {}: Ø {:.4f} m, max discharge {:.2f} L/s (Qlim {:g}) at D {} min.".format(
+                            round_no, link, diameter, peak, limits[link], run["duration_min"]))
+                sizing.append(record)
+                if converged or round_no == MAX_SIZING_ROUNDS:
+                    if not converged:
+                        self.log_msg("Warning: orifice sizing did not converge within {} rounds.".format(
+                            MAX_SIZING_ROUNDS))
+                    orifice_results = [
+                        {"link_id": link, "qmax_lps": limits[link], "converged": converged, **values}
+                        for link, values in record["orifices"].items()]
+                    break
+                # Resize each orifice on the event that governs it, then rerun every duration.
+                for run in {id(run): run for run, _peak in governing.values()}.values():
+                    step(f"Sizing orifices on the critical storm D {run['duration_min']} min...")
+                    try:
+                        self.run_swmm_with_orifice_flow_limits(run["inp"], run["rpt"], run["out"])
+                    finally:
+                        if self._capture_additions() != applied:
+                            self._restore_additions(applied)
+                    sized = {}
+                    for _row, tokens, _comment in InpDocument.read(run["inp"]).rows("XSECTIONS"):
+                        if len(tokens) >= 3 and tokens[1].upper() == "CIRCULAR":
+                            sized[tokens[0]] = float(tokens[2])
+                    for orifice in orifices:
+                        link = str(orifice["link_id"])
+                        if link in governing and governing[link][0] is run and link in sized:
+                            orifice["height"] = sized[link]
+                            orifice["width"] = 0.0
+                            orifice["shape"] = "CIRCULAR"
+
+            # Archive the final round: one simulation per duration.
+            step("Archiving simulations...")
+            archived = []
+            warnings = []
+            for run in runs:
+                duration = run["duration_min"]
+                depth, intensity = rectangular_storm(a, n, duration)
+                folder = new_archive(results_root, "Simulations", f"{name}-D{duration}min")
+                for key in ("inp", "rpt", "out"):
+                    shutil.copy2(run[key], folder / Path(run[key]).name)
+                inp_file, rpt_file, out_file = (str(folder / Path(run[key]).name) for key in ("inp", "rpt", "out"))
                 warning = continuity_warning(rpt_file)
                 if warning:
                     warnings.append(f"D {duration} min: {warning}")
@@ -10316,7 +10392,8 @@ class SewerSWMMBuilderDialog(QDialog):
                 run_settings = dict(settings, spn_duration=float(duration),
                                     cmb_rain_type=self.cmb_rain_type.findText("Rectangular"))
                 write_manifest(folder, "simulation.json", {
-                    "schema": 1, "name": run_name, "settings": run_settings, "additions": applied,
+                    "schema": 1, "name": f"{name} · D {duration} min", "settings": run_settings,
+                    "additions": applied,
                     "completed_at": datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"),
                     "revision": str(self.active_revision.resolve()) if self.active_revision else None,
                     "inp": Path(inp_file).name, "out": Path(out_file).name, "crs": crs_wkt,
@@ -10324,27 +10401,31 @@ class SewerSWMMBuilderDialog(QDialog):
                     "storm": {"type": "Rectangular", "duration_min": duration,
                               "depth_mm": depth, "intensity_mm_h": intensity},
                 })
-                runs.append({
+                archived.append({
                     "duration_min": duration, "depth_mm": depth, "intensity_mm_h": intensity,
                     "folder": str(folder.resolve()), "inp": Path(inp_file).name, "out": Path(out_file).name,
                     "storages": maxima, "continuity_warning": warning or None,
                 })
-            progress.setValue(len(durations))
         finally:
             progress.close()
+            shutil.rmtree(sizing_root, ignore_errors=True)
 
-        write_csv(Path(base) / "storage_verification.csv", runs)
+        runs = archived
+        write_csv(Path(base) / "storage_verification.csv", runs, orifice_results)
         write_manifest(base, MANIFEST, {
             "schema": 1, "name": name, "a": a, "n": n, "durations": list(durations),
             "completed_at": datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"),
-            "crs": crs_wkt, "runs": runs,
+            "crs": crs_wkt, "runs": runs, "orifices": orifice_results, "sizing_rounds": sizing,
         })
         critical = critical_runs(runs)
         for storage_id, run in critical.items():
             values = run["storages"][storage_id]
             self.log_msg(
-                "Critical duration for {}: {} min, max volume {:.1f} m³.".format(
+                "Critical duration for {}: {} min, required storage volume {:.1f} m³.".format(
                     storage_id, run["duration_min"], values["max_volume_m3"]))
+        for orifice in orifice_results:
+            self.log_msg("Sized orifice {}: Ø {:.3f} m, max discharge {:.2f} L/s (Qlim {:g} L/s).".format(
+                orifice["link_id"], orifice["diameter_m"], orifice["peak_lps"], orifice["qmax_lps"]))
         self.log_msg(f"Storage verification archived: {base}")
         # Open the temporal map on the critical duration of the first storage.
         first = next(iter(critical.values()), runs[-1])
@@ -10385,6 +10466,10 @@ class SewerSWMMBuilderDialog(QDialog):
         buttons.addWidget(btn_map)
         btn_png = QPushButton("Export chart as PNG…")
         buttons.addWidget(btn_png)
+        btn_orifice = QPushButton("Use sized orifice in the model")
+        btn_orifice.setToolTip("Write the sized orifice diameter into Manual SWMM additions and apply it as a new revision.")
+        btn_orifice.setVisible(bool(record.get("orifices")))
+        buttons.addWidget(btn_orifice)
         btn_folder = QPushButton("Open folder")
         buttons.addWidget(btn_folder)
         buttons.addStretch()
@@ -10418,6 +10503,24 @@ class SewerSWMMBuilderDialog(QDialog):
                 if not panel.chart.grab().save(filename, "PNG"):
                     QMessageBox.warning(dialog, "Export chart", "Could not save the PNG image.")
 
+        def use_sized_orifice():
+            sized = {str(o["link_id"]): float(o["diameter_m"]) for o in record.get("orifices") or []}
+            changed = []
+            for item in self.orifice_definitions:
+                link = str(item.get("link_id"))
+                if link in sized:
+                    item.update(height=round(sized[link], 4), width=0.0, shape="CIRCULAR")
+                    changed.append(f"{link} Ø {sized[link]:.3f} m")
+            if not changed:
+                QMessageBox.warning(dialog, "Sized orifice", "The sized orifices are no longer in Manual SWMM additions.")
+                return
+            self._refresh_orifice_table()
+            self._save_revision()
+            self.log_msg("Sized orifice written into the model: " + ", ".join(changed) + ".")
+            QMessageBox.information(dialog, "Sized orifice",
+                                    "Orifice diameter updated in Manual SWMM additions:\n" + "\n".join(changed))
+
+        btn_orifice.clicked.connect(use_sized_orifice)
         btn_map.clicked.connect(open_critical)
         btn_png.clicked.connect(export_png)
         btn_folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))))

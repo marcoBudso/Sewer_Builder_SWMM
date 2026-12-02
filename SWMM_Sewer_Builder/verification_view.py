@@ -276,7 +276,7 @@ class VerificationPanel(QWidget):
         values = critical["storages"][storage]
         text = (f"Critical duration <b>{critical['duration_min']:g} min</b> "
                 f"(h = {critical['depth_mm']:.1f} mm, i = {critical['intensity_mm_h']:.1f} mm/h): "
-                f"max stored volume <b>{values['max_volume_m3']:.1f} m³</b>, "
+                f"required storage volume <b>{values['max_volume_m3']:.1f} m³</b>, "
                 f"max depth {values['max_depth_m']:.2f} m")
         capacity = values.get("capacity_m3")
         if capacity:
@@ -285,6 +285,13 @@ class VerificationPanel(QWidget):
                 text += ". <b style='color:#b52742'>The storage is insufficient.</b>"
             else:
                 text += ". The storage is sufficient for every duration tested."
+        for orifice in self.record.get("orifices") or []:
+            text += ("<br/>Orifice <b>{}</b> sized with the storage: <b>Ø {:.3f} m</b> "
+                     "(same for every duration), max discharge {:.1f} L/s at D {:g} min, Qlim {:g} L/s.").format(
+                orifice["link_id"], orifice["diameter_m"], orifice["peak_lps"],
+                orifice["governing_duration_min"], orifice["qmax_lps"])
+            if not orifice.get("converged", True):
+                text += " <b style='color:#b52742'>Sizing did not converge: check the log.</b>"
         if critical is self.runs[-1] and len(self.runs) > 1:
             text += (" <br/><i>The maximum is at the longest duration tested: "
                      "add longer durations to confirm the critical one.</i>")

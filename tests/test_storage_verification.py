@@ -95,3 +95,18 @@ def test_storage_maxima_and_critical_duration(fake, tmp_path):
     lines = csv_path.read_text().splitlines()
     assert len(lines) == 1 + len(runs)
     assert sum(line.endswith(";yes") for line in lines) == 1
+    orifice = {"link_id": "OR1", "diameter_m": 0.0953, "qmax_lps": 30.0, "peak_lps": 30.09,
+               "governing_duration_min": 180, "converged": True}
+    text = sv.write_csv(tmp_path / "with_orifice.csv", runs, [orifice]).read_text()
+    assert "OR1;0.0953;30.000;30.090;180;yes" in text
+
+
+def test_limited_orifices_and_governing_run():
+    orifices = [{"link_id": "OR1", "qmax_lps": 30.0, "shape": "CIRCULAR"},
+                {"link_id": "OR2", "qmax_lps": 0.0, "shape": "CIRCULAR"},
+                {"link_id": "OR3", "qmax_lps": 10.0, "shape": "RECT_CLOSED"}]
+    limits = sv.limited_orifices(orifices)
+    assert limits == {"OR1": 30.0}
+    runs = [{"duration_min": d, "peaks": {"or1": q}} for d, q in ((30, 25.0), (120, 33.0), (360, 29.0))]
+    run, peak = sv.governing_runs(runs, limits)["OR1"]
+    assert run["duration_min"] == 120 and peak == 33.0

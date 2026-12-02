@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from .scenarios import new_archive, write_manifest, read_manifest, saved_archives
+from .storage_verification import DEFAULT_DURATIONS as DEFAULT_STORAGE_DURATIONS
 from .flow_direction import add_flow_arrow, flow_direction, peak_link_flows
 from .rpt_checks import continuity_warning
 from .inp_checks import validate_model_ids
@@ -3602,6 +3603,33 @@ class SewerSWMMBuilderDialog(QDialog):
         self.lbl_rain_preview_note.setWordWrap(True)
         row_rain_preview.addWidget(self.lbl_rain_preview_note)
         l_rain_box.addLayout(row_rain_preview)
+
+        box_storage_check = QGroupBox("Storage verification: rectangular storms of several durations")
+        l_storage_check = QVBoxLayout(box_storage_check)
+        row_storage_check = QHBoxLayout()
+        row_storage_check.addWidget(QLabel("Durations [min]:"))
+        self.txt_storage_durations = QLineEdit(DEFAULT_STORAGE_DURATIONS)
+        self.txt_storage_durations.setToolTip(
+            "Comma-separated storm durations in minutes. One SWMM simulation is run for each, "
+            "with the rectangular storm h = a·D^n, i = h/D from the IDF/LSPP parameters above."
+        )
+        row_storage_check.addWidget(self.txt_storage_durations, 1)
+        self.btn_storage_check = QPushButton("Run storage verification")
+        self.btn_storage_check.setToolTip(
+            "Run one simulation per duration on the current network and plot the maximum "
+            "stored volume of every storage node against the storm duration."
+        )
+        self.btn_storage_check.clicked.connect(self.run_storage_verification)
+        row_storage_check.addWidget(self.btn_storage_check)
+        l_storage_check.addLayout(row_storage_check)
+        lbl_storage_check = QLabel(
+            "Uses the same network, storage nodes, orifices (flow limits) and pumps as Run SWMM. "
+            "The storm type selected above is ignored: every run uses a rectangular storm. "
+            "Each duration is archived as a simulation, so it can be opened in the temporal map."
+        )
+        lbl_storage_check.setWordWrap(True)
+        l_storage_check.addWidget(lbl_storage_check)
+        l_rain_box.addWidget(box_storage_check)
         rain_split.addWidget(box_rain, 2)
 
         l_params.addLayout(rain_split)
@@ -4298,6 +4326,10 @@ class SewerSWMMBuilderDialog(QDialog):
         duplicate.triggered.connect(self._duplicate_scenario)
         self.action_export_inp = self.run_more_menu.addAction("Export INP only…")
         self.action_export_inp.triggered.connect(lambda: self.generate_model(run_simulation=False))
+        storage_check = self.run_more_menu.addAction("Storage verification (several storm durations)…")
+        storage_check.triggered.connect(self.run_storage_verification)
+        storage_results = self.run_more_menu.addAction("Open storage verification results…")
+        storage_results.triggered.connect(lambda: self.show_storage_verification())
         self.btn_optimize = self.run_more_menu.addAction("Load results and optimize network…")
         self.btn_optimize.triggered.connect(self.optimize_existing_model)
         self.run_more_menu.addSeparator()
@@ -10003,7 +10035,18 @@ class SewerSWMMBuilderDialog(QDialog):
             self._show_run_error()
             QMessageBox.critical(self, "SWMM optimization error", str(error))
 
-    def generate_model(self, *, run_simulation=True):
+    def run_storage_verification(self):
+        """Run one rectangular storm per user duration and plot the maximum
+        stored volume of every storage node against the duration."""
+        from .storage_verification import parse_durations
+        try:
+            durations = parse_durations(self.txt_storage_durations.text())
+        except ValueError as error:
+            QMessageBox.warning(self, "Storage verification", str(error))
+            return
+        self.generate_model(run_simulation=True, storm_durations=durations)
+
+    def generate_model(self, *, run_simulation=True, storm_durations=None):
         try:
             cond_layer = self.get_layer(self.cmb_condotte)
             nodi_layer = self.get_layer(self.cmb_nodi)
@@ -10021,7 +10064,9 @@ class SewerSWMMBuilderDialog(QDialog):
             if fixed and (stage is None or not math.isfinite(stage)):
                 raise ValueError("Enter a valid FIXED outfall elevation.")
             name = self.txt_simulation_name.text().strip() or self._default_scenario_name()
-            archive = new_archive(outdir, "Simulations" if run_simulation else "Exports", name)
+            results_root = outdir
+            collection = "StorageVerifications" if storm_durations else ("Simulations" if run_simulation else "Exports")
+            archive = new_archive(outdir, collection, name)
             outdir = str(archive)
             applied = self.applied_additions
 
@@ -10081,6 +10126,10 @@ class SewerSWMMBuilderDialog(QDialog):
                 self.log_msg(f"User-defined outfall node: {outfall_node}")
             outfall_ids = set([outfall_node] if outfall_node else []) | {str(o.get("node_id")) for o in extra_outfall_defs}
             storage_defs = self.get_storage_definitions(nodi, outfall_ids)
+            if storm_durations and not storage_defs:
+                raise ValueError(
+                    "The storage verification needs at least one storage node. "
+                    "Define it in Manual SWMM additions and apply the changes.")
             if storage_defs:
                 self.log_msg(f"User-defined storage nodes: {len(storage_defs)}.")
                 for storage_def in storage_defs:
@@ -10140,6 +10189,15 @@ class SewerSWMMBuilderDialog(QDialog):
             QgsProject.instance().addMapLayer(sub_layer)
             self.log_msg(f"Subcatchments generated: {len(subcatchments)}")
 
+            if storm_durations:
+                gpkg_path = os.path.join(outdir, "sottobacini_swmm.gpkg")
+                QgsVectorFileWriter.writeAsVectorFormat(sub_layer, gpkg_path, "UTF-8", sub_layer.crs(), "GPKG")
+                self._run_storage_durations(
+                    storm_durations, archive, results_root, name, settings, applied, nodi_layer,
+                    (nodi, condotte, subcatchments, basin_geom, outfall_node, storage_defs,
+                     orifice_defs, pump_defs, weir_defs, extra_outfall_defs))
+                return
+
             model_base = "modello_swmm"
             inp_file = os.path.join(outdir, model_base + ".inp")
             rpt_file = os.path.join(outdir, model_base + ".rpt")
@@ -10191,10 +10249,180 @@ class SewerSWMMBuilderDialog(QDialog):
                 message = "SWMM simulation completed." if run_simulation else f"INP exported to:\n{inp_file}"
                 QMessageBox.information(self, "SWMM Sewer Builder", message)
 
+        except InterruptedError as e:
+            self.log_msg(str(e))
         except Exception as e:
             self.log_msg(f"Error: {e}")
             self._show_run_error()
             QMessageBox.critical(self, "Error", str(e))
+
+    def _run_storage_durations(self, durations, base, results_root, name, settings, applied, nodi_layer, model):
+        """Run the network once per rectangular storm duration and archive each run."""
+        import copy
+        from .storage_verification import MANIFEST, critical_runs, rectangular_storm, storage_maxima, write_csv
+
+        a = float(self.spn_ch_a.value())
+        n = float(self.spn_ch_n.value())
+        crs_wkt = nodi_layer.crs().toWkt()
+        runs = []
+        warnings = []
+        self.log_msg(
+            "Storage verification: {} rectangular storms from IDF h = {:g}·D^{:g} (durations {} min).".format(
+                len(durations), a, n, ", ".join(str(d) for d in durations)))
+        progress = QProgressDialog("Preparing storage verification...", "Cancel", 0, len(durations), self)
+        progress.setWindowTitle("Storage verification")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        try:
+            for index, duration in enumerate(durations):
+                depth, intensity = rectangular_storm(a, n, duration)
+                progress.setValue(index)
+                progress.setLabelText(
+                    "Storm {}/{}: {} min, h = {:.1f} mm, i = {:.1f} mm/h".format(
+                        index + 1, len(durations), duration, depth, intensity))
+                QApplication.processEvents()
+                if progress.wasCanceled():
+                    raise InterruptedError("Storage verification cancelled by the user.")
+                run_name = f"{name} · D {duration} min"
+                folder = new_archive(results_root, "Simulations", f"{name}-D{duration}min")
+                inp_file = str(folder / "modello_swmm.inp")
+                rpt_file = str(folder / "modello_swmm.rpt")
+                out_file = str(folder / "modello_swmm.out")
+                args = list(model)
+                # QMAX calibration edits orifice sizes: start every duration from the editor values.
+                args[6] = copy.deepcopy(model[6])
+                self._storm_override = ("Rectangular", duration)
+                try:
+                    inp_text = self.build_inp(*args)
+                finally:
+                    self._storm_override = None
+                with open(inp_file, "w", encoding="utf-8") as handle:
+                    handle.write(inp_text)
+                try:
+                    self.run_swmm_with_orifice_flow_limits(inp_file, rpt_file, out_file)
+                finally:
+                    if self._capture_additions() != applied:
+                        self._restore_additions(applied)
+                warning = continuity_warning(rpt_file)
+                if warning:
+                    warnings.append(f"D {duration} min: {warning}")
+                    self.log_msg(f"WARNING (D {duration} min): {warning}")
+                maxima = storage_maxima(inp_file, out_file)
+                for storage_id, values in maxima.items():
+                    self.log_msg(
+                        "D {} min - {}: max volume {:.1f} m³, max depth {:.2f} m, max outflow {:.1f} L/s.".format(
+                            duration, storage_id, values["max_volume_m3"], values["max_depth_m"],
+                            values["max_outflow_lps"]))
+                run_settings = dict(settings, spn_duration=float(duration),
+                                    cmb_rain_type=self.cmb_rain_type.findText("Rectangular"))
+                write_manifest(folder, "simulation.json", {
+                    "schema": 1, "name": run_name, "settings": run_settings, "additions": applied,
+                    "completed_at": datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"),
+                    "revision": str(self.active_revision.resolve()) if self.active_revision else None,
+                    "inp": Path(inp_file).name, "out": Path(out_file).name, "crs": crs_wkt,
+                    "verification": str(Path(base).resolve()),
+                    "storm": {"type": "Rectangular", "duration_min": duration,
+                              "depth_mm": depth, "intensity_mm_h": intensity},
+                })
+                runs.append({
+                    "duration_min": duration, "depth_mm": depth, "intensity_mm_h": intensity,
+                    "folder": str(folder.resolve()), "inp": Path(inp_file).name, "out": Path(out_file).name,
+                    "storages": maxima, "continuity_warning": warning or None,
+                })
+            progress.setValue(len(durations))
+        finally:
+            progress.close()
+
+        write_csv(Path(base) / "storage_verification.csv", runs)
+        write_manifest(base, MANIFEST, {
+            "schema": 1, "name": name, "a": a, "n": n, "durations": list(durations),
+            "completed_at": datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"),
+            "crs": crs_wkt, "runs": runs,
+        })
+        critical = critical_runs(runs)
+        for storage_id, run in critical.items():
+            values = run["storages"][storage_id]
+            self.log_msg(
+                "Critical duration for {}: {} min, max volume {:.1f} m³.".format(
+                    storage_id, run["duration_min"], values["max_volume_m3"]))
+        self.log_msg(f"Storage verification archived: {base}")
+        # Open the temporal map on the critical duration of the first storage.
+        first = next(iter(critical.values()), runs[-1])
+        folder = Path(first["folder"])
+        self._set_temporal_source(str(folder / first["inp"]), str(folder / first["out"]), nodi_layer)
+        self._refresh_simulation_results(preferred=folder)
+        if warnings:
+            QMessageBox.warning(self, "Storage verification", "\n".join(warnings))
+        self.show_storage_verification(base)
+
+    def show_storage_verification(self, folder=None):
+        """Show the max-volume-vs-duration chart of a storage verification."""
+        from .verification_view import VerificationPanel, load_verification
+
+        if folder is None:
+            choice = self._choose_saved_archive("StorageVerifications", "verification.json", "Open storage verification")
+            if choice is None:
+                return
+            folder = choice[0]
+        record = load_verification(folder)
+        if record is None:
+            QMessageBox.warning(self, "Storage verification", f"No verification results in {folder}.")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Storage verification · {record['name']}")
+        dialog.resize(980, 900)
+        layout = QVBoxLayout(dialog)
+        info = QLabel(
+            "Rectangular storms from IDF/LSPP h = {:g}·D^{:g} (D in hours, h in mm). "
+            "One SWMM simulation per duration; each one is archived and can be opened "
+            "in the temporal map.".format(record["a"], record["n"]))
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        panel = VerificationPanel(record)
+        layout.addWidget(panel, 1)
+        buttons = QHBoxLayout()
+        btn_map = QPushButton("Open critical duration in temporal map")
+        buttons.addWidget(btn_map)
+        btn_png = QPushButton("Export chart as PNG…")
+        buttons.addWidget(btn_png)
+        btn_folder = QPushButton("Open folder")
+        buttons.addWidget(btn_folder)
+        buttons.addStretch()
+        close = QPushButton("Close")
+        close.clicked.connect(dialog.reject)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+
+        def open_critical():
+            run = panel.critical_run()
+            if run is None:
+                return
+            run_folder = Path(run["folder"])
+            crs = QgsCoordinateReferenceSystem()
+            crs.createFromWkt(record["crs"])
+            self._refresh_simulation_results(preferred=run_folder)
+            self._close_temporal_dock()
+            self.temporal_source = (str(run_folder / run["inp"]), str(run_folder / run["out"]), crs)
+            dialog.accept()
+            self.open_temporal_swmm_map()
+            dock = self.temporal_dock
+            if dock is not None and getattr(dock, "verification_panel", None) is not None:
+                dock.verification_panel.select_storage(panel.cmb_storage.currentText())
+
+        def export_png():
+            filename, _ = QFileDialog.getSaveFileName(
+                dialog, "Export chart", str(Path(folder) / "storage_verification.png"), "PNG image (*.png)")
+            if filename:
+                if not filename.lower().endswith(".png"):
+                    filename += ".png"
+                if not panel.chart.grab().save(filename, "PNG"):
+                    QMessageBox.warning(dialog, "Export chart", "Could not save the PNG image.")
+
+        btn_map.clicked.connect(open_critical)
+        btn_png.clicked.connect(export_png)
+        btn_folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))))
+        self.storage_verification_dialog = dialog
+        dialog.exec_()
 
     def attr(self, feat, names, default=None):
         """Read the first available field from names.
@@ -11070,6 +11298,20 @@ class SewerSWMMBuilderDialog(QDialog):
         m = minutes % 60
         return f"{h:02d}:{m:02d}"
 
+    def _storm_type(self):
+        """Storm type used for the INP: the editor value unless a storage
+        verification run overrides it with a rectangular storm."""
+        override = getattr(self, "_storm_override", None)
+        if override:
+            return override[0]
+        return self.cmb_rain_type.currentText() if hasattr(self, "cmb_rain_type") else "Rectangular"
+
+    def _storm_duration_min(self):
+        override = getattr(self, "_storm_override", None)
+        if override:
+            return max(1, int(override[1]))
+        return max(1, int(round(self.spn_duration.value())))
+
     def _rain_timeseries(self):
         """
         Return a list of (minute, intensity_mm_h) tuples for TS_PIOGGIA.
@@ -11092,8 +11334,8 @@ class SewerSWMMBuilderDialog(QDialog):
         functions over each time interval, then computes the mean block intensity
         as i = Delta_h / Delta_t.
         """
-        rain_type = self.cmb_rain_type.currentText() if hasattr(self, "cmb_rain_type") else "Rectangular"
-        duration_min = max(1, int(round(self.spn_duration.value())))
+        rain_type = self._storm_type()
+        duration_min = self._storm_duration_min()
         step_min = max(1, int(round(self.spn_rain_step.value()))) if hasattr(self, "spn_rain_step") else 5
 
         a = float(self.spn_ch_a.value()) if hasattr(self, "spn_ch_a") else float(self.spn_rain.value())
@@ -11198,7 +11440,7 @@ class SewerSWMMBuilderDialog(QDialog):
         it is not (e.g. 62 min with 5 min steps, or 45 min with 60 min steps)
         the greatest common divisor is used so every block fits exactly.
         """
-        duration_min = max(1, int(round(self.spn_duration.value())))
+        duration_min = self._storm_duration_min()
         step_min = max(1, int(round(self.spn_rain_step.value()))) if hasattr(self, "spn_rain_step") else 5
         return math.gcd(step_min, duration_min)
 
@@ -11314,7 +11556,7 @@ class SewerSWMMBuilderDialog(QDialog):
             orifices=orifice_defs, weirs=weir_defs, pumps=pump_defs, outfalls=extra_outfall_defs,
         )
         rain_series = self._rain_timeseries()
-        max_rain_min = max([t for t, _v in rain_series], default=int(self.spn_duration.value()))
+        max_rain_min = max([t for t, _v in rain_series], default=self._storm_duration_min())
         start = datetime.datetime(2026, 1, 1)
         post_rain_seconds = round(self.spn_post_rain_hours.value() * 3600)
         end = start + datetime.timedelta(minutes=max_rain_min, seconds=post_rain_seconds)

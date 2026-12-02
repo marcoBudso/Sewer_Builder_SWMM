@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased - fixes on top of 1.0.4 Flow Direction
+## 1.0.5 - Review fixes, single optimizer, storage verification
+
+New
+- Storage verification: N rectangular storms from the LSPP curve, one SWMM
+  run per duration, maximum stored volume vs duration curve in a summary
+  dialog and on the temporal map. The flow-limited (QMAX) orifice is sized
+  together with the storage, with one diameter for all durations.
+
 
 Wrong results
 - Node flooding is read from the Total Flood Volume column of the SWMM report.

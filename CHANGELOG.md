@@ -36,6 +36,12 @@ INP export and optimizer
   the manhole spacing cannot be set below 5 m, manual profile nodes and branch
   connections that would create a shorter conduit are refused, and the export
   log lists any conduit shorter than 5 m.
+- The optimization dialog now uses the whole-network search of `optimizer.py`
+  (until now never called). Default "Automatic": the whole-network search runs
+  first; if it cannot meet the thresholds within the simulation budget, the
+  classic 1.2.4 algorithm also runs and the better plan is kept (feasible
+  first, then hydraulic score, then smaller total diameter). Either algorithm
+  can also be chosen on its own; the simulation budget is configurable.
 - The classic optimizer never returns a configuration worse than one it has
   already simulated, and only marks improving trials as accepted.
 - Added automated tests (`tests/`, real PyQGIS + SWMM 5.2) and a GitHub

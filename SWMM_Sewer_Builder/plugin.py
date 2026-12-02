@@ -16,7 +16,7 @@ from qgis.PyQt import sip
 from qgis.PyQt.QtCore import Qt, QVariant, QSize, QUrl, QTimer
 from qgis.PyQt.QtWidgets import (
     QAction, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QComboBox, QDoubleSpinBox, QLineEdit, QFileDialog, QMessageBox,
+    QComboBox, QDoubleSpinBox, QSpinBox, QLineEdit, QFileDialog, QMessageBox,
     QCheckBox, QGroupBox, QTextEdit, QTableWidget, QTableWidgetItem,
     QHeaderView, QSplitter, QScrollArea, QFormLayout, QGridLayout, QTabWidget, QWidget,
     QStackedWidget,
@@ -2758,7 +2758,16 @@ class MergeSwmmInputsDialog(QDialog):
 
 
 class SWMMOptimizationDialog(QDialog):
-    """Collect settings for the historical 1.2.4 network optimiser."""
+    """Collect settings for the SWMM network optimiser.
+
+    Two algorithms are offered: the whole-network search of optimizer.py
+    (default) and the historical 1.2.4 algorithm of legacy_optimizer.py,
+    kept as a fallback.
+    """
+
+    ALGORITHM_AUTO = "auto"
+    ALGORITHM_SYSTEM = "system"
+    ALGORITHM_CLASSIC = "classic"
 
     def __init__(self, default_dir, parent=None):
         super().__init__(parent)
@@ -2768,8 +2777,10 @@ class SWMMOptimizationDialog(QDialog):
         note = QLabel(
             "Select the simulation report for the network to optimize. The matching INP file "
             "is suggested automatically. Each alternative is simulated, and the "
-            "original model is kept intact. The optimizer uses "
-            "the classic 1.2.4 algorithm to check conduits from upstream to downstream."
+            "original model is kept intact. By default the whole-network search compares "
+            "complete alternatives with SWMM and keeps the smallest intervention that meets "
+            "the thresholds; if it cannot meet them, the classic 1.2.4 algorithm also runs "
+            "and the better plan is kept."
         )
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -2789,6 +2800,27 @@ class SWMMOptimizationDialog(QDialog):
             button.clicked.connect(callback)
             row.addWidget(button)
             form.addRow(label, row)
+
+        self.cmb_algorithm = QComboBox()
+        self.cmb_algorithm.addItem("Automatic (recommended)", self.ALGORITHM_AUTO)
+        self.cmb_algorithm.addItem("Whole-network search only", self.ALGORITHM_SYSTEM)
+        self.cmb_algorithm.addItem("Classic 1.2.4 algorithm only", self.ALGORITHM_CLASSIC)
+        self.cmb_algorithm.setToolTip(
+            "Whole-network search: several complete alternatives are simulated and the smallest "
+            "intervention that meets the thresholds is kept. Best when a few conduits are critical.\n"
+            "Classic 1.2.4: all critical conduits of a stretch are upsized together, from upstream "
+            "to downstream. Reaches a solution faster when many conduits are far too small.\n"
+            "Automatic: whole-network search first; if it does not meet the thresholds, the classic "
+            "algorithm also runs and the better plan is kept."
+        )
+        form.addRow("Algorithm:", self.cmb_algorithm)
+        self.spn_max_sims = QSpinBox()
+        self.spn_max_sims.setRange(1, 1000)
+        self.spn_max_sims.setValue(120)
+        self.spn_max_sims.setToolTip("Maximum number of SWMM runs of the whole-network search.")
+        form.addRow("Maximum simulations:", self.spn_max_sims)
+        self.cmb_algorithm.currentIndexChanged.connect(
+            lambda _i: self.spn_max_sims.setEnabled(self.algorithm() != self.ALGORITHM_CLASSIC))
 
         self.spn_fill = QDoubleSpinBox()
         self.spn_fill.setRange(1.0, 200.0)
@@ -2817,7 +2849,7 @@ class SWMMOptimizationDialog(QDialog):
         layout.addLayout(form)
 
         warning = QLabel(
-            "The classic 1.2.4 algorithm retains the original diameter increment rules. "
+            "The optimizer only changes conduit diameters from the catalogue. "
             "The designer must verify elevations, cover, velocities, freeboard, constructability "
             "and the operation of special structures."
         )
@@ -2848,16 +2880,29 @@ class SWMMOptimizationDialog(QDialog):
         if path:
             self.txt_output.setText(path)
 
+    def algorithm(self):
+        return self.cmb_algorithm.currentData() or self.ALGORITHM_AUTO
+
+    def optimizer_module(self):
+        """Module implementing the selected algorithm."""
+        if self.algorithm() == self.ALGORITHM_CLASSIC:
+            from . import legacy_optimizer
+            return legacy_optimizer
+        from . import optimizer
+        return optimizer
+
     def settings(self):
-        from .legacy_optimizer import OptimizerSettings
         raw = self.txt_diameters.text().replace(";", ",")
         diameters = tuple(sorted(set(float(value.strip().replace(",", ".")) for value in raw.split(",") if value.strip())))
         if not diameters:
             raise ValueError("Enter at least one available diameter.")
-        return OptimizerSettings(
+        values = dict(
             max_fill_pct=self.spn_fill.value(),
             max_flood_m3=self.spn_flood.value(), diameters_m=diameters,
         )
+        if self.algorithm() != self.ALGORITHM_CLASSIC:
+            values["max_simulations"] = int(self.spn_max_sims.value())
+        return self.optimizer_module().OptimizerSettings(**values)
 
 
 class SewerSWMMBuilderDialog(QDialog):
@@ -9845,8 +9890,18 @@ class SewerSWMMBuilderDialog(QDialog):
             if not output_dir:
                 raise Exception("Select the trial output folder.")
             settings = dialog.settings()
-            from . import legacy_optimizer
-            initial = legacy_optimizer.hydraulic_metrics(rpt_path, settings)
+            engine = dialog.optimizer_module()
+            algorithm = dialog.algorithm()
+            classic = algorithm == SWMMOptimizationDialog.ALGORITHM_CLASSIC
+            initial = engine.hydraulic_metrics(rpt_path, settings)
+            if not initial.get("reliable", True):
+                raise Exception(
+                    "The selected report has a flow routing continuity error of {:+.2f} % "
+                    "(limit {:.0f} %): the model is numerically unstable, so its results cannot "
+                    "be optimized. Fix the model first (e.g. conduits shorter than {:g} m).".format(
+                        initial.get("continuity_error_pct") or 0.0,
+                        getattr(settings, "max_continuity_error_pct", 5.0), MIN_CONDUIT_LENGTH_M)
+                )
             if initial["feasible"]:
                 QMessageBox.information(
                     self, "SWMM optimization",
@@ -9871,10 +9926,14 @@ class SewerSWMMBuilderDialog(QDialog):
                     raise InterruptedError("Optimization cancelled by the user.")
 
             self.log_msg(
-                "Starting SWMM optimization [classic algorithm 1.2.4]: {} flooded nodes, {} conduits above {:.1f}% filling.".format(
+                "Starting SWMM optimization [{}]: {} flooded nodes, {} conduits above {:.1f}% filling.".format(
+                    {"classic": "classic algorithm 1.2.4", "system": "whole-network search"}.get(
+                        algorithm, "automatic: whole-network search, classic 1.2.4 as fallback"),
                     len(initial["flooded_nodes"]), len(initial["critical_links"]), settings.max_fill_pct
                 ))
-            result = legacy_optimizer.optimize(
+            run = {"classic": getattr(engine, "optimize", None),
+                   "system": getattr(engine, "optimize_system", None)}.get(algorithm) or engine.optimize_auto
+            result = run(
                 inp_path, rpt_path, output_dir, settings,
                 self.run_swmm_with_orifice_flow_limits, update_progress)
             progress.setLabelText("Running the final simulation of the best configuration...")
@@ -9895,6 +9954,8 @@ class SewerSWMMBuilderDialog(QDialog):
                                                    "crs": self.temporal_source[2].toWkt()})
                 self._refresh_simulation_results(preferred=folder)
             self.log_msg("Final simulation of the optimized model completed.")
+            if getattr(result, "algorithm", None):
+                self.log_msg("Optimization plan kept: {}.".format(result.algorithm))
 
             results_loaded = False
             if dialog.chk_load_final_results.isChecked():

@@ -1093,3 +1093,72 @@ def optimize_system(base_inp, initial_rpt, output_dir, settings, run_solver, pro
     return OptimizerResult(best_inp, final_rpt if os.path.isfile(final_rpt) else report,
                            final_out if os.path.isfile(final_out) else out,
                            metrics["feasible"], len(trials), trials)
+
+
+def _plan_rank(report_path, inp_path, settings):
+    metrics = hydraulic_metrics(report_path, settings)
+    total_diameter = sum(read_circular_diameters(inp_path).values())
+    return (0 if metrics["feasible"] else 1, metrics["score"], total_diameter), metrics
+
+
+def optimize_auto(base_inp, initial_rpt, output_dir, settings, run_solver, progress=None):
+    """Whole-network search first, classic 1.2.4 algorithm as fallback.
+
+    ``optimize_system`` tries single-conduit steps and keeps the smallest
+    feasible intervention, which works well when a few conduits are critical
+    but cannot reach a solution within ``max_simulations`` when many conduits
+    are far too small. In that case the classic algorithm (whole stretches
+    upsized together) is run as well, and the better of the two plans is
+    kept: feasible first, then lower hydraulic score, then smaller total
+    diameter. Each algorithm keeps its own trials in a sub-folder.
+    """
+    from . import legacy_optimizer
+
+    os.makedirs(output_dir, exist_ok=True)
+    offset = [0]
+
+    def shifted(run, action, metrics):
+        if progress:
+            progress(offset[0] + run, action, metrics)
+
+    system_dir = os.path.join(output_dir, "whole_network_search")
+    candidates = []
+    try:
+        system = optimize_system(base_inp, initial_rpt, system_dir, settings, run_solver, shifted)
+        candidates.append(("whole-network search", system))
+    except ValueError:
+        # e.g. the initial report exceeds a QMAX_LPS limit, which the
+        # whole-network search refuses; the classic algorithm still runs.
+        system = None
+    if system is None or not system.feasible:
+        offset[0] = system.simulations if system is not None else 0
+        classic_settings = legacy_optimizer.OptimizerSettings(
+            max_fill_pct=settings.max_fill_pct, max_flood_m3=settings.max_flood_m3,
+            diameters_m=tuple(settings.diameters_m),
+            max_continuity_error_pct=settings.max_continuity_error_pct,
+        )
+        classic = legacy_optimizer.optimize(
+            base_inp, initial_rpt, os.path.join(output_dir, "classic_1_2_4"),
+            classic_settings, run_solver, shifted)
+        candidates.append(("classic 1.2.4 algorithm", classic))
+
+    ranked = sorted(candidates, key=lambda item: _plan_rank(item[1].best_rpt, item[1].best_inp, settings)[0])
+    label, chosen = ranked[0]
+    _rank, metrics = _plan_rank(chosen.best_rpt, chosen.best_inp, settings)
+    best_inp = os.path.join(output_dir, "modello_swmm_ottimizzato.inp")
+    best_rpt = os.path.join(output_dir, "modello_swmm_ottimizzato.rpt")
+    best_out = os.path.join(output_dir, "modello_swmm_ottimizzato.out")
+    for source, target in ((chosen.best_inp, best_inp), (chosen.best_rpt, best_rpt), (chosen.best_out, best_out)):
+        if source and os.path.isfile(source) and os.path.abspath(source) != os.path.abspath(target):
+            shutil.copy2(source, target)
+    for other_label, other in candidates:
+        if other is not chosen:
+            # Its final plan was discarded: no change from it is kept.
+            for trial in other.trials:
+                trial.accepted = False
+    trials = [trial for _label, result in candidates for trial in result.trials]
+    result = OptimizerResult(best_inp, best_rpt if os.path.isfile(best_rpt) else chosen.best_rpt,
+                             best_out if os.path.isfile(best_out) else chosen.best_out,
+                             metrics["feasible"], sum(r.simulations for _l, r in candidates), trials)
+    result.algorithm = label
+    return result

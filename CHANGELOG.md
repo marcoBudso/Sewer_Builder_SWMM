@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Overflow weir sizing from the activation flow (More actions → "Size overflow
+  weir from activation flow…"). The designer gives the activation flow Qatt,
+  the design inflow (or lets SWMM read it), the weir type and the allowed head.
+  The crest is set at the uniform-flow depth of the downstream conduit carrying
+  Qatt; the crest length comes from Q = Cd·L·√(2g)·h^1.5 (frontal) or De Marchi
+  at constant energy (lateral). The weir is written as a new revision, verified
+  with SWMM and corrected until the simulated activation flow equals Qatt and
+  the maximum head equals the design head (±5 %). It warns when the downstream
+  conduit runs full, when the crest is below the highest level of a storage
+  downstream, and when the side weir channel is too narrow. Results are kept
+  in WeirSizings and shown in a summary window with the hydrograph.
+
 - The main outfall is found automatically even when outfalls are drawn: the
   node that no conduit, weir, orifice or pump leaves becomes the main outfall,
   so a network with drawn outfalls no longer ends in a dead-end node.

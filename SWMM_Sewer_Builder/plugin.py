@@ -2938,6 +2938,29 @@ class SWMMOptimizationDialog(QDialog):
         return OptimizerSettings(**values)
 
 
+def automatic_outfall_node(conduits, other_links, extra_outfalls):
+    """The main outfall node: the single node where the network ends.
+
+    A node is terminal when links end there and none leaves it (weirs, orifices
+    and pumps count as leaving links).  Drawn outfalls are never candidates.
+    With drawn outfalls and no terminal node the drawn outfalls are the only
+    exits, and None is returned.  Raises ValueError when the end is ambiguous.
+    """
+    leaving = {str(c["from_node"]) for c in conduits} | {
+        str(link.get("from_node")) for link in other_links if link.get("from_node")}
+    drawn = {str(o["node_id"]) for o in extra_outfalls}
+    candidates = sorted({str(c["to_node"]) for c in conduits} - leaving - drawn)
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates and drawn:
+        return None
+    if not candidates:
+        raise ValueError("Enter an outfall node ID: the network has no terminal node.")
+    raise ValueError(
+        "Enter an outfall node ID: the network ends in {} nodes ({}). Automatic selection "
+        "requires exactly one terminal node.".format(len(candidates), ", ".join(candidates[:8])))
+
+
 class SewerSWMMBuilderDialog(QDialog):
     def __init__(self, iface, plugin_dir, parent=None):
         super().__init__(parent)
@@ -3659,6 +3682,15 @@ class SewerSWMMBuilderDialog(QDialog):
             "the critical duration. The result is the storage volume to guarantee; the sized storage and "
             "orifice are written into Manual SWMM additions as a new revision.")
         l_storage_check.addWidget(self.chk_storage_autosize)
+        self.chk_storage_count_overflow = QCheckBox(
+            "Count water spilled by weirs upstream of the storage as volume not held")
+        self.chk_storage_count_overflow.setChecked(True)
+        self.chk_storage_count_overflow.setToolTip(
+            "Weirs that spill from the network upstream of a storage past it (to an outfall or "
+            "downstream of the storage) let water bypass the outlet limit. When ticked, the spilled "
+            "volume is added to the required volume, like flooding at the storage. Untick it for "
+            "designed overflows, e.g. a first-flush tank with a bypass weir.")
+        l_storage_check.addWidget(self.chk_storage_count_overflow)
         lbl_storage_check = QLabel(
             "Storm type: rectangular, i.e. constant intensity. For each duration D [h] the depth "
             "comes from the IDF/LSPP curve of tab 3, h = a·D^n [mm], and falls at the constant "
@@ -4379,7 +4411,7 @@ class SewerSWMMBuilderDialog(QDialog):
         # The storage verification has its own window, opened from More actions.
         self.storage_check_dialog = QDialog(self)
         self.storage_check_dialog.setWindowTitle("Storage verification")
-        self.storage_check_dialog.resize(720, 360)
+        self.storage_check_dialog.resize(720, 400)
         QVBoxLayout(self.storage_check_dialog).addWidget(self.box_storage_check)
         btn_storage_close.clicked.connect(self.storage_check_dialog.close)
         more = QPushButton("More actions")
@@ -10243,15 +10275,18 @@ class SewerSWMMBuilderDialog(QDialog):
 
             outfall_node = self.txt_outfall.text().strip()
             self.lbl_outfall_resolved.hide()
-            if not outfall_node and (fixed or not extra_outfall_defs):
-                inlet_ids = {str(c["from_node"]) for c in condotte}
-                manual_ids = {str(o["node_id"]) for o in extra_outfall_defs}
-                candidates = {str(c["to_node"]) for c in condotte} - inlet_ids - manual_ids
-                if len(candidates) != 1:
-                    raise ValueError("Enter an outfall node ID. Automatic selection requires exactly one terminal node.")
-                outfall_node = candidates.pop()
-                self.lbl_outfall_resolved.setText(f"Automatically selected: {outfall_node}")
-                self.lbl_outfall_resolved.show()
+            if not outfall_node:
+                # The main outfall is the single terminal node of the network,
+                # also when outfalls are drawn for weirs or overflows: a drawn
+                # outfall must not silently turn the network end into a dead end.
+                outfall_node = automatic_outfall_node(
+                    condotte,
+                    [link for name in ("weir_definitions", "orifice_definitions", "pump_definitions")
+                     for link in getattr(self, name, ())],
+                    extra_outfall_defs)
+                if outfall_node:
+                    self.lbl_outfall_resolved.setText(f"Automatically selected: {outfall_node}")
+                    self.lbl_outfall_resolved.show()
             if outfall_node and outfall_node not in nodi:
                 raise Exception(
                     f"Outfall node '{outfall_node}' is missing from the internal nodes and manual additions. "
@@ -10405,7 +10440,8 @@ class SewerSWMMBuilderDialog(QDialog):
         from .storage_verification import (
             MANIFEST, ORIFICE_TOLERANCE, MAX_SIZING_ROUNDS, MAX_STORAGE_ROUNDS, critical_runs,
             governing_runs, hours, hours_label, limited_orifices, next_storage_volume, rectangular_storm,
-            required_volume, resized_curve, storage_converged, storage_maxima, write_csv)
+            lost_volume, required_volume, resized_curve, storage_converged, storage_maxima, stuck_overflow,
+            write_csv)
 
         a = float(self.spn_ch_a.value())
         n = float(self.spn_ch_n.value())
@@ -10514,8 +10550,12 @@ class SewerSWMMBuilderDialog(QDialog):
             return runs, orifice_results, sizing
 
         auto_size = bool(getattr(self, "chk_storage_autosize", None) and self.chk_storage_autosize.isChecked())
+        count_overflow = bool(getattr(self, "chk_storage_count_overflow", None) is None
+                              or self.chk_storage_count_overflow.isChecked())
         storage_sizing = {}
         history = {}
+        original_curves = {str(d["node_id"]): [tuple(p) for p in d["curve"]] for d in model[5]}
+        frozen = {}
         try:
             for storage_round in range(1, (MAX_STORAGE_ROUNDS if auto_size else 1) + 1):
                 round_prefix[0] = f"s{storage_round}_" if auto_size else ""
@@ -10527,27 +10567,59 @@ class SewerSWMMBuilderDialog(QDialog):
                 done = True
                 for definition in model[5]:
                     storage_id = str(definition["node_id"])
-                    required, governing = required_volume(maxima_runs, storage_id)
+                    required, governing = required_volume(maxima_runs, storage_id, count_overflow)
                     if required is None:
                         continue
                     values = governing["storages"][storage_id]
                     capacity = values.get("capacity_m3")
                     flooding = max((run["storages"].get(storage_id) or {}).get("flooding_m3", 0.0)
                                    for run in maxima_runs)
+                    spilled = max((run["storages"].get(storage_id) or {}).get("upstream_overflow_m3", 0.0)
+                                  for run in maxima_runs)
+                    lost = max(lost_volume(run["storages"].get(storage_id) or {}, count_overflow)
+                               for run in maxima_runs)
                     if not capacity:
                         continue
+                    if storage_id in frozen:
+                        # Back to its original volume after an upstream spill
+                        # that more storage cannot reduce: report, do not size.
+                        storage_sizing[storage_id] = dict(frozen[storage_id], volume_m3=capacity,
+                                                          required_m3=required, flooding_m3=flooding,
+                                                          upstream_overflow_m3=spilled)
+                        continue
+                    max_stored = max((run["storages"].get(storage_id) or {}).get("max_volume_m3", 0.0)
+                                     for run in maxima_runs)
                     history.setdefault(storage_id, []).append((capacity, required))
-                    ok = storage_converged(capacity, required, flooding)
+                    ok = storage_converged(capacity, required, lost)
                     storage_sizing[storage_id] = {
                         "volume_m3": capacity, "required_m3": required, "flooding_m3": flooding,
+                        "upstream_overflow_m3": spilled, "count_upstream_overflow": count_overflow,
                         "critical_duration_min": governing["duration_min"], "converged": ok,
                         "rounds": [{"volume_m3": v, "required_m3": r} for v, r in history[storage_id]],
                         "curve": [list(point) for point in definition["curve"]],
                     }
                     self.log_msg(
-                        "Storage sizing {} - {}: volume {:.1f} m³, required {:.1f} m³ (flooded {:.1f} m³) at D {}{}.".format(
-                            storage_round, storage_id, capacity, required, flooding,
+                        "Storage sizing {} - {}: volume {:.1f} m³, required {:.1f} m³ (flooded {:.1f} m³, "
+                        "spilled upstream {:.1f} m³) at D {}{}.".format(
+                            storage_round, storage_id, capacity, required, flooding, spilled,
                             hours_label(governing["duration_min"]), " - converged" if ok else ""))
+                    if not ok and count_overflow and stuck_overflow(max_stored, capacity, spilled):
+                        weirs = sorted({w for run in maxima_runs
+                                        for w in (run["storages"].get(storage_id) or {}).get("bypass_weirs") or []})
+                        self.log_msg(
+                            "Warning: the weirs upstream of storage {} ({}) spill {:.1f} m³ while the storage is "
+                            "not full ({:.1f} of {:.1f} m³): more volume cannot hold that water. Enlarge the "
+                            "sewers into the storage (e.g. with the optimizer) or raise the weir crest; untick "
+                            "'count upstream overflow' for a designed overflow. The storage keeps its original volume.".format(
+                                storage_id, ", ".join(weirs), spilled, max_stored, capacity))
+                        frozen[storage_id] = dict(storage_sizing[storage_id], overflow_independent=True,
+                                                  converged=False, curve=[list(p) for p in original_curves[storage_id]])
+                        if definition["curve"] != original_curves[storage_id]:
+                            definition["curve"] = list(original_curves[storage_id])
+                            done = False
+                        else:
+                            storage_sizing[storage_id] = frozen[storage_id]
+                        continue
                     if not ok:
                         done = False
                         target = next_storage_volume(history[storage_id])
@@ -10580,9 +10652,10 @@ class SewerSWMMBuilderDialog(QDialog):
                 maxima = storage_maxima(inp_file, out_file)
                 for storage_id, values in maxima.items():
                     self.log_msg(
-                        "D {} - {}: max volume {:.1f} m³, max depth {:.2f} m, max outflow {:.1f} L/s.".format(
+                        "D {} - {}: max volume {:.1f} m³, max depth {:.2f} m, outlet max {:.1f} L/s, "
+                        "backflow upstream max {:.1f} L/s, spilled upstream {:.1f} m³.".format(
                             hours_label(duration), storage_id, values["max_volume_m3"], values["max_depth_m"],
-                            values["max_outflow_lps"]))
+                            values["outlet_lps"], values["backflow_lps"], values["upstream_overflow_m3"]))
                 run_settings = dict(settings, spn_duration=float(duration),
                                     cmb_rain_type=self.cmb_rain_type.findText("Rectangular"))
                 write_manifest(folder, "simulation.json", {
@@ -10610,7 +10683,7 @@ class SewerSWMMBuilderDialog(QDialog):
             "schema": 1, "name": name, "a": a, "n": n, "durations": list(durations),
             "completed_at": datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"),
             "crs": crs_wkt, "runs": runs, "orifices": orifice_results, "sizing_rounds": sizing,
-            "storage_sizing": storage_sizing,
+            "storage_sizing": storage_sizing, "count_upstream_overflow": count_overflow,
         })
         critical = critical_runs(runs)
         for storage_id, run in critical.items():
@@ -10647,7 +10720,7 @@ class SewerSWMMBuilderDialog(QDialog):
         changed = []
         for item in self.storage_definitions:
             result = storage_sizing.get(str(item.get("node_id")))
-            if result:
+            if result and not result.get("overflow_independent"):
                 item["curve"] = [tuple(point) for point in result["curve"]]
                 changed.append("storage {} {:.1f} m³".format(item["node_id"], result["volume_m3"]))
         sized = {str(o["link_id"]): float(o["diameter_m"]) for o in orifice_results or []}
@@ -10757,7 +10830,7 @@ class SewerSWMMBuilderDialog(QDialog):
         def use_required_volume():
             from .storage_verification import STORAGE_MARGIN, required_volume, resized_curve
             storage = panel.cmb_storage.currentText()
-            required, run = required_volume(panel.runs, storage)
+            required, run = required_volume(panel.runs, storage, record.get("count_upstream_overflow", True))
             values = (run or {}).get("storages", {}).get(storage) or {}
             definition = next((item for item in self.storage_definitions
                                if str(item.get("node_id", "")).casefold() == storage.casefold()), None)
@@ -10771,6 +10844,17 @@ class SewerSWMMBuilderDialog(QDialog):
                 QMessageBox.warning(dialog, "Storage volume", str(error))
                 return
             capacity = values["capacity_m3"]
+            from .storage_verification import stuck_overflow
+            max_stored = max(((r["storages"].get(storage) or {}).get("max_volume_m3") or 0.0) for r in panel.runs)
+            spilled = max(((r["storages"].get(storage) or {}).get("upstream_overflow_m3") or 0.0) for r in panel.runs)
+            if record.get("count_upstream_overflow", True) and stuck_overflow(max_stored, capacity, spilled):
+                QMessageBox.warning(
+                    dialog, "Storage volume",
+                    "Storage {}: the weirs upstream spill {:.1f} m³ while the storage is not full "
+                    "({:.1f} of {:.1f} m³). More volume cannot hold that water: enlarge the sewers into "
+                    "the storage or raise the weir crest, or untick the overflow count for a designed overflow.".format(
+                        storage, spilled, max_stored, capacity))
+                return
             new_volume = capacity * factor
             answer = QMessageBox.question(
                 dialog, "Storage volume",

@@ -69,6 +69,14 @@ class OptimizerSettings:
     # the invert of the lowest sewer entering the wet well.
     wet_well_min_level_m: float = 0.0
     wet_well_max_level_m: float = 0.0
+    # False: conduit diameters are left as they are (pump stations only, as
+    # in the coordinated sizing). pump_ids: only these pumps are optimised
+    # (empty = every pump with a curve).
+    optimize_conduits: bool = True
+    pump_ids: tuple = ()
+    # {pump: flow in the INP flow units}: the station never pumps less (e.g.
+    # the flow an overflow weir upstream passes on downstream).
+    pump_min_flow: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -97,6 +105,9 @@ class OptimizerResult:
     pumps: dict = field(default_factory=dict)
     # Pumps left unchanged: ideal pumps ("*") or curves that could not be read.
     skipped_pumps: list = field(default_factory=list)
+    # Design variables of the selected configuration (diameters, pump
+    # factors and the "#n"/"#k"/"#a" station keys), for _Network.document().
+    design: dict = field(default_factory=dict)
 
 
 class InpDocument:
@@ -412,6 +423,8 @@ class _Network:
                     self.length[tokens[0]] = 0.0
         self.original = {}
         for _i, tokens, _c in base.rows("XSECTIONS"):
+            if not settings.optimize_conduits:
+                break
             if len(tokens) >= 3 and tokens[0] in self.ends and tokens[1].upper() == "CIRCULAR":
                 try:
                     self.original[tokens[0]] = float(tokens[2])
@@ -425,6 +438,9 @@ class _Network:
                     self.link_ends[tokens[0]] = (tokens[1], tokens[2], section)
         self.pumps = {}
         self.skipped_pumps = []
+        self.pump_filter = {str(p) for p in (settings.pump_ids or ())}
+        self.min_flow = settings.pump_min_flow
+        self.min_factor = {}
         if with_pumps:
             self._read_pumps()
 
@@ -441,6 +457,8 @@ class _Network:
             if len(tokens) < 4:
                 continue
             pump_id, curve = tokens[0], tokens[3]
+            if self.pump_filter and pump_id not in self.pump_filter:
+                continue
             rows = curves.get(curve)
             flows = []
             for _row, row_tokens, _comment in rows or []:
@@ -460,6 +478,8 @@ class _Network:
                 "shutoff": stations._float(tokens[6]) if len(tokens) > 6 else None,
                 "well": stations.WetWell(self.base, tokens[1], self.flow_units),
             }
+        minimum = {str(k): float(v) for k, v in (self.min_flow or {}).items()}
+        self.min_factor = {p: max(1.0, minimum.get(p, 0.0) / info["max_flow"]) for p, info in self.pumps.items()}
         self.upstream_nodes = {p: self._walk(info["from"], upstream=True) | {info["from"]}
                                for p, info in self.pumps.items()}
         self.downstream = {}
@@ -492,7 +512,7 @@ class _Network:
         return design
 
     def floor(self, link):
-        return 1.0 if link in self.pumps else self.original[link]
+        return self.min_factor.get(link, 1.0) if link in self.pumps else self.original[link]
 
     def level_range(self, pump):
         """Lowest stop and highest start level [m above the wet-well invert]."""
@@ -707,14 +727,16 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
     if settings.max_simulations < 1:
         raise ValueError("Configure at least one simulation.")
     sizes = sorted(set(float(d) for d in settings.diameters_m))
-    if not sizes:
+    if not sizes and settings.optimize_conduits:
         raise ValueError("Enter at least one available diameter.")
     factors = sorted({1.0} | {float(f) for f in settings.pump_factors if float(f) > 1.0})
     os.makedirs(output_dir, exist_ok=True)
     base = InpDocument.read(base_inp)
     network = _Network(base, with_pumps=settings.optimize_pumps, settings=settings)
+    factors = sorted(set(factors) | {round(f, 4) for f in network.min_factor.values()})
     if not network.original and not network.pumps:
-        raise ValueError("The model has no circular conduits to optimise.")
+        raise ValueError("The model has no circular conduits to optimise." if settings.optimize_conduits
+                         else "The model has no pump with a curve to optimise.")
     conduit_ids = set(network.ends)
     initial = hydraulic_metrics(initial_rpt, settings, conduit_ids)
     if not initial["reliable"]:
@@ -779,6 +801,16 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
              "trial": None, "rpt": initial_rpt, "out": ""}
     seen[key(start["design"])] = start
     best = start
+    raised = {p: f for p, f in network.min_factor.items() if f > 1.0 + 1e-9}
+    if raised:
+        # Pumps below their minimum flow: the search starts from the minimum.
+        design = dict(start["design"], **{p: round(f, 4) for p, f in raised.items()})
+        state = evaluate(design, "Minimum capacity: " + ", ".join(
+            network.describe(p, 1.0, round(f, 4)) for p, f in raised.items()))
+        if state is not None and state["trial"] is not None:
+            state["trial"].accepted = True
+            state["trial"].reason = state["trial"].reason or "Minimum pump capacity"
+            start = best = state
 
     # Phase 1: grow critical conduits and pumps together until the
     # thresholds are met. A pump whose larger capacity floods or overloads
@@ -963,4 +995,5 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
         }
     return OptimizerResult(best_inp, final_rpt if os.path.isfile(final_rpt) else best["rpt"],
                            final_out if os.path.isfile(final_out) else best["out"],
-                           best["metrics"]["feasible"], len(trials), trials, pumps, list(network.skipped_pumps))
+                           best["metrics"]["feasible"], len(trials), trials, pumps, list(network.skipped_pumps),
+                           dict(best["design"]))

@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Coordinated sizing of all structures (More actions → "Size all structures
+  together (coordinated)…"). Overflow weirs (from Qatt), flow-limited orifices,
+  storages with their outlet orifice and pump stations are sized together on
+  whole-network SWMM runs, from upstream to downstream, each with its own storm
+  family: Chicago for weirs, orifices and pumps, rectangular storms of several
+  durations for storages. The pass is repeated from the sizes found until no
+  structure changes (or the pass limit). Two consistency rules: a storage is
+  sized below the crest of the overflow weirs upstream of it (optional), and a
+  pump station below a weir pumps at least the flow the weir passes on at its
+  design head. A final check runs every storm with the final sizes and lists
+  what does not hold. The result is one new revision (weirs, orifices, storage
+  curves, duty pumps with staggered levels), a summary window per pass, a CSV,
+  and the Chicago and critical rectangular runs in Simulations. The
+  single-element tools stay available to size one structure at a time.
+- Optimizer: options to leave conduits unchanged, to size only some pumps and
+  to give a minimum pumped flow.
+- Weir sizing: when the activation is held down by backwater from downstream
+  (a storage filling above the crest, a pump station too small) the crest is
+  no longer raised without end; the design crest is kept with a warning.
+
 - Overflow weir sizing from the activation flow (More actions → "Size overflow
   weir from activation flow…"). The designer gives the activation flow Qatt,
   the design inflow (or lets SWMM read it), the weir type and the allowed head.

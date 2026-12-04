@@ -4428,6 +4428,12 @@ class SewerSWMMBuilderDialog(QDialog):
         weir_sizing.triggered.connect(self.open_weir_sizing_dialog)
         weir_results = self.run_more_menu.addAction("Open weir sizing results…")
         weir_results.triggered.connect(lambda: self.show_weir_sizing())
+        self.run_more_menu.addSeparator()
+        coordinated = self.run_more_menu.addAction("Size all structures together (coordinated)…")
+        coordinated.triggered.connect(self.open_coordinated_sizing_dialog)
+        coordinated_results = self.run_more_menu.addAction("Open coordinated sizing results…")
+        coordinated_results.triggered.connect(lambda: self.show_coordinated_sizing())
+        self.run_more_menu.addSeparator()
         self.btn_optimize = self.run_more_menu.addAction("Load results and optimize network…")
         self.btn_optimize.triggered.connect(self.optimize_existing_model)
         self.run_more_menu.addSeparator()
@@ -10217,7 +10223,7 @@ class SewerSWMMBuilderDialog(QDialog):
             return
         self.generate_model(run_simulation=True, storm_durations=durations)
 
-    def generate_model(self, *, run_simulation=True, storm_durations=None, weir_sizing=None):
+    def generate_model(self, *, run_simulation=True, storm_durations=None, weir_sizing=None, coordinated=None):
         try:
             cond_layer = self.get_layer(self.cmb_condotte)
             nodi_layer = self.get_layer(self.cmb_nodi)
@@ -10236,7 +10242,9 @@ class SewerSWMMBuilderDialog(QDialog):
                 raise ValueError("Enter a valid FIXED outfall elevation.")
             name = self.txt_simulation_name.text().strip() or self._default_scenario_name()
             results_root = outdir
-            if weir_sizing:
+            if coordinated:
+                collection = "CoordinatedSizings"
+            elif weir_sizing:
                 collection = "WeirSizings"
             elif storm_durations:
                 collection = "StorageVerifications"
@@ -10368,6 +10376,12 @@ class SewerSWMMBuilderDialog(QDialog):
             QgsProject.instance().addMapLayer(sub_layer)
             self.log_msg(f"Subcatchments generated: {len(subcatchments)}")
 
+            if coordinated:
+                self._run_coordinated_sizing(
+                    coordinated, archive, results_root, name, settings, applied, nodi_layer,
+                    (nodi, condotte, subcatchments, basin_geom, outfall_node, storage_defs,
+                     orifice_defs, pump_defs, weir_defs, extra_outfall_defs))
+                return
             if weir_sizing:
                 self._run_weir_sizing(
                     weir_sizing, archive, results_root, name, settings, applied, nodi_layer,
@@ -10887,8 +10901,8 @@ class SewerSWMMBuilderDialog(QDialog):
         import copy
         import shutil
         from .weir_sizing import (
-            MANIFEST, MAX_ROUNDS, capacity, check, corrected, design, downstream_link, normal_depth,
-            simulated, storage_warning)
+            MANIFEST, MAX_ROUNDS, backwater_held, capacity, check, corrected, design, downstream_link,
+            normal_depth, simulated, storage_warning)
 
         nodi, condotte = model[0], model[1]
         storage_defs, orifice_defs, pump_defs, weir_defs = model[5], model[6], model[7], model[8]
@@ -11023,6 +11037,16 @@ class SewerSWMMBuilderDialog(QDialog):
                         break
                     new_crest, new_length = corrected(
                         pipe, {"crest_m": crest, "length_m": length}, result, target, history)
+                    if backwater_held(new_crest, target):
+                        crest = target["crest_m"]
+                        self.log_msg(
+                            "Warning: the weir starts to spill below Qatt because of backwater from downstream "
+                            "(a storage filling above the crest, or a pump station too small for the flow "
+                            "passed on). The design crest is kept: size the structures downstream first, or "
+                            "use 'Size all structures together'.")
+                        target["warnings"].append("Activation held down by backwater from downstream.")
+                        final = simulate("design_crest", crest, length, target)
+                        break
                     if abs(new_crest - crest) < 1e-4 and abs(new_length - length) < 1e-3:
                         self.log_msg("Warning: crest and length cannot be corrected further "
                                      "(length limit reached); check the allowed head.")
@@ -11091,6 +11115,463 @@ class SewerSWMMBuilderDialog(QDialog):
         self._refresh_weir_table()
         self._save_revision()
         self.log_msg("Sized weir {} written into the model (new revision).".format(sized["link_id"]))
+
+    # ------------------------------------------------------------------
+    # Coordinated sizing of every structure (weirs, storages, orifices, pumps)
+    # ------------------------------------------------------------------
+    def _coordinated_rows(self):
+        """Structures of the applied model that the coordinated sizing can size:
+        [(key, kind, id, label, default rain)]."""
+        rows = []
+        pumped = {str(p.get("from_node")) for p in self.pump_definitions}
+        for item in self.weir_definitions:
+            rows.append(("weir:{}".format(item.get("link_id")), "weir", str(item.get("link_id")),
+                         "Overflow weir {} ({} → {})".format(item.get("link_id"), item.get("from_node"),
+                                                            item.get("to_node"))))
+        storages = {str(item.get("node_id")) for item in self.storage_definitions}
+        limited = [item for item in self.orifice_definitions if float(item.get("qmax_lps", 0.0) or 0.0) > 0]
+        for item in self.storage_definitions:
+            node = str(item.get("node_id"))
+            # A flow-limited orifice at the storage outlet is sized with it.
+            outlets = ", ".join("{} (Qlim {:g} L/s)".format(o.get("link_id"), float(o["qmax_lps"]))
+                                for o in limited if str(o.get("from_node")) == node)
+            rows.append(("storage:" + node, "storage", node, "Storage {}{}{}".format(
+                node, " + outlet orifice " + outlets if outlets else "",
+                " (pump wet well)" if node in pumped else "")))
+        for item in limited:
+            if str(item.get("from_node")) not in storages:
+                rows.append(("orifice:{}".format(item.get("link_id")), "orifice", str(item.get("link_id")),
+                             "Orifice {} (Qlim {:g} L/s, from {})".format(
+                                 item.get("link_id"), float(item["qmax_lps"]), item.get("from_node"))))
+        for item in self.pump_definitions:
+            rows.append(("pump:{}".format(item.get("pump_id")), "pump", str(item.get("pump_id")),
+                         "Pump station {} (wet well {})".format(item.get("pump_id"), item.get("from_node"))))
+        return rows
+
+    def open_coordinated_sizing_dialog(self):
+        """Window of the coordinated sizing: structures, storms and limits."""
+        from .storage_verification import DEFAULT_DURATIONS
+        from .weir_sizing import DEFAULT_CD
+
+        rows = self._coordinated_rows()
+        if not rows:
+            QMessageBox.information(
+                self, "Coordinated sizing",
+                "Add the structures first in Manual SWMM additions (overflow weirs, storages with their "
+                "flow-limited orifice, pumps), apply the changes, then size them together here.")
+            return
+        memory = getattr(self, "coordinated_memory", None) or {}
+        dialog = self.coordinated_dialog = QDialog(self)
+        dialog.setWindowTitle("Coordinated sizing of the structures")
+        dialog.resize(1180, 720)
+        layout = QVBoxLayout(dialog)
+        note = QLabel(
+            "Sizes every selected structure on whole-network SWMM runs, from upstream to downstream, and "
+            "repeats the pass until the sizes no longer change: each structure is sized with the flows that "
+            "the structures above it let through, and checked against the ones below it. Overflow weirs "
+            "(activation flow Qatt), flow-limited orifices and pump stations are sized with the Chicago "
+            "storm; storages and the orifice at their outlet with the rectangular storms of several "
+            "durations. The single-element tools (weir sizing, storage verification, optimizer) stay "
+            "available to size one structure at a time. The result is written as a new revision.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        table = self.tbl_coordinated = QTableWidget(len(rows), 7)
+        table.setHorizontalHeaderLabels(["Size", "Structure", "Sized with", "Qatt [L/s]", "Head [m]",
+                                         "Max down [L/s]", "Weir"])
+        table.verticalHeader().setVisible(False)
+        table.horizontalHeader().setStretchLastSection(True)
+        self._coordinated_keys = []
+
+        def spin(value, decimals, maximum, step, special=None):
+            box = QDoubleSpinBox()
+            box.setRange(0.0, maximum)
+            box.setDecimals(decimals)
+            box.setSingleStep(step)
+            box.setValue(value)
+            if special:
+                box.setSpecialValueText(special)
+            return box
+
+        for row, (key, kind, ident, label) in enumerate(rows):
+            self._coordinated_keys.append((key, kind, ident))
+            check = QTableWidgetItem()
+            check.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+            check.setCheckState(Qt.Checked if memory.get("include", {}).get(key, True) else Qt.Unchecked)
+            table.setItem(row, 0, check)
+            name = QTableWidgetItem(label)
+            name.setFlags(Qt.ItemIsEnabled)
+            table.setItem(row, 1, name)
+            if kind == "storage":
+                role = QComboBox()
+                role.addItem("Detention storage · rectangular storms", "storage")
+                role.addItem("Pump wet well · sized with the pump (Chicago)", "wet_well")
+                pumped = any(str(p.get("from_node")) == ident for p in self.pump_definitions)
+                default = memory.get("roles", {}).get(ident, "wet_well" if pumped else "storage")
+                role.setCurrentIndex(max(0, role.findData(default)))
+                table.setCellWidget(row, 2, role)
+            else:
+                text = QTableWidgetItem("Chicago storm")
+                text.setFlags(Qt.ItemIsEnabled)
+                table.setItem(row, 2, text)
+            if kind == "weir":
+                values = memory.get("weirs", {}).get(ident, {})
+                table.setCellWidget(row, 3, spin(values.get("q_att_lps", 50.0), 1, 100000.0, 5.0))
+                table.setCellWidget(row, 4, spin(values.get("max_head_m", 0.30), 3, 10.0, 0.05))
+                table.setCellWidget(row, 5, spin(values.get("q_down_max_lps", 0.0), 1, 100000.0, 5.0, "no limit"))
+                kind_box = QComboBox()
+                kind_box.addItem("Frontal", "frontal")
+                kind_box.addItem("Lateral (De Marchi)", "lateral")
+                kind_box.setCurrentIndex(max(0, kind_box.findData(values.get("kind", "frontal"))))
+                table.setCellWidget(row, 6, kind_box)
+            else:
+                for col in range(3, 7):
+                    empty = QTableWidgetItem("")
+                    empty.setFlags(Qt.NoItemFlags)
+                    table.setItem(row, col, empty)
+        table.resizeColumnsToContents()
+        for col, width in ((2, 330), (3, 90), (4, 80), (5, 110)):
+            table.setColumnWidth(col, width)
+        layout.addWidget(table, 1)
+        tip = QLabel(
+            "A pump station below an overflow weir must pump at least the flow the weir passes on "
+            "downstream at its design head: set 'Max down' on that weir to keep the pumps small.")
+        tip.setWordWrap(True)
+        layout.addWidget(tip)
+        form = QFormLayout()
+        self.spn_co_chicago = QSpinBox()
+        self.spn_co_chicago.setRange(5, 2880)
+        self.spn_co_chicago.setSuffix(" min")
+        self.spn_co_chicago.setValue(int(memory.get("chicago_min", self._storm_duration_min())))
+        form.addRow("Chicago storm duration:", self.spn_co_chicago)
+        self.txt_co_durations = QLineEdit(memory.get("durations", self.txt_storage_durations.text()
+                                                     if hasattr(self, "txt_storage_durations") else DEFAULT_DURATIONS))
+        self.txt_co_durations.setToolTip("Durations of the rectangular storms for the storages, in hours.")
+        form.addRow("Rectangular storm durations [h]:", self.txt_co_durations)
+        self.chk_co_crest = QCheckBox("Keep each storage below the crest of the overflow weirs upstream of it")
+        self.chk_co_crest.setChecked(memory.get("limit_storage_to_crest", True))
+        form.addRow(self.chk_co_crest)
+        self.chk_co_overflow = QCheckBox("Count the water spilled by weirs upstream as missing storage volume")
+        self.chk_co_overflow.setChecked(memory.get("count_overflow", False))
+        self.chk_co_overflow.setToolTip("Off: the weirs being sized are designed overflows, their spill is wanted.")
+        form.addRow(self.chk_co_overflow)
+        self.spn_co_passes = QSpinBox()
+        self.spn_co_passes.setRange(1, 10)
+        self.spn_co_passes.setValue(int(memory.get("max_passes", 4)))
+        form.addRow("Largest number of passes:", self.spn_co_passes)
+        self.spn_co_starts = QDoubleSpinBox()
+        self.spn_co_starts.setRange(0.0, 60.0)
+        self.spn_co_starts.setValue(float(memory.get("max_starts_per_hour", 10.0)))
+        self.spn_co_starts.setSpecialValueText("no check")
+        form.addRow("Pump start-ups per hour (max):", self.spn_co_starts)
+        self.spn_co_pumps = QSpinBox()
+        self.spn_co_pumps.setRange(1, 6)
+        self.spn_co_pumps.setValue(int(memory.get("max_duty_pumps", 3)))
+        form.addRow("Duty pumps per station (max):", self.spn_co_pumps)
+        layout.addLayout(form)
+        buttons = QHBoxLayout()
+        run = QPushButton("Size all structures together")
+        run.clicked.connect(self._run_coordinated_sizing_from_dialog)
+        buttons.addWidget(run)
+        results = QPushButton("Open coordinated sizing results…")
+        results.clicked.connect(lambda: self.show_coordinated_sizing())
+        buttons.addWidget(results)
+        buttons.addStretch()
+        close = QPushButton("Close")
+        close.clicked.connect(dialog.close)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+        self._coordinated_default_cd = DEFAULT_CD
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _coordinated_params(self):
+        from .storage_verification import parse_durations
+
+        table = self.tbl_coordinated
+        include, roles, weirs = {}, {}, {}
+        for row, (key, kind, ident) in enumerate(self._coordinated_keys):
+            include[key] = table.item(row, 0).checkState() == Qt.Checked
+            if kind == "storage":
+                roles[ident] = table.cellWidget(row, 2).currentData()
+            if kind == "weir":
+                kind_value = table.cellWidget(row, 6).currentData()
+                weirs[ident] = {
+                    "q_att_lps": float(table.cellWidget(row, 3).value()),
+                    "max_head_m": float(table.cellWidget(row, 4).value()),
+                    "q_down_max_lps": float(table.cellWidget(row, 5).value()),
+                    "kind": kind_value, "cd": self._coordinated_default_cd[kind_value],
+                }
+        params = {
+            "include": include, "storage_roles": roles, "weirs": weirs,
+            "chicago_min": int(self.spn_co_chicago.value()),
+            "durations": self.txt_co_durations.text(),
+            "duration_list": parse_durations(self.txt_co_durations.text()),
+            "limit_storage_to_crest": self.chk_co_crest.isChecked(),
+            "count_overflow": self.chk_co_overflow.isChecked(),
+            "max_passes": int(self.spn_co_passes.value()),
+            "max_starts_per_hour": float(self.spn_co_starts.value()),
+            "max_duty_pumps": int(self.spn_co_pumps.value()),
+        }
+        self.coordinated_memory = {k: v for k, v in params.items() if k != "duration_list"}
+        return params
+
+    def _run_coordinated_sizing_from_dialog(self):
+        try:
+            params = self._coordinated_params()
+        except ValueError as error:
+            QMessageBox.warning(self, "Coordinated sizing", str(error))
+            return
+        selected = [key for key, on in params["include"].items() if on]
+        if not selected:
+            QMessageBox.warning(self, "Coordinated sizing", "Tick at least one structure to size.")
+            return
+        for key in selected:
+            kind, ident = key.split(":", 1)
+            if kind == "weir" and (params["weirs"][ident]["q_att_lps"] <= 0 or params["weirs"][ident]["max_head_m"] <= 0):
+                QMessageBox.warning(self, "Coordinated sizing",
+                                    f"Weir {ident}: enter an activation flow and a head on the crest greater than zero.")
+                return
+        self.coordinated_dialog.close()
+        self.generate_model(run_simulation=True, coordinated=params)
+
+    def _quiet_swmm(self, inp_file, rpt_file, out_file):
+        """Run SWMM without the log lines of run_swmm_qgis_python (hundreds of runs)."""
+        try:
+            from swmm.toolkit import solver
+        except Exception as error:
+            raise Exception("swmm-toolkit is not installed in the QGIS Python environment: {}".format(error))
+        runner = getattr(solver, "run", None) or getattr(solver, "swmm_run")
+        try:
+            runner(inp_file, rpt_file, out_file)
+        except Exception as error:
+            raise Exception("The SWMM simulation of {} returned an error: {}".format(inp_file, error))
+
+    def _run_coordinated_sizing(self, params, base, results_root, name, settings, applied, nodi_layer, model):
+        """Size the selected structures together (see coordinated.py)."""
+        import shutil
+        from . import coordinated as co
+        from .optimizer import InpDocument, OptimizerSettings
+        from .storage_verification import hours, hours_label, rectangular_storm
+
+        a = float(self.spn_ch_a.value())
+        n = float(self.spn_ch_n.value())
+        crs_wkt = nodi_layer.crs().toWkt()
+        include = {key for key, on in params["include"].items() if on}
+        try:
+            self._storm_override = ("Chicago", params["chicago_min"])
+            chicago_text = self.build_inp(*model)
+            chicago = co.Storm.from_inp(chicago_text, co.CHICAGO, params["chicago_min"])
+            rectangular = []
+            for duration in params["duration_list"]:
+                self._storm_override = ("Rectangular", duration)
+                rectangular.append(co.Storm.from_inp(self.build_inp(*model), co.RECTANGULAR, duration,
+                                                     rectangular_storm(a, n, duration)[0]))
+        finally:
+            self._storm_override = None
+        base_inp = os.path.join(str(base), "modello_base_chicago.inp")
+        with open(base_inp, "w", encoding="utf-8") as handle:
+            handle.write(chicago_text)
+        optimizer_settings = OptimizerSettings(
+            max_starts_per_hour=params["max_starts_per_hour"], max_duty_pumps=params["max_duty_pumps"])
+        progress = QProgressDialog("Preparing coordinated sizing...", "Cancel", 0, 0, self)
+        progress.setWindowTitle("Coordinated sizing")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+
+        def step(text):
+            progress.setLabelText(text)
+            QApplication.processEvents()
+            if progress.wasCanceled():
+                raise InterruptedError("Coordinated sizing cancelled by the user.")
+
+        work = Path(base) / "work"
+        try:
+            coordinator = co.Coordinator(
+                InpDocument(chicago_text), str(work), chicago, rectangular, params, self._quiet_swmm,
+                settings=optimizer_settings, progress=step, log=self.log_msg, include=include)
+            result = coordinator.run()
+            step("Writing the sized structures into the model...")
+            changed = self._write_coordinated_sizes(result)
+            applied = self._capture_additions()
+            # Archive the final runs: the Chicago storm and the critical
+            # rectangular storm of every storage.
+            archived = []
+            files = result["files"]
+            runs = [("Chicago {} min".format(params["chicago_min"]), files["chicago"], None)]
+            critical = {c.get("critical_duration_min") for c in result["checks"].values()
+                        if c.get("critical_duration_min")}
+            runs += [("D {}".format(hours_label(r["duration_min"])), r, r["duration_min"])
+                     for r in files["rectangular"] if r["duration_min"] in critical]
+            for label, paths, duration in runs:
+                folder = new_archive(results_root, "Simulations", "{}-{}".format(
+                    name, "chicago" if duration is None else "D{}h".format(hours(duration))))
+                for key in ("inp", "rpt", "out"):
+                    shutil.copy2(paths[key], folder / Path(paths[key]).name)
+                run_settings = settings if duration is None else dict(
+                    settings, spn_duration=float(duration), cmb_rain_type=self.cmb_rain_type.findText("Rectangular"))
+                write_manifest(folder, "simulation.json", {
+                    "schema": 1, "name": "{} · {}".format(name, label), "settings": run_settings,
+                    "additions": applied,
+                    "completed_at": datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"),
+                    "revision": str(self.active_revision.resolve()) if self.active_revision else None,
+                    "inp": Path(paths["inp"]).name, "out": Path(paths["out"]).name, "crs": crs_wkt,
+                    "coordinated": str(Path(base).resolve()),
+                })
+                archived.append({"label": label, "folder": str(folder.resolve()),
+                                 "inp": Path(paths["inp"]).name, "out": Path(paths["out"]).name})
+        finally:
+            progress.close()
+            shutil.rmtree(work, ignore_errors=True)
+        record = {k: v for k, v in result.items() if k != "files"}
+        record.update(schema=1, name=name, params={k: v for k, v in params.items() if k != "include"},
+                      include=sorted(include), simulations_archived=archived, changed=changed,
+                      completed_at=datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"), crs=crs_wkt)
+        write_manifest(base, co.MANIFEST, record)
+        co.write_csv(Path(base) / "coordinated_sizing.csv", record)
+        for warning in result["warnings"]:
+            self.log_msg("Warning: " + warning)
+        self.log_msg("Coordinated sizing {} in {} pass(es), {} simulations. Archived: {}".format(
+            "converged" if result["converged"] else "NOT converged", len(result["passes"]),
+            result["simulations"], base))
+        if archived:
+            first = archived[0]
+            self._set_temporal_source(str(Path(first["folder"]) / first["inp"]),
+                                      str(Path(first["folder"]) / first["out"]), nodi_layer)
+            self._refresh_simulation_results(preferred=Path(first["folder"]))
+        self.show_coordinated_sizing(base)
+
+    def _write_coordinated_sizes(self, result):
+        """Write every sized structure into Manual SWMM additions as one revision."""
+        state = result["state"]
+        sized = set(result.get("details") or {})
+        changed = []
+        for item in self.weir_definitions:
+            link = str(item.get("link_id"))
+            values = state["weirs"].get(link)
+            if values and "weir:" + link in sized:
+                item.update(offset=round(values["offset"], 3), width=round(values["width"], 3),
+                            coeff=round(values["coeff"], 3), type=values["type"], shape="RECT_OPEN",
+                            endcon=0.0, height=round(values["height"], 3))
+                changed.append("weir {} crest {:.3f} m, length {:.2f} m".format(link, item["offset"], item["width"]))
+        details = result.get("details") or {}
+        sized_orifices = {key.split(":", 1)[1] for key in sized if key.startswith("orifice:")}
+        sized_orifices |= {o for detail in details.values() for o in (detail.get("orifices") or {})}
+        for item in self.orifice_definitions:
+            link = str(item.get("link_id"))
+            diameter = state["orifices"].get(link)
+            if link in sized_orifices and diameter:
+                item.update(height=round(diameter, 4), width=0.0, shape="CIRCULAR")
+                changed.append("orifice {} Ø {:.3f} m".format(link, diameter))
+        for item in self.storage_definitions:
+            node = str(item.get("node_id"))
+            if "storage:" + node in sized and node in state["storages"]:
+                item["curve"] = [tuple(point) for point in state["storages"][node]]
+                changed.append("storage {}".format(node))
+        stations = result.get("pump_stations") or {}
+        for pump, station in stations.items():
+            if not station.get("changed"):
+                continue
+            main = next((p for p in self.pump_definitions if str(p.get("pump_id")) == pump), None)
+            if main is None:
+                continue
+            # Duty pumps of an earlier sizing are replaced by the new station.
+            self.pump_definitions = [p for p in self.pump_definitions
+                                     if not re.fullmatch(re.escape(pump) + r"_\d+", str(p.get("pump_id")))]
+            scale = float(station["scale"])
+            if abs(scale - 1.0) > 1e-9:
+                shared = any(p is not main and str(p.get("curve")) == str(main.get("curve"))
+                             for p in self.pump_definitions)
+                if shared:
+                    main["curve"] = "{}_{}".format(main.get("curve"), pump)
+                main["curve_points"] = [(float(x), round(float(y) * scale, 4)) for x, y in main["curve_points"]]
+            levels = station["levels"]
+            if levels and levels[0][0] is not None:
+                main["startup"], main["shutoff"] = round(levels[0][0], 3), round(levels[0][1], 3)
+            index = self.pump_definitions.index(main)
+            for number, pump_id in enumerate(station["ids"][1:], start=2):
+                extra = json.loads(json.dumps(main))
+                extra["pump_id"] = pump_id
+                extra["replace_link"] = ""
+                start, stop = levels[number - 1] if len(levels) >= number else levels[-1]
+                extra["startup"], extra["shutoff"] = round(start, 3), round(stop, 3)
+                self.pump_definitions.insert(index + number - 1, extra)
+            if abs(float(station.get("area_factor", 1.0)) - 1.0) > 1e-9:
+                for storage in self.storage_definitions:
+                    if str(storage.get("node_id")) == str(station["wet_well"]):
+                        storage["curve"] = [(float(d), round(float(a) * station["area_factor"], 3))
+                                            for d, a in storage["curve"]]
+            changed.append("pump station {}: {} x {:.1f} L/s".format(
+                pump, len(station["ids"]), station["flow_per_pump"]))
+        if not changed:
+            return changed
+        self._refresh_storage_definitions_table()
+        self._refresh_orifice_table()
+        self._refresh_weir_table()
+        self._refresh_pump_table()
+        self._save_revision()
+        self.log_msg("Coordinated sizing written into the model (new revision): " + "; ".join(changed) + ".")
+        return changed
+
+    def show_coordinated_sizing(self, folder=None):
+        """Summary window of a coordinated sizing: sizes per pass and final checks."""
+        from .coordinated import MANIFEST, summary_rows
+
+        if folder is None:
+            choice = self._choose_saved_archive("CoordinatedSizings", MANIFEST, "Open coordinated sizing")
+            if choice is None:
+                return
+            folder = choice[0]
+        try:
+            record = read_manifest(Path(folder) / MANIFEST)
+        except (OSError, ValueError):
+            record = None
+        if not record:
+            QMessageBox.warning(self, "Coordinated sizing", f"No coordinated sizing results in {folder}.")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Coordinated sizing · {}".format(record.get("name", "")))
+        dialog.resize(1100, 700)
+        layout = QVBoxLayout(dialog)
+        status = QLabel("<b>{}</b> · {} pass(es) · {} SWMM simulations · Chicago {} min, rectangular storms {} h".format(
+            "Sizes consistent with each other" if record.get("converged") else "Sizes still changing",
+            len(record.get("passes", [])), record.get("simulations"),
+            (record.get("chicago") or {}).get("duration_min"),
+            ", ".join("{:g}".format(d / 60.0) for d in record.get("durations", []))))
+        status.setWordWrap(True)
+        layout.addWidget(status)
+        headers, rows = summary_rows(record)
+        table = QTableWidget(len(rows), len(headers))
+        table.setHorizontalHeaderLabels(headers)
+        table.verticalHeader().setVisible(False)
+        for r, values in enumerate(rows):
+            for c, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                table.setItem(r, c, item)
+        table.setWordWrap(True)
+        table.resizeColumnsToContents()
+        for col in range(2, len(headers)):
+            table.setColumnWidth(col, min(table.columnWidth(col), 330))
+        table.resizeRowsToContents()
+        table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(table, 1)
+        warnings = record.get("warnings") or []
+        text = QLabel("<b>Checks with the final sizes</b><br>" + (
+            "<br>".join("• " + w for w in warnings) if warnings else "Every structure meets its target."))
+        text.setWordWrap(True)
+        text.setTextFormat(Qt.RichText)
+        layout.addWidget(text)
+        buttons = QHBoxLayout()
+        open_folder = QPushButton("Open folder")
+        open_folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))))
+        buttons.addWidget(open_folder)
+        buttons.addStretch()
+        close = QPushButton("Close")
+        close.clicked.connect(dialog.accept)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+        dialog.exec_()
 
     def show_weir_sizing(self, folder=None):
         """Summary window of a weir sizing: design, SWMM rounds and hydrograph."""

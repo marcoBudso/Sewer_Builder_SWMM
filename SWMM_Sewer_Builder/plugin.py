@@ -4424,6 +4424,10 @@ class SewerSWMMBuilderDialog(QDialog):
         storage_check.triggered.connect(self.open_storage_verification_dialog)
         storage_results = self.run_more_menu.addAction("Open storage verification results…")
         storage_results.triggered.connect(lambda: self.show_storage_verification())
+        weir_sizing = self.run_more_menu.addAction("Size overflow weir from activation flow…")
+        weir_sizing.triggered.connect(self.open_weir_sizing_dialog)
+        weir_results = self.run_more_menu.addAction("Open weir sizing results…")
+        weir_results.triggered.connect(lambda: self.show_weir_sizing())
         self.btn_optimize = self.run_more_menu.addAction("Load results and optimize network…")
         self.btn_optimize.triggered.connect(self.optimize_existing_model)
         self.run_more_menu.addSeparator()
@@ -10213,7 +10217,7 @@ class SewerSWMMBuilderDialog(QDialog):
             return
         self.generate_model(run_simulation=True, storm_durations=durations)
 
-    def generate_model(self, *, run_simulation=True, storm_durations=None):
+    def generate_model(self, *, run_simulation=True, storm_durations=None, weir_sizing=None):
         try:
             cond_layer = self.get_layer(self.cmb_condotte)
             nodi_layer = self.get_layer(self.cmb_nodi)
@@ -10232,7 +10236,12 @@ class SewerSWMMBuilderDialog(QDialog):
                 raise ValueError("Enter a valid FIXED outfall elevation.")
             name = self.txt_simulation_name.text().strip() or self._default_scenario_name()
             results_root = outdir
-            collection = "StorageVerifications" if storm_durations else ("Simulations" if run_simulation else "Exports")
+            if weir_sizing:
+                collection = "WeirSizings"
+            elif storm_durations:
+                collection = "StorageVerifications"
+            else:
+                collection = "Simulations" if run_simulation else "Exports"
             archive = new_archive(outdir, collection, name)
             outdir = str(archive)
             applied = self.applied_additions
@@ -10359,6 +10368,12 @@ class SewerSWMMBuilderDialog(QDialog):
             QgsProject.instance().addMapLayer(sub_layer)
             self.log_msg(f"Subcatchments generated: {len(subcatchments)}")
 
+            if weir_sizing:
+                self._run_weir_sizing(
+                    weir_sizing, archive, results_root, name, settings, applied, nodi_layer,
+                    (nodi, condotte, subcatchments, basin_geom, outfall_node, storage_defs,
+                     orifice_defs, pump_defs, weir_defs, extra_outfall_defs))
+                return
             if storm_durations:
                 gpkg_path = os.path.join(outdir, "sottobacini_swmm.gpkg")
                 QgsVectorFileWriter.writeAsVectorFormat(sub_layer, gpkg_path, "UTF-8", sub_layer.crs(), "GPKG")
@@ -10735,6 +10750,380 @@ class SewerSWMMBuilderDialog(QDialog):
         self._refresh_orifice_table()
         self._save_revision()
         self.log_msg("Sized storage written into the model (new revision): " + ", ".join(changed) + ".")
+
+    # ------------------------------------------------------------------
+    # Overflow weir sizing from the activation flow
+    # ------------------------------------------------------------------
+    def open_weir_sizing_dialog(self):
+        """Window of the overflow weir sizing (activation flow, head, type)."""
+        from .weir_sizing import DEFAULT_CD
+        if not self.weir_definitions:
+            QMessageBox.information(
+                self, "Overflow weir sizing",
+                "Add the weir first in Manual SWMM additions (Weirs: draw it from the node where the "
+                "overflow starts to the receiving outfall), apply the changes, then size it here.")
+            return
+        dialog = getattr(self, "weir_sizing_dialog", None)
+        if dialog is None:
+            dialog = self.weir_sizing_dialog = QDialog(self)
+            dialog.setWindowTitle("Overflow weir sizing")
+            dialog.resize(640, 520)
+            layout = QVBoxLayout(dialog)
+            note = QLabel(
+                "Give the activation flow Qatt, the flow that must go on downstream before the weir "
+                "starts to spill. The crest is set at the uniform-flow depth of the downstream conduit "
+                "carrying Qatt; the crest length lets the design inflow spill with the allowed head "
+                "(frontal: Q = Cd·L·√(2g)·h^1.5; lateral: De Marchi). SWMM then verifies the weir and "
+                "crest and length are corrected until the simulated activation flow equals Qatt and the "
+                "maximum head equals the design head. The result is written as a new revision.")
+            note.setWordWrap(True)
+            layout.addWidget(note)
+            form = QFormLayout()
+            self.cmb_ws_weir = QComboBox()
+            form.addRow("Weir:", self.cmb_ws_weir)
+            self.cmb_ws_kind = QComboBox()
+            self.cmb_ws_kind.addItem("Frontal (transverse weir)", "frontal")
+            self.cmb_ws_kind.addItem("Lateral (side weir, De Marchi)", "lateral")
+            form.addRow("Weir type:", self.cmb_ws_kind)
+
+            def spin(value, decimals, maximum, step, suffix, tip):
+                box = QDoubleSpinBox()
+                box.setRange(0.0, maximum)
+                box.setDecimals(decimals)
+                box.setSingleStep(step)
+                box.setValue(value)
+                box.setSuffix(suffix)
+                box.setToolTip(tip)
+                return box
+
+            self.spn_ws_qatt = spin(50.0, 1, 100000.0, 5.0, " L/s",
+                                    "Flow that goes on downstream before the weir starts to spill.")
+            form.addRow("Activation flow Qatt:", self.spn_ws_qatt)
+            self.spn_ws_qp = spin(0.0, 1, 100000.0, 10.0, " L/s",
+                                  "Design inflow to the weir node. 0 = peak inflow read from a SWMM run "
+                                  "with the current design storm.")
+            self.spn_ws_qp.setSpecialValueText("from simulation")
+            form.addRow("Design inflow Qp:", self.spn_ws_qp)
+            self.spn_ws_head = spin(0.30, 3, 10.0, 0.05, " m",
+                                    "Largest head allowed on the crest (free board available in the manhole).")
+            form.addRow("Allowed head on the crest:", self.spn_ws_head)
+            self.spn_ws_qdown = spin(0.0, 1, 100000.0, 5.0, " L/s",
+                                     "Optional: largest flow allowed downstream while the weir spills. "
+                                     "It lowers the design head when it is the stricter limit.")
+            self.spn_ws_qdown.setSpecialValueText("no limit")
+            form.addRow("Largest downstream flow:", self.spn_ws_qdown)
+            self.spn_ws_cd = spin(DEFAULT_CD["frontal"], 3, 1.0, 0.01, "",
+                                  "Discharge coefficient Cd (about 0.40-0.42 for sharp crests).")
+            form.addRow("Discharge coefficient Cd:", self.spn_ws_cd)
+            self.spn_ws_width = spin(0.0, 3, 20.0, 0.1, " m",
+                                     "Lateral weirs: width of the channel along the weir. 0 = diameter of "
+                                     "the largest incoming conduit.")
+            self.spn_ws_width.setSpecialValueText("incoming conduit")
+            form.addRow("Channel width (lateral):", self.spn_ws_width)
+            self.chk_ws_verify = QCheckBox("Verify with SWMM and correct crest and length automatically")
+            self.chk_ws_verify.setChecked(True)
+            form.addRow(self.chk_ws_verify)
+            layout.addLayout(form)
+
+            def kind_changed():
+                kind = self.cmb_ws_kind.currentData()
+                self.spn_ws_width.setEnabled(kind == "lateral")
+                self.spn_ws_cd.setValue(DEFAULT_CD[kind])
+
+            self.cmb_ws_kind.currentIndexChanged.connect(kind_changed)
+            kind_changed()
+            buttons = QHBoxLayout()
+            run = QPushButton("Size and verify weir")
+            run.clicked.connect(self._run_weir_sizing_from_dialog)
+            buttons.addWidget(run)
+            results = QPushButton("Open sizing results…")
+            results.clicked.connect(lambda: self.show_weir_sizing())
+            buttons.addWidget(results)
+            buttons.addStretch()
+            close = QPushButton("Close")
+            close.clicked.connect(dialog.close)
+            buttons.addWidget(close)
+            layout.addStretch()
+            layout.addLayout(buttons)
+        current = self.cmb_ws_weir.currentData()
+        self.cmb_ws_weir.clear()
+        for item in self.weir_definitions:
+            self.cmb_ws_weir.addItem(
+                "{} ({} → {})".format(item.get("link_id"), item.get("from_node"), item.get("to_node")),
+                str(item.get("link_id")))
+        index = self.cmb_ws_weir.findData(current)
+        self.cmb_ws_weir.setCurrentIndex(max(index, 0))
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _weir_sizing_params(self):
+        return {
+            "weir": self.cmb_ws_weir.currentData(),
+            "kind": self.cmb_ws_kind.currentData(),
+            "q_att_lps": float(self.spn_ws_qatt.value()),
+            "q_design_lps": float(self.spn_ws_qp.value()),
+            "max_head_m": float(self.spn_ws_head.value()),
+            "q_down_max_lps": float(self.spn_ws_qdown.value()),
+            "cd": float(self.spn_ws_cd.value()),
+            "width_m": float(self.spn_ws_width.value()),
+            "verify": self.chk_ws_verify.isChecked(),
+        }
+
+    def _run_weir_sizing_from_dialog(self):
+        params = self._weir_sizing_params()
+        if not params["weir"]:
+            QMessageBox.warning(self, "Overflow weir sizing", "Choose the weir to size.")
+            return
+        if params["q_att_lps"] <= 0 or params["max_head_m"] <= 0:
+            QMessageBox.warning(self, "Overflow weir sizing",
+                                "Enter an activation flow and an allowed head greater than zero.")
+            return
+        self.weir_sizing_dialog.close()
+        self.generate_model(run_simulation=True, weir_sizing=params)
+
+    def _run_weir_sizing(self, params, base, results_root, name, settings, applied, nodi_layer, model):
+        """Size the weir from Qatt, verify it with SWMM and correct it until it works."""
+        import copy
+        import shutil
+        from .weir_sizing import (
+            MANIFEST, MAX_ROUNDS, capacity, check, corrected, design, downstream_link, normal_depth,
+            simulated, storage_warning)
+
+        nodi, condotte = model[0], model[1]
+        storage_defs, orifice_defs, pump_defs, weir_defs = model[5], model[6], model[7], model[8]
+        weirs = copy.deepcopy(weir_defs)
+        weir = next((w for w in weirs if str(w["link_id"]) == params["weir"]), None)
+        if weir is None:
+            raise ValueError(f"Weir {params['weir']} is not in the applied model: apply the changes first.")
+        replaced = {str(item.get("replace_link")) for item in (*orifice_defs, *pump_defs, *weirs)
+                    if item.get("replace_link")}
+        links = [(c["cond_id"], c["from_node"], c["to_node"]) for c in condotte if str(c["cond_id"]) not in replaced]
+        links += [(o["link_id"], o["from_node"], o["to_node"]) for o in orifice_defs]
+        links += [(p["pump_id"], p["from_node"], p["to_node"]) for p in pump_defs]
+        down_id = downstream_link(weir, links)
+        conduit = next((c for c in condotte if str(c["cond_id"]) == str(down_id)), None)
+        if conduit is None:
+            raise ValueError(
+                f"Node {weir['from_node']} of weir {weir['link_id']} needs a downstream conduit "
+                "(the pipe that carries Qatt on): none found.")
+        node_id = str(weir["from_node"])
+        start, end = nodi[str(conduit["from_node"])], nodi[str(conduit["to_node"])]
+        drop = (float(start["quota_fondo"]) + float(conduit.get("in_offset", 0.0) or 0.0)
+                - float(end["quota_fondo"]) - float(conduit.get("out_offset", 0.0) or 0.0))
+        pipe = {"shape": str(conduit.get("shape") or "CIRCULAR").upper(),
+                "geom1": float(conduit.get("geom1", conduit.get("diam_m", 0.3)) or 0.3),
+                "geom2": float(conduit.get("geom2", 0.0) or 0.0),
+                "slope": drop / max(float(conduit["length"]), 1e-6), "n": float(conduit["roughness"]),
+                "id": str(down_id), "length": float(conduit["length"])}
+        node_depth = float(nodi[node_id]["max_depth"])
+        incoming = [float(c.get("geom1", c.get("diam_m", 0.0)) or 0.0) for c in condotte
+                    if str(c["to_node"]) == node_id and str(c["cond_id"]) not in replaced]
+        width = params["width_m"] or max(incoming, default=pipe["geom1"])
+        storage = None
+        for definition in storage_defs:
+            if str(definition["node_id"]) == str(conduit["to_node"]):
+                storage = {"node_id": str(definition["node_id"]),
+                           "invert": float(nodi[str(definition["node_id"])]["quota_fondo"]),
+                           "max_depth": max(depth for depth, _area in definition["curve"])}
+        invert = float(nodi[node_id]["quota_fondo"])
+        self.log_msg(
+            "Weir sizing {}: node {}, downstream conduit {} ({} {:.3f} m, slope {:.4f}, n {:.4f}, "
+            "uniform-flow capacity {:.1f} L/s).".format(
+                weir["link_id"], node_id, down_id, pipe["shape"], pipe["geom1"], pipe["slope"], pipe["n"],
+                capacity(pipe) * 1000.0))
+        if pipe["slope"] <= 0:
+            self.log_msg("Warning: the downstream conduit has no positive slope; a minimum slope is used.")
+
+        progress = QProgressDialog("Preparing weir sizing...", "Cancel", 0, 0, self)
+        progress.setWindowTitle("Overflow weir sizing")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+
+        def step(text):
+            progress.setLabelText(text)
+            QApplication.processEvents()
+            if progress.wasCanceled():
+                raise InterruptedError("Weir sizing cancelled by the user.")
+
+        work = Path(base) / "rounds"
+
+        def apply(crest, length, target):
+            weir.update(offset=crest, width=length, coeff=target["coeff"] if target else weir["coeff"],
+                        type=target["swmm_type"] if target else weir["type"], shape="RECT_OPEN", endcon=0.0,
+                        height=max(node_depth - crest, 1.5 * (target["head_m"] if target else 0.3)))
+
+        def simulate(label, crest, length, target):
+            apply(crest, length, target)
+            folder = work / label
+            folder.mkdir(parents=True, exist_ok=True)
+            inp_file = str(folder / "modello_swmm.inp")
+            args = list(model)
+            args[8] = weirs
+            with open(inp_file, "w", encoding="utf-8") as handle:
+                handle.write(self.build_inp(*args))
+            rpt_file, out_file = inp_file[:-4] + ".rpt", inp_file[:-4] + ".out"
+            self.run_swmm_qgis_python(inp_file, rpt_file, out_file)
+            result = simulated(out_file, node_id, str(weir["link_id"]), str(down_id), crest)
+            result.update(inp=inp_file, rpt=rpt_file, out=out_file)
+            return result
+
+        q_att = params["q_att_lps"]
+        rounds = []
+        final = None
+        try:
+            q_design = params["q_design_lps"]
+            if q_design <= 0:
+                step("Reading the design inflow from SWMM...")
+                crest0 = normal_depth(pipe, q_att / 1000.0)
+                # A long crest keeps the node level near the crest, so the upstream
+                # network is not throttled and the peak inflow is the free one.
+                preliminary = simulate("inflow", crest0, 50.0, None)
+                q_design = preliminary["max_inflow_lps"]
+                self.log_msg("Design inflow from SWMM at node {}: {:.1f} L/s.".format(node_id, q_design))
+            target = design(pipe, q_att, q_design, params["max_head_m"], params["kind"], params["cd"],
+                            width, params["q_down_max_lps"], node_depth)
+            warning = storage_warning(invert + target["crest_m"], storage)
+            if warning:
+                target["warnings"].append(warning)
+            for text in target["warnings"]:
+                self.log_msg("Warning: " + text)
+            self.log_msg(
+                "Design {} weir: crest {:.3f} m above the invert of {} (uniform depth with Qatt {:.1f} L/s), "
+                "design head {:.3f} m ({}), spill {:.1f} L/s, length {:.2f} m, SWMM {} Cw {:.3f}.".format(
+                    target["kind"], target["crest_m"], node_id, q_att, target["head_m"], target["head_limit"],
+                    target["spill_lps"], target["length_m"], target["swmm_type"], target["coeff"]))
+            crest, length = target["crest_m"], target["length_m"]
+            history = []
+            if params["verify"]:
+                for round_no in range(1, MAX_ROUNDS + 1):
+                    step("Round {}: crest {:.3f} m, length {:.2f} m".format(round_no, crest, length))
+                    result = simulate(f"round_{round_no}", crest, length, target)
+                    history.append((crest, result["activation_lps"]))
+                    flow_ok, head_ok = check(result, target, q_att)
+                    rounds.append({
+                        "round": round_no, "crest_m": crest, "length_m": length,
+                        "activation_lps": result["activation_lps"], "max_head_m": result["max_head_m"],
+                        "max_down_lps": result["max_down_lps"], "max_weir_lps": result["max_weir_lps"],
+                        "max_inflow_lps": result["max_inflow_lps"], "spilled_m3": result["spilled_m3"],
+                        "flow_ok": flow_ok, "head_ok": head_ok})
+                    self.log_msg(
+                        "Round {} - crest {:.3f} m, length {:.2f} m: activation {} (Qatt {:.1f}), max head "
+                        "{:.3f} m (design {:.3f}), max downstream {:.1f} L/s, spilled {:.1f} m³.".format(
+                            round_no, crest, length,
+                            "never" if result["activation_lps"] is None else "{:.1f} L/s".format(
+                                result["activation_lps"]),
+                            q_att, result["max_head_m"], target["head_m"], result["max_down_lps"],
+                            result["spilled_m3"]))
+                    final = result
+                    if flow_ok and head_ok:
+                        break
+                    if round_no == MAX_ROUNDS:
+                        self.log_msg("Warning: the weir sizing did not converge within {} rounds.".format(MAX_ROUNDS))
+                        break
+                    new_crest, new_length = corrected(
+                        pipe, {"crest_m": crest, "length_m": length}, result, target, history)
+                    if abs(new_crest - crest) < 1e-4 and abs(new_length - length) < 1e-3:
+                        self.log_msg("Warning: crest and length cannot be corrected further "
+                                     "(length limit reached); check the allowed head.")
+                        break
+                    crest, length = new_crest, new_length
+            apply(crest, length, target)
+            converged = bool(rounds and rounds[-1]["flow_ok"] and rounds[-1]["head_ok"])
+            self._write_sized_weir(weir)
+            applied = self._capture_additions()
+
+            archived = None
+            if final is not None:
+                step("Archiving the final simulation...")
+                folder = new_archive(results_root, "Simulations", f"{name}-{weir['link_id']}")
+                for key in ("inp", "rpt", "out"):
+                    shutil.copy2(final[key], folder / Path(final[key]).name)
+                write_manifest(folder, "simulation.json", {
+                    "schema": 1, "name": f"{name} · weir {weir['link_id']}", "settings": settings,
+                    "additions": applied,
+                    "completed_at": datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"),
+                    "revision": str(self.active_revision.resolve()) if self.active_revision else None,
+                    "inp": Path(final["inp"]).name, "out": Path(final["out"]).name, "crs": nodi_layer.crs().toWkt(),
+                })
+                archived = folder
+                warning = continuity_warning(str(folder / Path(final["rpt"]).name))
+                if warning:
+                    self.log_msg("WARNING: " + warning)
+        finally:
+            progress.close()
+            shutil.rmtree(work, ignore_errors=True)
+
+        record = {
+            "schema": 1, "name": name, "weir": str(weir["link_id"]), "node": node_id,
+            "completed_at": datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"),
+            "params": params, "pipe": pipe, "node_invert": invert, "node_depth": node_depth,
+            "storage": storage, "design": target, "rounds": rounds, "converged": converged,
+            "verified": final is not None,
+            "final": {"crest_m": float(weir["offset"]), "crest_elevation": invert + float(weir["offset"]),
+                      "length_m": float(weir["width"]), "coeff": float(weir["coeff"]),
+                      "type": weir["type"], "height_m": float(weir["height"])},
+            "result": {k: v for k, v in final.items() if k not in ("inp", "rpt", "out")} if final else None,
+            "simulation": str(archived.resolve()) if archived else None,
+        }
+        write_manifest(base, MANIFEST, record)
+        self.log_msg(
+            "Sized weir {}: crest {:.3f} m (elevation {:.2f} m), length {:.2f} m, {} Cw {:.3f}{}.".format(
+                weir["link_id"], float(weir["offset"]), invert + float(weir["offset"]), float(weir["width"]),
+                weir["type"], float(weir["coeff"]),
+                "" if final is None else (" - verified with SWMM" if converged else " - NOT converged")))
+        self.log_msg(f"Weir sizing archived: {base}")
+        if archived:
+            self._set_temporal_source(str(archived / Path(final["inp"]).name),
+                                      str(archived / Path(final["out"]).name), nodi_layer)
+            self._refresh_simulation_results(preferred=archived)
+        self.show_weir_sizing(base)
+
+    def _write_sized_weir(self, sized):
+        """Write crest, length and coefficient into Manual SWMM additions as a new revision."""
+        for item in self.weir_definitions:
+            if str(item.get("link_id")) == str(sized["link_id"]):
+                item.update(
+                    offset=round(float(sized["offset"]), 3), width=round(float(sized["width"]), 3),
+                    coeff=round(float(sized["coeff"]), 3), type=sized["type"], shape="RECT_OPEN",
+                    endcon=0.0, height=round(float(sized["height"]), 3))
+                sized.update({key: item[key] for key in ("offset", "width", "coeff", "height")})
+        self._refresh_weir_table()
+        self._save_revision()
+        self.log_msg("Sized weir {} written into the model (new revision).".format(sized["link_id"]))
+
+    def show_weir_sizing(self, folder=None):
+        """Summary window of a weir sizing: design, SWMM rounds and hydrograph."""
+        from .weir_sizing import MANIFEST
+        from .weir_view import WeirSizingPanel
+
+        if folder is None:
+            choice = self._choose_saved_archive("WeirSizings", MANIFEST, "Open weir sizing")
+            if choice is None:
+                return
+            folder = choice[0]
+        try:
+            record = read_manifest(Path(folder) / MANIFEST)
+        except (OSError, ValueError):
+            record = None
+        if not record:
+            QMessageBox.warning(self, "Overflow weir sizing", f"No weir sizing results in {folder}.")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Overflow weir sizing · {record['weir']} · {record['name']}")
+        dialog.resize(1000, 980)
+        layout = QVBoxLayout(dialog)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(WeirSizingPanel(record))
+        layout.addWidget(scroll, 1)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        close = QPushButton("Close")
+        close.clicked.connect(dialog.accept)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+        dialog.exec_()
 
     def show_storage_verification(self, folder=None):
         """Show the max-volume-vs-duration chart of a storage verification."""

@@ -1,0 +1,1062 @@
+"""Coordinated sizing of the network structures.
+
+The single-element tools size one structure at a time on the network as it is:
+an overflow weir from its activation flow (Chicago storm), a storage with its
+flow-limited orifice (rectangular storms of several durations), a pump station
+(Chicago storm, start-ups per hour).  Every structure changes the hydrographs
+downstream of it, and a storage can push water back up to a weir upstream, so
+sizing them one after the other on a fixed network does not guarantee that the
+final set works together.
+
+This module sizes them together:
+
+1. The structures are ordered from upstream to downstream (a structure with
+   more of the network below it comes first), so every structure is sized
+   with the hydrographs of the structures above it already sized.
+2. Each structure is sized with its own family of design storms, always on a
+   whole-network SWMM run that contains every other structure at its current
+   size:
+     - overflow weirs, standalone flow-limited orifices and pump stations with
+       the Chicago hyetograph (peak flows);
+     - storages (and the QMAX orifices at their outlet) with the rectangular
+       storms of several durations, one single size for every duration
+       (volumes, critical duration).
+3. A storage downstream of an overflow weir may not fill above the weir crest:
+   it would push water back to the weir and spill it.  Optionally the storage
+   volume is sized below the crest elevation (its useful depth is limited to
+   the crest) so the two structures stay consistent.
+4. The whole pass is repeated, starting from the sizes of the previous pass,
+   until no structure changes any more (within tolerances) or the pass limit
+   is reached.  A final verification runs the Chicago storm and every
+   rectangular storm with the final sizes and lists what still does not hold.
+
+The module works on INP text (see ``optimizer.InpDocument``) and runs SWMM
+through a callback, so it has no QGIS imports and is tested with plain Python.
+"""
+from __future__ import annotations
+
+import copy
+import math
+import os
+import re
+import shutil
+
+from . import pump_station as stations
+from . import storage_verification as sv
+from . import weir_sizing as ws
+from .optimizer import InpDocument, OptimizerSettings, _Network, hydraulic_metrics, optimize
+
+CHICAGO = "chicago"
+RECTANGULAR = "rectangular"
+MAX_PASSES = 4
+MANIFEST = "coordinated_sizing.json"
+CREST_TOLERANCE_M = 0.005
+LENGTH_TOLERANCE = 0.03
+DIAMETER_TOLERANCE = 0.02
+VOLUME_TOLERANCE = 0.03
+ORIFICE_ROUNDS = 6
+STORAGE_ROUNDS = 12
+_QMAX = re.compile(r"QMAX_LPS\s*=\s*([0-9.eE+-]+)", re.IGNORECASE)
+_LINKS = ("CONDUITS", "PUMPS", "ORIFICES", "WEIRS", "OUTLETS")
+_NODES = ("JUNCTIONS", "OUTFALLS", "STORAGE", "DIVIDERS")
+
+
+# ------------------------------------------------------------------ storms --
+
+class Storm:
+    """The storm-dependent parts of an INP: end of the simulation, rain gage
+    and rain time series.  ``kind`` is CHICAGO or RECTANGULAR."""
+
+    def __init__(self, kind, duration_min, end_date, end_time, raingages, timeseries, depth_mm=None):
+        self.kind = kind
+        self.duration_min = int(duration_min)
+        self.end_date = end_date
+        self.end_time = end_time
+        self.raingages = list(raingages)
+        self.timeseries = list(timeseries)
+        self.depth_mm = depth_mm
+
+    @classmethod
+    def from_inp(cls, text, kind, duration_min, depth_mm=None):
+        doc = text if isinstance(text, InpDocument) else InpDocument(text)
+        options = {t[0].upper(): t[1] for _i, t, _c in doc.rows("OPTIONS") if len(t) >= 2}
+        return cls(kind, duration_min, options.get("END_DATE"), options.get("END_TIME"),
+                   doc.body("RAINGAGES") or [], doc.body("TIMESERIES") or [], depth_mm)
+
+    @property
+    def label(self):
+        if self.kind == CHICAGO:
+            return "Chicago {} min".format(self.duration_min)
+        return "rectangular D {}".format(sv.hours_label(self.duration_min))
+
+    def apply(self, doc):
+        if self.end_date:
+            doc.set_option("END_DATE", self.end_date)
+        if self.end_time:
+            doc.set_option("END_TIME", self.end_time)
+        for name, lines in (("RAINGAGES", self.raingages), ("TIMESERIES", self.timeseries)):
+            body = doc.body(name)
+            if body is not None:
+                body[:] = list(lines)
+        return doc
+
+
+# ---------------------------------------------------------------- topology --
+
+def link_ends(doc):
+    """{link: (from, to, section)} of every link."""
+    return {t[0]: (t[1], t[2], section) for section in _LINKS
+            for _i, t, _c in doc.rows(section) if len(t) >= 3}
+
+
+def downstream_nodes(links, node):
+    found, todo = set(), [node]
+    while todo:
+        current = todo.pop()
+        for start, end, _section in links.values():
+            if start == current and end not in found:
+                found.add(end)
+                todo.append(end)
+    found.discard(node)
+    return found
+
+
+def upstream_nodes(links, node):
+    found, todo = set(), [node]
+    while todo:
+        current = todo.pop()
+        for start, end, _section in links.values():
+            if end == current and start not in found and start != node:
+                found.add(start)
+                todo.append(start)
+    return found
+
+
+def node_table(doc):
+    """{node: {"invert": m, "depth": m (0 for outfalls), "section": ...}}."""
+    nodes = {}
+    for section in _NODES:
+        for _i, t, _c in doc.rows(section):
+            if len(t) < 2:
+                continue
+            depth = 0.0
+            if section in ("JUNCTIONS", "STORAGE", "DIVIDERS") and len(t) >= 3:
+                depth = _float(t[2], 0.0)
+            nodes[t[0]] = {"invert": _float(t[1], 0.0), "depth": depth, "section": section}
+    return nodes
+
+
+def _float(value, default=None):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def qmax_orifices(doc):
+    """{orifice: Qlim [L/s]} of the circular orifices tagged QMAX_LPS."""
+    shapes = {t[0]: t[1].upper() for _i, t, _c in doc.rows("XSECTIONS") if len(t) >= 2}
+    limits = {}
+    for _i, t, comment in doc.rows("ORIFICES"):
+        match = _QMAX.search(comment or "")
+        if t and match and float(match.group(1)) > 0 and shapes.get(t[0]) == "CIRCULAR":
+            limits[t[0]] = float(match.group(1))
+    return limits
+
+
+def storage_curves(doc):
+    """{storage: (curve name, [(depth, area)])} of the TABULAR storages."""
+    points = {}
+    for _i, t, _c in doc.rows("CURVES"):
+        if len(t) >= 3:
+            values = t[-2:]
+            try:
+                points.setdefault(t[0], []).append((float(values[0]), float(values[1])))
+            except ValueError:
+                continue
+    result = {}
+    for _i, t, _c in doc.rows("STORAGE"):
+        if len(t) > 5 and t[4].upper() == "TABULAR" and t[5] in points:
+            result[t[0]] = (t[5], points[t[5]])
+    return result
+
+
+def find_structures(doc, storage_roles=None, include=None):
+    """Structures that the coordinated sizing can size, upstream first.
+
+    storage_roles: {storage: "storage" | "wet_well"}.  By default a storage
+    with a pump leaving it is the wet well of a pump station (sized with the
+    pump), any other storage is a detention storage (sized on volume).
+    include: optional set of structure keys ("weir:W1", ...) to keep.
+    Every structure is a dict with kind, id, node, rain and key.
+    """
+    storage_roles = dict(storage_roles or {})
+    links = link_ends(doc)
+    limits = qmax_orifices(doc)
+    curves = storage_curves(doc)
+    pumps_from = {}
+    for link, (start, _end, section) in links.items():
+        if section == "PUMPS":
+            pumps_from.setdefault(start, []).append(link)
+    structures = []
+    detention = set()
+    for storage in curves:
+        role = storage_roles.get(storage) or ("wet_well" if storage in pumps_from else "storage")
+        if role != "storage":
+            continue
+        detention.add(storage)
+        outlets = sorted(o for o in limits if links.get(o, ("",))[0] == storage)
+        structures.append({"kind": "storage", "id": storage, "node": storage, "rain": RECTANGULAR,
+                           "outlets": outlets, "limits": {o: limits[o] for o in outlets}})
+    for _i, t, _c in doc.rows("WEIRS"):
+        if len(t) >= 3:
+            structures.append({"kind": "weir", "id": t[0], "node": t[1], "rain": CHICAGO})
+    sized_outlets = {o for s in structures if s["kind"] == "storage" for o in s["outlets"]}
+    for orifice, qlim in sorted(limits.items()):
+        if orifice not in sized_outlets:
+            structures.append({"kind": "orifice", "id": orifice, "node": links[orifice][0],
+                               "rain": CHICAGO, "qmax_lps": qlim})
+    curve_names = {t[0] for _i, t, _c in doc.rows("CURVES") if t}
+    for _i, t, _c in doc.rows("PUMPS"):
+        # A pump draining a detention storage is its fixed outlet; ideal
+        # pumps have nothing to size.
+        if len(t) >= 4 and t[1] not in detention and t[3] != "*" and t[3] in curve_names:
+            structures.append({"kind": "pump", "id": t[0], "node": t[1], "rain": CHICAGO})
+    for item in structures:
+        item["key"] = "{}:{}".format(item["kind"], item["id"])
+        item["below"] = len(downstream_nodes(links, item["node"]))
+    if include is not None:
+        structures = [s for s in structures if s["key"] in include]
+    # Upstream first: more network below = further upstream. At the same
+    # node a weir comes before the storage/orifice/pump it protects.
+    rank = {"weir": 0, "orifice": 1, "storage": 2, "pump": 3}
+    structures.sort(key=lambda s: (-s["below"], rank[s["kind"]], s["id"]))
+    return structures
+
+
+# ------------------------------------------------------------------- state --
+
+def initial_state(doc):
+    """Current sizes of every structure in the INP."""
+    xs = {t[0]: t for _i, t, _c in doc.rows("XSECTIONS") if len(t) >= 3}
+    weirs = {}
+    for _i, t, _c in doc.rows("WEIRS"):
+        if len(t) >= 6:
+            x = xs.get(t[0])
+            weirs[t[0]] = {"type": t[3], "offset": _float(t[4], 0.0), "coeff": _float(t[5], 1.8),
+                           "height": _float(x[2], 1.0) if x else 1.0,
+                           "width": _float(x[3], 1.0) if x and len(x) > 3 else 1.0}
+    orifices = {o: _float(xs[o][2], 0.1) for o in qmax_orifices(doc) if o in xs}
+    storages = {s: [tuple(p) for p in points] for s, (_name, points) in storage_curves(doc).items()}
+    return {"weirs": weirs, "orifices": orifices, "storages": storages, "pumps": {}}
+
+
+def compose(base, state, storm=None, settings=None, skip_pump=None):
+    """INP document of ``base`` with every structure at its size in ``state``."""
+    doc = base.clone()
+    for pump, design in state["pumps"].items():
+        if pump == skip_pump or not design:
+            continue
+        network = _Network(doc, with_pumps=True, settings=_pump_settings(settings, pump))
+        if pump in network.pumps:
+            doc = network.document(design)
+    for index, t, comment in list(doc.rows("WEIRS")):
+        weir = state["weirs"].get(t[0])
+        if weir and len(t) >= 6:
+            tokens = list(t)
+            tokens[3] = weir["type"]
+            tokens[4] = "{:.4f}".format(weir["offset"])
+            tokens[5] = "{:.4f}".format(weir["coeff"])
+            doc.set_tokens("WEIRS", index, tokens, comment)
+    for index, t, comment in list(doc.rows("XSECTIONS")):
+        if t[0] in state["weirs"] and len(t) >= 4:
+            weir = state["weirs"][t[0]]
+            tokens = list(t)
+            tokens[1] = "RECT_OPEN"
+            tokens[2] = "{:.4f}".format(weir["height"])
+            tokens[3] = "{:.4f}".format(weir["width"])
+            doc.set_tokens("XSECTIONS", index, tokens, comment)
+        elif t[0] in state["orifices"] and len(t) >= 3:
+            tokens = list(t)
+            tokens[2] = "{:.6f}".format(state["orifices"][t[0]])
+            doc.set_tokens("XSECTIONS", index, tokens, comment)
+    curves = storage_curves(doc)
+    for storage, points in state["storages"].items():
+        if storage not in curves:
+            continue
+        name = curves[storage][0]
+        rows = [(i, t, c) for i, t, c in doc.rows("CURVES") if t and t[0] == name]
+        for (index, t, comment), (depth, area) in zip(rows, points):
+            tokens = list(t)
+            tokens[-2], tokens[-1] = "{:.3f}".format(depth), "{:.3f}".format(area)
+            doc.set_tokens("CURVES", index, tokens, comment)
+    if storm is not None:
+        storm.apply(doc)
+    return doc
+
+
+def _pump_settings(settings, pump):
+    settings = copy.copy(settings or OptimizerSettings())
+    settings.optimize_conduits = False
+    settings.optimize_pumps = True
+    settings.pump_ids = (pump,)
+    return settings
+
+
+def curve_volume(points, depth):
+    return sv.tabular_volume(list(points), depth)
+
+
+def _scaled(points, factor):
+    return [(float(d), round(float(a) * factor, 3)) for d, a in points]
+
+
+# ------------------------------------------------------------- coordinator --
+
+class Coordinator:
+    """Size the selected structures together (see the module docstring).
+
+    base_inp: INP of the network with the Chicago design storm.
+    chicago: Storm; rectangular: [Storm] (one per duration).
+    params: {"weirs": {weir: {"q_att_lps", "max_head_m", "kind", "cd",
+    "q_design_lps", "q_down_max_lps", "width_m"}}, "count_overflow": bool,
+    "limit_storage_to_crest": bool, "max_passes": int, "storage_roles": {}}
+    run_solver(inp, rpt, out) runs SWMM; progress(text) may raise
+    InterruptedError to cancel; log(text) records a line.
+    """
+
+    def __init__(self, base_inp, workdir, chicago, rectangular, params, run_solver,
+                 settings=None, progress=None, log=None, include=None):
+        self.base = InpDocument.read(base_inp) if isinstance(base_inp, str) else base_inp
+        self.workdir = str(workdir)
+        self.chicago = chicago
+        self.rectangular = sorted(rectangular or [], key=lambda s: s.duration_min)
+        self.params = dict(params or {})
+        self.run_solver = run_solver
+        self.settings = settings or OptimizerSettings()
+        self.progress = progress or (lambda text: None)
+        self.log = log or (lambda text: None)
+        self.structures = find_structures(self.base, self.params.get("storage_roles"), include)
+        self.state = initial_state(self.base)
+        self.links = link_ends(self.base)
+        self.nodes = node_table(self.base)
+        self.simulations = 0
+        self.passes = []
+        self.details = {}
+        os.makedirs(self.workdir, exist_ok=True)
+        if any(s["kind"] == "storage" for s in self.structures) and not self.rectangular:
+            raise ValueError("Storages are sized with rectangular storms: give at least one duration.")
+
+    # ----------------------------------------------------------- running --
+    def simulate(self, doc, folder, name="modello_swmm"):
+        os.makedirs(folder, exist_ok=True)
+        inp = os.path.join(folder, name + ".inp")
+        rpt, out = inp[:-4] + ".rpt", inp[:-4] + ".out"
+        doc.write(inp)
+        self.run_solver(inp, rpt, out)
+        self.simulations += 1
+        return inp, rpt, out
+
+    def _folder(self, *parts):
+        return os.path.join(self.workdir, *[str(p) for p in parts])
+
+    # ------------------------------------------------------------ weirs --
+    def weir_context(self, weir_id):
+        """Downstream conduit, node and downstream storage of a weir."""
+        start = self.links[weir_id][0]
+        others = [(link, a, b) for link, (a, b, section) in self.links.items()
+                  if section != "WEIRS"]
+        down = ws.downstream_link({"link_id": weir_id, "from_node": start}, others)
+        if down is None or self.links[down][2] != "CONDUITS":
+            raise ValueError("Weir {}: node {} needs a downstream conduit (the pipe that carries Qatt on)."
+                             .format(weir_id, start))
+        conduit = next(t for _i, t, _c in self.base.rows("CONDUITS") if t[0] == down)
+        xs = next(t for _i, t, _c in self.base.rows("XSECTIONS") if t[0] == down)
+        a, b = self.nodes[conduit[1]], self.nodes[conduit[2]]
+        length = max(_float(conduit[3], 1.0), 1e-6)
+        drop = a["invert"] + _float(conduit[5], 0.0) - b["invert"] - _float(conduit[6], 0.0)
+        pipe = {"shape": xs[1].upper(), "geom1": _float(xs[2], 0.3), "geom2": _float(xs[3], 0.0) if len(xs) > 3 else 0.0,
+                "slope": max(drop / length, ws.MIN_SLOPE), "n": _float(conduit[4], 0.013), "id": down,
+                "length": length}
+        incoming = [_float(t[2], 0.0) for _i, t, _c in self.base.rows("XSECTIONS")
+                    if t[0] in self.links and self.links[t[0]][1] == start and self.links[t[0]][2] == "CONDUITS"]
+        storage = None
+        curves = storage_curves(self.base)
+        if conduit[2] in curves:
+            storage = {"node_id": conduit[2], "invert": self.nodes[conduit[2]]["invert"],
+                       "max_depth": max(d for d, _a in curves[conduit[2]][1])}
+        return {"node": start, "down": down, "pipe": pipe, "invert": self.nodes[start]["invert"],
+                "node_depth": self.nodes[start]["depth"], "incoming": max(incoming, default=pipe["geom1"]),
+                "storage": storage}
+
+    def size_weir(self, item, pass_no):
+        weir_id = item["id"]
+        p = dict(ws_defaults(), **(self.params.get("weirs", {}).get(weir_id) or {}))
+        if not p.get("q_att_lps") or p["q_att_lps"] <= 0:
+            raise ValueError("Weir {}: enter the activation flow Qatt.".format(weir_id))
+        ctx = self.weir_context(weir_id)
+        folder = self._folder("pass_{}".format(pass_no), item["key"].replace(":", "_"))
+        weir = self.state["weirs"][weir_id]
+        q_att = float(p["q_att_lps"])
+
+        def run(label, crest, length, target):
+            trial = copy.deepcopy(self.state)
+            trial["weirs"][weir_id] = self._weir_values(ctx, crest, length, target, weir)
+            _inp, _rpt, out = self.simulate(compose(self.base, trial, self.chicago, self.settings),
+                                            os.path.join(folder, label))
+            return ws.simulated(out, ctx["node"], weir_id, ctx["down"], crest)
+
+        q_design = float(p.get("q_design_lps") or 0.0)
+        if q_design <= 0:
+            self.progress("Pass {} · weir {}: design inflow".format(pass_no, weir_id))
+            q_design = run("inflow", ws.normal_depth(ctx["pipe"], q_att / 1000.0), 50.0, None)["max_inflow_lps"]
+        target = ws.design(ctx["pipe"], q_att, q_design, float(p["max_head_m"]), p["kind"], p.get("cd"),
+                           float(p.get("width_m") or 0.0) or ctx["incoming"], p.get("q_down_max_lps") or None,
+                           ctx["node_depth"])
+        record = self.details.setdefault(item["key"], {"rounds": []})
+        if pass_no == 1 or not record.get("sized") or not record.get("converged"):
+            crest, length = target["crest_m"], target["length_m"]
+        else:
+            # Later passes start from the size found before: only the effect
+            # of the structures around it is left to correct.
+            crest, length = weir["offset"], weir["width"]
+        history, final, rounds = [], None, []
+        backwater = False
+        for round_no in range(1, ws.MAX_ROUNDS + 1):
+            self.progress("Pass {} · weir {} round {}: crest {:.3f} m, length {:.2f} m".format(
+                pass_no, weir_id, round_no, crest, length))
+            result = run("round_{}".format(round_no), crest, length, target)
+            history.append((crest, result["activation_lps"]))
+            flow_ok, head_ok = ws.check(result, target, q_att)
+            rounds.append({"pass": pass_no, "round": round_no, "crest_m": crest, "length_m": length,
+                           "activation_lps": result["activation_lps"], "max_head_m": result["max_head_m"],
+                           "max_backflow_lps": result["max_backflow_lps"], "spilled_m3": result["spilled_m3"],
+                           "flow_ok": flow_ok, "head_ok": head_ok})
+            final = result
+            if flow_ok and head_ok:
+                break
+            new_crest, new_length = ws.corrected(ctx["pipe"], {"crest_m": crest, "length_m": length},
+                                                 result, target, history)
+            # The uniform-flow crest is only corrected for local effects. A
+            # crest that would have to rise by more than the design head is
+            # chasing backwater from downstream (a storage or a pump station
+            # too small to take the flow passed on): keep the design crest and
+            # let the structures downstream be sized first.
+            if ws.backwater_held(new_crest, target):
+                crest, length = target["crest_m"], new_length
+                backwater = True
+                self.log("Pass {} - weir {}: the activation is held down by backwater from downstream; "
+                         "the design crest is kept until the structures downstream are sized.".format(
+                             pass_no, weir_id))
+                break
+            new_crest = max(new_crest, 0.5 * target["crest_m"])
+            if abs(new_crest - crest) < 1e-4 and abs(new_length - length) < 1e-3:
+                break
+            crest, length = new_crest, new_length
+        self.state["weirs"][weir_id] = self._weir_values(ctx, crest, length, target, weir)
+        converged = bool(rounds and rounds[-1]["flow_ok"] and rounds[-1]["head_ok"])
+        record.update(sized=True, design=target, converged=converged, node=ctx["node"], backwater=backwater,
+                      crest_elevation=ctx["invert"] + crest, downstream=ctx["down"],
+                      activation_lps=final["activation_lps"] if final else None,
+                      max_head_m=final["max_head_m"] if final else None)
+        record["rounds"].extend(rounds)
+        self.log("Pass {} - weir {}: crest {:.3f} m (elevation {:.2f} m), length {:.2f} m, activation {} "
+                 "(Qatt {:.1f} L/s), head {:.3f} m (design {:.3f}){}.".format(
+                     pass_no, weir_id, crest, ctx["invert"] + crest, length,
+                     "never" if not final or final["activation_lps"] is None else "{:.1f} L/s".format(
+                         final["activation_lps"]),
+                     q_att, final["max_head_m"] if final else 0.0, target["head_m"],
+                     "" if converged else " - NOT converged"))
+        shutil.rmtree(folder, ignore_errors=True)
+
+    @staticmethod
+    def _weir_values(ctx, crest, length, target, old):
+        head = target["head_m"] if target else 0.3
+        return {"type": target["swmm_type"] if target else old["type"],
+                "coeff": target["coeff"] if target else old["coeff"],
+                "offset": crest, "width": length,
+                "height": max(ctx["node_depth"] - crest, 1.5 * head)}
+
+    # --------------------------------------------------------- orifices --
+    def size_orifice(self, item, pass_no):
+        """Standalone flow-limited orifice, Chicago storm."""
+        from .flow_direction import peak_forward_flows
+
+        orifice, qlim = item["id"], item["qmax_lps"]
+        folder = self._folder("pass_{}".format(pass_no), item["key"].replace(":", "_"))
+        peak = None
+        for round_no in range(1, ORIFICE_ROUNDS + 1):
+            self.progress("Pass {} · orifice {} round {}".format(pass_no, orifice, round_no))
+            _inp, _rpt, out = self.simulate(compose(self.base, self.state, self.chicago, self.settings),
+                                            os.path.join(folder, "round_{}".format(round_no)))
+            peak = peak_forward_flows(out).get(orifice.casefold(), 0.0)
+            if peak <= 0 or abs(peak - qlim) / qlim <= sv.ORIFICE_TOLERANCE:
+                break
+            self.state["orifices"][orifice] = _next_diameter(self.state["orifices"][orifice], qlim, peak)
+        self.details[item["key"]] = {"diameter_m": self.state["orifices"][orifice], "peak_lps": peak,
+                                     "qmax_lps": qlim}
+        self.log("Pass {} - orifice {}: Ø {:.3f} m, peak {:.1f} L/s (Qlim {:g}).".format(
+            pass_no, orifice, self.state["orifices"][orifice], peak or 0.0, qlim))
+        shutil.rmtree(folder, ignore_errors=True)
+
+    # --------------------------------------------------------- storages --
+    def crest_limit(self, storage):
+        """(useful depth [m], weir) when a weir upstream of the storage has its
+        crest below the top of the storage, else (None, None)."""
+        if not self.params.get("limit_storage_to_crest", True):
+            return None, None
+        upstream = upstream_nodes(self.links, storage)
+        invert = self.nodes[storage]["invert"]
+        best = (None, None)
+        for weir_id, values in self.state["weirs"].items():
+            start, end, _section = self.links[weir_id]
+            if start not in upstream or end in upstream or end == storage:
+                continue
+            depth = self.nodes[start]["invert"] + values["offset"] - invert
+            if best[0] is None or depth < best[0]:
+                best = (depth, weir_id)
+        top = max(d for d, _a in self.state["storages"][storage])
+        if best[0] is None or best[0] >= top - 1e-3:
+            return None, None
+        if best[0] <= 0.05:
+            self.log("Warning: the crest of weir {} is at or below the invert of storage {}: "
+                     "the storage cannot be kept below it.".format(best[1], storage))
+            return None, None
+        return best
+
+    def run_durations(self, folder, label):
+        from .flow_direction import peak_forward_flows
+
+        runs = []
+        for storm in self.rectangular:
+            self.progress("{} · {}".format(label, storm.label))
+            inp, rpt, out = self.simulate(compose(self.base, self.state, storm, self.settings),
+                                          os.path.join(folder, "D{}".format(storm.duration_min)))
+            runs.append({"duration_min": storm.duration_min, "inp": inp, "rpt": rpt, "out": out,
+                         "peaks": peak_forward_flows(out), "storages": sv.storage_maxima(inp, out)})
+        return runs
+
+    def size_storage(self, item, pass_no):
+        storage = item["id"]
+        limits = item["limits"]
+        count_overflow = bool(self.params.get("count_overflow", False))
+        folder = self._folder("pass_{}".format(pass_no), item["key"].replace(":", "_"))
+        depth_limit, weir = self.crest_limit(storage)
+        curve = self.state["storages"][storage]
+        top = max(d for d, _a in curve)
+        useful = depth_limit if depth_limit is not None else top
+        if depth_limit is not None:
+            self.log("Pass {} - storage {}: useful depth limited to {:.2f} m of {:.2f} m, below the crest of "
+                     "weir {} upstream.".format(pass_no, storage, depth_limit, top, weir))
+        history, record, runs, orifice_rounds = [], None, [], []
+        rounds = STORAGE_ROUNDS
+        for storage_round in range(1, rounds + 1):
+            # One single orifice for every duration: sized on the duration
+            # with the largest discharge (highest level in the storage).
+            for orifice_round in range(1, sv.MAX_SIZING_ROUNDS + 1):
+                runs = self.run_durations(
+                    os.path.join(folder, "s{}_o{}".format(storage_round, orifice_round)),
+                    "Pass {} · storage {} round {}".format(pass_no, storage, storage_round))
+                if not limits:
+                    break
+                governing = sv.governing_runs(runs, limits)
+                off = {o: (run, peak) for o, (run, peak) in governing.items()
+                       if peak > 0 and abs(peak - limits[o]) / limits[o] > sv.ORIFICE_TOLERANCE}
+                orifice_rounds.append({o: {"diameter_m": self.state["orifices"][o], "peak_lps": peak,
+                                           "governing_duration_min": run["duration_min"]}
+                                       for o, (run, peak) in governing.items()})
+                if not off or orifice_round == sv.MAX_SIZING_ROUNDS:
+                    break
+                for o, (run, peak) in off.items():
+                    self._size_on_storm(o, limits[o], run["duration_min"], peak,
+                                        os.path.join(folder, "orifice_{}".format(o)))
+            required, governing = sv.required_volume(runs, storage, count_overflow)
+            if required is None:
+                break
+            values = governing["storages"][storage]
+            capacity = curve_volume(self.state["storages"][storage], useful)
+            lost = max(sv.lost_volume(r["storages"].get(storage) or {}, count_overflow) for r in runs)
+            flooding = max((r["storages"].get(storage) or {}).get("flooding_m3", 0.0) for r in runs)
+            max_level = max((r["storages"].get(storage) or {}).get("max_depth_m", 0.0) for r in runs)
+            history.append((capacity, required))
+            ok = sv.storage_converged(capacity, required, lost)
+            if depth_limit is not None:
+                # Above the useful depth the storage does not flood, it fills
+                # towards the weir: the volume must also not be exceeded.
+                ok = ok and required <= 1.005 * capacity
+            record = {"volume_m3": capacity, "full_volume_m3": curve_volume(self.state["storages"][storage], top),
+                      "required_m3": required, "flooding_m3": flooding, "max_depth_m": max_level,
+                      "useful_depth_m": useful, "limited_by_weir": weir,
+                      "critical_duration_min": governing["duration_min"], "converged": ok,
+                      "max_volume_m3": values["max_volume_m3"],
+                      "rounds": [{"volume_m3": v, "required_m3": r} for v, r in history],
+                      "orifices": {o: {"diameter_m": self.state["orifices"][o], "qmax_lps": q}
+                                   for o, q in limits.items()},
+                      "orifice_rounds": orifice_rounds}
+            self.log("Pass {} - storage {} round {}: volume {:.1f} m³ (to {:.2f} m), required {:.1f} m³ at D {}{}."
+                     .format(pass_no, storage, storage_round, capacity, useful, required,
+                             sv.hours_label(governing["duration_min"]), " - converged" if ok else ""))
+            if ok or storage_round == rounds:
+                break
+            target = next_volume(history)
+            self.state["storages"][storage] = _scaled(self.state["storages"][storage], target / capacity)
+        if record is not None:
+            if limits and orifice_rounds:
+                last = orifice_rounds[-1]
+                for o in limits:
+                    record["orifices"][o].update(peak_lps=last[o]["peak_lps"],
+                                                 governing_duration_min=last[o]["governing_duration_min"])
+            record["curve"] = [list(p) for p in self.state["storages"][storage]]
+            self.details[item["key"]] = record
+        shutil.rmtree(folder, ignore_errors=True)
+
+    def _size_on_storm(self, orifice, qlim, duration, peak, folder):
+        """Resize one orifice on its governing rectangular storm."""
+        from .flow_direction import peak_forward_flows
+
+        storm = next(s for s in self.rectangular if s.duration_min == duration)
+        for round_no in range(1, ORIFICE_ROUNDS + 1):
+            self.state["orifices"][orifice] = _next_diameter(self.state["orifices"][orifice], qlim, peak)
+            _inp, _rpt, out = self.simulate(compose(self.base, self.state, storm, self.settings),
+                                            os.path.join(folder, str(round_no)))
+            peak = peak_forward_flows(out).get(orifice.casefold(), 0.0)
+            if peak <= 0 or abs(peak - qlim) / qlim <= sv.ORIFICE_TOLERANCE:
+                return
+
+    # ------------------------------------------------------------ pumps --
+    def size_pump(self, item, pass_no):
+        pump = item["id"]
+        folder = self._folder("pass_{}".format(pass_no), item["key"].replace(":", "_"))
+        self.progress("Pass {} · pump station {}".format(pass_no, pump))
+        base = compose(self.base, self.state, self.chicago, self.settings, skip_pump=pump)
+        inp, rpt, _out = self.simulate(base, os.path.join(folder, "base"))
+        settings = _pump_settings(self.settings, pump)
+        minimum, weirs = self.passed_on_flow(item)
+        if minimum > 0 and self.params.get("pump_takes_weir_flow", True):
+            settings.pump_min_flow = {pump: minimum}
+            self.log("Pass {} - pump station {}: pumps at least the {:.1f} L/s passed on by weir(s) {}.".format(
+                pass_no, pump, minimum, ", ".join(weirs)))
+        progress = self.progress
+
+        def step(run, action, metrics):
+            progress("Pass {} · pump station {} · run {}: {}".format(pass_no, pump, run, action))
+
+        try:
+            result = optimize(inp, rpt, os.path.join(folder, "trials"), settings, self._counted_solver, step)
+        except ValueError as error:
+            # E.g. an unstable run while the structures upstream are still far
+            # from their size: keep the station and try again next pass.
+            self.log("Pass {} - pump station {} not sized in this pass: {}".format(pass_no, pump, error))
+            self.details.setdefault(item["key"], {})["error"] = str(error)
+            shutil.rmtree(folder, ignore_errors=True)
+            return
+        design = {k: v for k, v in result.design.items() if k == pump or k.startswith(pump + "#")}
+        self.state["pumps"][pump] = design
+        info = result.pumps.get(pump, {})
+        self.details[item["key"]] = dict(info, feasible=result.feasible, trials=result.simulations)
+        if info:
+            self.log("Pass {} - pump station {}: {} duty pump(s) of {:.1f}, total x{:.2f}, start-ups {}/h{}.".format(
+                pass_no, pump, info.get("duty_pumps", 1), info.get("flow_per_pump") or 0.0,
+                info.get("factor") or 1.0, info.get("starts_per_hour"),
+                "" if info.get("starts_ok") in (None, True) else " - LIMIT EXCEEDED"))
+        shutil.rmtree(folder, ignore_errors=True)
+
+    def passed_on_flow(self, item):
+        """(flow [L/s], weirs): the design flow that the sized overflow weirs
+        upstream of a pump station pass on downstream.  The station must pump
+        at least that much, or its wet well backs water up to the weir crest
+        and the weir spills before Qatt.  Only the last weir on each path
+        counts (a weir further up is already included in it)."""
+        reach = {}
+        for weir_id in self.state["weirs"]:
+            detail = self.details.get("weir:" + weir_id) or {}
+            design = detail.get("design")
+            if not design:
+                continue
+            node = self.links[weir_id][0]
+            below = downstream_nodes(self.links, node)
+            if item["node"] in below:
+                reach[weir_id] = (node, below, float(design.get("q_down_design_lps") or 0.0))
+        last = [w for w, (_node, _below, _q) in reach.items()
+                if not any(other != w and reach[other][0] in reach[w][1] for other in reach)]
+        return sum(reach[w][2] for w in last), sorted(last)
+
+    def _counted_solver(self, inp, rpt, out):
+        self.run_solver(inp, rpt, out)
+        self.simulations += 1
+
+    # ------------------------------------------------------------ passes --
+    def snapshot(self):
+        return copy.deepcopy(self.state)
+
+    def changes(self, before):
+        """Structures whose size changed beyond the tolerances since ``before``."""
+        changed = []
+        for item in self.structures:
+            key, sid = item["key"], item["id"]
+            if item["kind"] == "weir":
+                old, new = before["weirs"][sid], self.state["weirs"][sid]
+                if abs(old["offset"] - new["offset"]) > CREST_TOLERANCE_M or \
+                        abs(old["width"] - new["width"]) > LENGTH_TOLERANCE * max(old["width"], 1e-6):
+                    changed.append(key)
+            elif item["kind"] == "orifice":
+                if _relative(before["orifices"][sid], self.state["orifices"][sid]) > DIAMETER_TOLERANCE:
+                    changed.append(key)
+            elif item["kind"] == "storage":
+                old = curve_volume(before["storages"][sid], max(d for d, _a in before["storages"][sid]))
+                new = curve_volume(self.state["storages"][sid], max(d for d, _a in self.state["storages"][sid]))
+                if _relative(old, new) > VOLUME_TOLERANCE or any(
+                        _relative(before["orifices"][o], self.state["orifices"][o]) > DIAMETER_TOLERANCE
+                        for o in item["outlets"]):
+                    changed.append(key)
+            elif item["kind"] == "pump":
+                if _pump_design(before["pumps"].get(sid), sid) != _pump_design(self.state["pumps"].get(sid), sid):
+                    changed.append(key)
+        return changed
+
+    def summary(self):
+        """{key: short values} of every structure in the current state."""
+        values = {}
+        for item in self.structures:
+            sid = item["id"]
+            if item["kind"] == "weir":
+                w = self.state["weirs"][sid]
+                values[item["key"]] = {"crest_m": w["offset"], "length_m": w["width"],
+                                       "crest_elevation": self.nodes[item["node"]]["invert"] + w["offset"]}
+            elif item["kind"] == "orifice":
+                values[item["key"]] = {"diameter_m": self.state["orifices"][sid]}
+            elif item["kind"] == "storage":
+                curve = self.state["storages"][sid]
+                values[item["key"]] = {"volume_m3": curve_volume(curve, max(d for d, _a in curve)),
+                                       "orifices": {o: self.state["orifices"][o] for o in item["outlets"]}}
+                detail = self.details.get(item["key"]) or {}
+                if detail.get("useful_depth_m") is not None:
+                    values[item["key"]]["useful_volume_m3"] = detail["volume_m3"]
+                    values[item["key"]]["useful_depth_m"] = detail["useful_depth_m"]
+            elif item["kind"] == "pump":
+                d = self.details.get(item["key"]) or {}
+                values[item["key"]] = {"factor": d.get("factor", 1.0), "duty_pumps": d.get("duty_pumps", 1),
+                                       "flow_per_pump": d.get("flow_per_pump"),
+                                       "starts_per_hour": d.get("starts_per_hour")}
+        return values
+
+    def run(self):
+        if not self.structures:
+            raise ValueError("There is no weir, storage, flow-limited orifice or pump station to size.")
+        self.log("Coordinated sizing, upstream to downstream: " + ", ".join(
+            "{} ({})".format(s["key"], "Chicago" if s["rain"] == CHICAGO else "rectangular storms")
+            for s in self.structures))
+        max_passes = max(1, int(self.params.get("max_passes") or MAX_PASSES))
+        sizers = {"weir": self.size_weir, "orifice": self.size_orifice,
+                  "storage": self.size_storage, "pump": self.size_pump}
+        converged = False
+        for pass_no in range(1, max_passes + 1):
+            before = self.snapshot()
+            start = self.simulations
+            for item in self.structures:
+                sizers[item["kind"]](item, pass_no)
+            changed = self.changes(before)
+            self.passes.append({"pass": pass_no, "changed": changed, "values": self.summary(),
+                                "simulations": self.simulations - start})
+            self.log("Pass {} complete: {} simulations, {}.".format(
+                pass_no, self.simulations - start,
+                "changed: " + ", ".join(changed) if changed else "no structure changed"))
+            # One structure alone cannot be disturbed by another one: a
+            # single pass is enough. Otherwise a pass with no change confirms
+            # that the sizes are consistent with each other.
+            if not changed or (pass_no == 1 and len(self.structures) == 1):
+                converged = True
+                break
+        self.converged = converged
+        return self.verify()
+
+    # ------------------------------------------------------ verification --
+    def verify(self):
+        """Run the Chicago storm and every rectangular storm with the final
+        sizes; return the result record (JSON-serialisable)."""
+        from .flow_direction import peak_forward_flows
+
+        final = self._folder("final")
+        shutil.rmtree(final, ignore_errors=True)
+        self.progress("Final verification · {}".format(self.chicago.label))
+        chicago_doc = compose(self.base, self.state, self.chicago, self.settings)
+        inp, rpt, out = self.simulate(chicago_doc, os.path.join(final, "chicago"))
+        metrics = hydraulic_metrics(rpt, self.settings, {t[0] for _i, t, _c in self.base.rows("CONDUITS")})
+        peaks = peak_forward_flows(out)
+        checks, warnings = {}, []
+        for item in self.structures:
+            key, sid = item["key"], item["id"]
+            if item["kind"] == "weir":
+                w = self.state["weirs"][sid]
+                down = (self.details.get(key) or {}).get("downstream")
+                q_att = float((self.params.get("weirs", {}).get(sid) or {}).get("q_att_lps") or 0.0)
+                res = ws.simulated(out, item["node"], sid, down, w["offset"]) if down else None
+                if res:
+                    checks[key] = {k: res[k] for k in ("activation_lps", "max_head_m", "max_inflow_lps",
+                                                       "max_down_lps", "max_weir_lps", "spilled_m3",
+                                                       "max_backflow_lps")}
+                    checks[key]["q_att_lps"] = q_att
+                    if res["activation_lps"] is not None and q_att and \
+                            abs(res["activation_lps"] - q_att) > ws.FLOW_TOLERANCE * q_att:
+                        warnings.append("Weir {}: activation {:.1f} L/s instead of Qatt {:.1f} L/s with the "
+                                        "Chicago storm.".format(sid, res["activation_lps"], q_att))
+            elif item["kind"] == "orifice":
+                peak = peaks.get(sid.casefold(), 0.0)
+                checks[key] = {"peak_lps": peak, "qmax_lps": item["qmax_lps"]}
+                if peak > item["qmax_lps"] * (1 + sv.ORIFICE_TOLERANCE):
+                    warnings.append("Orifice {}: {:.1f} L/s above its limit {:g} L/s.".format(
+                        sid, peak, item["qmax_lps"]))
+            elif item["kind"] == "pump":
+                ids = [p for p in self._pump_ids(chicago_doc, sid)]
+                starts = stations.startups_per_hour(rpt, out, ids)
+                checks[key] = {"starts_per_hour": max((starts.get(i, 0) for i in ids), default=0),
+                               "pump_ids": ids}
+                limit = self.settings.max_starts_per_hour
+                if limit and checks[key]["starts_per_hour"] > limit:
+                    warnings.append("Pump station {}: {} start-ups per hour (limit {:g}).".format(
+                        sid, checks[key]["starts_per_hour"], limit))
+        if metrics["flooded_nodes"]:
+            warnings.append("Chicago storm: flooding {:.1f} m³ at {}.".format(
+                metrics["flood_m3"], ", ".join(metrics["flooded_nodes"])))
+        files = {"chicago": {"inp": inp, "rpt": rpt, "out": out}, "rectangular": []}
+        storages = [s for s in self.structures if s["kind"] == "storage"]
+        rect_runs = []
+        if storages:
+            for storm in self.rectangular:
+                self.progress("Final verification · {}".format(storm.label))
+                r_inp, r_rpt, r_out = self.simulate(compose(self.base, self.state, storm, self.settings),
+                                                    os.path.join(final, "D{}".format(storm.duration_min)))
+                maxima = sv.storage_maxima(r_inp, r_out)
+                rect_peaks = peak_forward_flows(r_out)
+                rect_runs.append({"duration_min": storm.duration_min, "depth_mm": storm.depth_mm,
+                                  "storages": maxima, "peaks": {k: v for k, v in rect_peaks.items()}})
+                files["rectangular"].append({"duration_min": storm.duration_min, "inp": r_inp,
+                                             "rpt": r_rpt, "out": r_out})
+        for item in storages:
+            sid, key = item["id"], item["key"]
+            series = [{"duration_min": r["duration_min"], **(r["storages"].get(sid) or {})} for r in rect_runs]
+            critical = max(series, key=lambda v: v.get("max_volume_m3", 0.0)) if series else {}
+            detail = self.details.get(key) or {}
+            invert = self.nodes[sid]["invert"]
+            level = invert + max((v.get("max_depth_m", 0.0) for v in series), default=0.0)
+            checks[key] = {"durations": series, "critical_duration_min": critical.get("duration_min"),
+                           "max_volume_m3": critical.get("max_volume_m3"),
+                           "max_level": level, "flooding_m3": max((v.get("flooding_m3", 0.0) for v in series),
+                                                                  default=0.0),
+                           "orifices": {o: max(r["peaks"].get(o.casefold(), 0.0) for r in rect_runs)
+                                        for o in item["outlets"]}}
+            for o, peak in checks[key]["orifices"].items():
+                if peak > item["limits"][o] * (1 + sv.ORIFICE_TOLERANCE):
+                    warnings.append("Orifice {} at storage {}: {:.1f} L/s above its limit {:g} L/s.".format(
+                        o, sid, peak, item["limits"][o]))
+            if checks[key]["flooding_m3"] > 0.01:
+                warnings.append("Storage {} floods {:.1f} m³.".format(sid, checks[key]["flooding_m3"]))
+            # Consistency with the weirs upstream: the storage level must stay
+            # below their crest, or it pushes water back and spills it.
+            for weir_id, w in self.state["weirs"].items():
+                start, end, _s = self.links[weir_id]
+                if start in upstream_nodes(self.links, sid) and end not in upstream_nodes(self.links, sid) \
+                        and end != sid:
+                    crest = self.nodes[start]["invert"] + w["offset"]
+                    checks[key].setdefault("weirs_upstream", {})[weir_id] = crest
+                    if level > crest + 0.02:
+                        warnings.append(
+                            "Storage {} reaches {:.2f} m, above the crest of weir {} ({:.2f} m): the storage "
+                            "pushes water back to the weir.".format(sid, level, weir_id, crest))
+            if detail and not detail.get("converged", True):
+                warnings.append("Storage {}: volume not converged.".format(sid))
+            durations = [r["duration_min"] for r in rect_runs]
+            if len(durations) > 1 and checks[key]["critical_duration_min"] in (durations[0], durations[-1]):
+                warnings.append("Storage {}: the critical duration is the {} one tested ({}): add {} durations "
+                                "to be sure it is the real maximum.".format(
+                                    sid, "longest" if checks[key]["critical_duration_min"] == durations[-1]
+                                    else "shortest", sv.hours_label(checks[key]["critical_duration_min"]),
+                                    "longer" if checks[key]["critical_duration_min"] == durations[-1]
+                                    else "shorter"))
+        for item in self.structures:
+            detail = self.details.get(item["key"]) or {}
+            if item["kind"] == "weir" and detail and not detail.get("converged", True):
+                warnings.append("Weir {}: crest and length not converged.".format(item["id"]))
+        if not self.converged:
+            warnings.append("The sizes still changed in the last pass ({}): run again or allow more passes."
+                            .format(", ".join(self.passes[-1]["changed"]) if self.passes else ""))
+        return {
+            "pump_stations": self.pump_stations(),
+            "structures": [{k: v for k, v in s.items()} for s in self.structures],
+            "state": _jsonable(self.state), "passes": _jsonable(self.passes),
+            "details": _jsonable(self.details), "checks": _jsonable(checks),
+            "metrics": {k: metrics[k] for k in ("flood_m3", "flooded_nodes", "critical_links", "feasible",
+                                                "continuity_error_pct")},
+            "warnings": warnings, "converged": self.converged, "simulations": self.simulations,
+            "files": files, "chicago": {"duration_min": self.chicago.duration_min},
+            "durations": [s.duration_min for s in self.rectangular],
+        }
+
+    def pump_stations(self):
+        """{pump: how the station is built}: duty pumps and their ids, the
+        factor applied to the flows of each pump's curve, start/stop levels
+        and the wet-well area factor, to write the station back to the plugin."""
+        stations_out = {}
+        for pump, design in self.state["pumps"].items():
+            doc = compose(self.base, self.state, None, self.settings, skip_pump=pump)
+            network = _Network(doc, with_pumps=True, settings=_pump_settings(self.settings, pump))
+            if pump not in network.pumps:
+                continue
+            station = network.station(design, pump)
+            info = network.pumps[pump]
+            if station is None:
+                stations_out[pump] = {"changed": False, "ids": [pump], "scale": 1.0,
+                                      "levels": [[info["startup"], info["shutoff"]]], "area_factor": 1.0,
+                                      "flow_per_pump": info["max_flow"], "wet_well": info["from"]}
+                continue
+            stations_out[pump] = {
+                "changed": True, "ids": network.station_pumps(design, pump), "scale": station["scale"],
+                "levels": [list(pair) for pair in station["levels"]] if station["levels"]
+                else [[info["startup"], info["shutoff"]]],
+                "area_factor": station["a"], "flow_per_pump": station["q_pump"], "wet_well": info["from"],
+                "total_flow": station["q_pump"] * station["n"]}
+        return stations_out
+
+    @staticmethod
+    def _pump_ids(doc, pump):
+        return [t[0] for _i, t, _c in doc.rows("PUMPS")
+                if t and (t[0] == pump or re.fullmatch(re.escape(pump) + r"_\d+", t[0]))]
+
+
+def next_volume(history):
+    """Next storage volume from [(volume, required), ...].
+
+    Like ``storage_verification.next_storage_volume`` (secant towards the
+    fixed point V = required(V)), but safe when the required volume grows
+    almost as fast as the storage: that happens when a storage that is too
+    small overflows towards a weir upstream, so its own required volume
+    underestimates the need.  The volume then grows by at least half each
+    round until one round is too large, and from there the fixed point is
+    bracketed (regula falsi between the last too-small and too-large volumes).
+    """
+    volume, required = history[-1]
+    small = [(v, r - v) for v, r in history if r > v]
+    large = [(v, r - v) for v, r in history if r <= v]
+    if small and large:
+        lo, f_lo = max(small)
+        hi, f_hi = min(large)
+        if lo < hi and f_lo != f_hi:
+            target = lo - f_lo * (hi - lo) / (f_hi - f_lo)
+            margin = 0.05 * (hi - lo)
+            return min(max(target, lo + margin), hi - margin)
+    target = sv.next_storage_volume(history)
+    if required > volume and len(history) >= 2 and history[-2][1] > history[-2][0]:
+        target = max(target, 1.5 * volume)
+    return target
+
+
+def _next_diameter(diameter, qlim, peak):
+    calculated = diameter * (qlim / max(peak, 1e-6)) ** 0.5
+    return max(0.001, min(5.0, max(diameter * 0.5, min(diameter * 2.0, calculated))))
+
+
+def _pump_design(design, pump):
+    """Pump design without the entries that leave the station as entered."""
+    design = dict(design or {})
+    if abs(design.get(pump, 1.0) - 1.0) <= 1e-9:
+        design.pop(pump, None)
+    return {k: round(v, 6) for k, v in design.items()}
+
+
+def _relative(old, new):
+    return abs(new - old) / max(abs(old), 1e-9)
+
+
+def ws_defaults():
+    return {"kind": "frontal", "max_head_m": 0.30, "cd": None, "q_design_lps": 0.0,
+            "q_down_max_lps": 0.0, "width_m": 0.0}
+
+
+def _jsonable(value):
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+# ----------------------------------------------------------------- summary --
+
+def _structure_values(kind, values):
+    if not values:
+        return ""
+    if kind == "weir":
+        return "crest {:.3f} m (el. {:.2f}), L {:.2f} m".format(
+            values["crest_m"], values["crest_elevation"], values["length_m"])
+    if kind == "orifice":
+        return "Ø {:.3f} m".format(values["diameter_m"])
+    if kind == "storage":
+        if values.get("useful_volume_m3") is not None:
+            text = "{:.0f} m³ useful to {:.2f} m (whole depth {:.0f} m³)".format(
+                values["useful_volume_m3"], values["useful_depth_m"], values["volume_m3"])
+        else:
+            text = "{:.0f} m³".format(values["volume_m3"])
+        for orifice, diameter in (values.get("orifices") or {}).items():
+            text += ", {} Ø {:.3f} m".format(orifice, diameter)
+        return text
+    if kind == "pump":
+        return "{} x {:.1f} L/s, {} start-ups/h".format(
+            values.get("duty_pumps", 1), values.get("flow_per_pump") or 0.0, values.get("starts_per_hour"))
+    return ""
+
+
+def _check_text(kind, check):
+    if not check:
+        return ""
+    if kind == "weir":
+        activation = check.get("activation_lps")
+        return "activation {} (Qatt {:.1f}), head {:.3f} m, spilled {:.0f} m³".format(
+            "never" if activation is None else "{:.1f} L/s".format(activation), check.get("q_att_lps") or 0.0,
+            check.get("max_head_m") or 0.0, check.get("spilled_m3") or 0.0)
+    if kind == "orifice":
+        return "peak {:.1f} L/s (Qlim {:g})".format(check["peak_lps"], check["qmax_lps"])
+    if kind == "storage":
+        text = "max {:.0f} m³ at D {}, level {:.2f} m".format(
+            check.get("max_volume_m3") or 0.0,
+            sv.hours_label(check["critical_duration_min"]) if check.get("critical_duration_min") else "-",
+            check.get("max_level") or 0.0)
+        for orifice, peak in (check.get("orifices") or {}).items():
+            text += ", {} {:.1f} L/s".format(orifice, peak)
+        return text
+    if kind == "pump":
+        return "{} start-ups/h".format(check.get("starts_per_hour"))
+    return ""
+
+
+def summary_rows(record):
+    """(headers, rows) of the summary table: one row per structure with its
+    size after every pass and the final check."""
+    passes = record.get("passes") or []
+    headers = ["Structure", "Storms", "Final check"] + ["Pass {}".format(p["pass"]) for p in passes]
+    rows = []
+    for item in record.get("structures") or []:
+        key = item["key"]
+        row = [key.replace(":", " "), "Chicago" if item["rain"] == CHICAGO else "rectangular",
+               _check_text(item["kind"], (record.get("checks") or {}).get(key))]
+        for p in passes:
+            text = _structure_values(item["kind"], (p.get("values") or {}).get(key))
+            row.append(text + (" *" if key in (p.get("changed") or []) else ""))
+        rows.append(row)
+    return headers, rows
+
+
+def write_csv(path, record):
+    import csv
+
+    headers, rows = summary_rows(record)
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle, delimiter=";")
+        writer.writerow(headers)
+        writer.writerows(rows)
+        writer.writerow([])
+        writer.writerow(["* = changed in that pass"])
+        for warning in record.get("warnings") or []:
+            writer.writerow(["Warning", warning])
+    return path

@@ -395,6 +395,12 @@ def corrected(pipe, weir, result, target, history):
             (c1, a1), (c2, a2) = points[-2], points[-1]
             if abs(a2 - a1) > 1e-6:
                 new_crest = c2 + (q_att - a2) * (c2 - c1) / (a2 - a1)
+        # Too early an activation needs a higher crest, too late a lower one:
+        # a secant step the other way (e.g. backwater from downstream makes
+        # the activation flow not monotonic in the crest) is not used.
+        if new_crest is not None and math.isfinite(new_crest) and \
+                (new_crest - crest) * (q_att - activation) < 0:
+            new_crest = None
         if new_crest is None or not math.isfinite(new_crest):
             top = capacity(pipe) * 1000.0
             measured = min(max(activation, 1e-3), top * 0.999)
@@ -409,6 +415,15 @@ def corrected(pipe, weir, result, target, history):
         length = min(max(length, MIN_LENGTH), MAX_LENGTH, 4.0 * weir["length_m"])
         length = max(length, 0.25 * weir["length_m"])
     return crest, length
+
+
+def backwater_held(new_crest, target):
+    """True when a corrected crest would rise more than the design head above
+    the uniform-flow crest.  The crest only corrects local effects: so large a
+    rise means the activation is held down by backwater from downstream (a
+    storage that fills above the crest, or a pump station too small for the
+    flow passed on), which no crest height can cure."""
+    return new_crest > target["crest_m"] + target["head_m"]
 
 
 def downstream_link(weir, links):

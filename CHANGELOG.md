@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- The main outfall is found automatically even when outfalls are drawn: the
+  node that no conduit, weir, orifice or pump leaves becomes the main outfall,
+  so a network with drawn outfalls no longer ends in a dead-end node.
+- Storage verification separates the outflows: discharge through the outlet
+  towards downstream (the only one compared with QMAX_LPS), backflow upstream
+  through the inlet sewers, and water spilled by weirs upstream of the storage
+  past it. Each has its own column in the table, the CSV and the summary.
+- Water spilled upstream of the storage can be counted as volume not held
+  (new option, on by default): it is added to flooding in the required volume
+  and in the automatic sizing.
+- When weirs spill while the storage is not full, the overflow does not depend
+  on the storage volume: the sizing stops, keeps the original volume and warns
+  to enlarge the sewers into the storage or raise the weir crest.
+
 - The SWMM optimizer can also change pump capacity. When a node at or
   upstream of a pump wet well floods, the flows of the pump curve are
   multiplied by the next factor of a catalogue (default 1.25 to 10), before

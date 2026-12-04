@@ -115,7 +115,27 @@ def _storage_layout(inp_path):
     ends = {tokens[0].casefold(): (tokens[1].casefold(), tokens[2].casefold())
             for section in ("CONDUITS", "PUMPS", "ORIFICES", "WEIRS", "OUTLETS")
             for _, tokens, _ in document.rows(section)}
-    return storages, ends
+    weirs = {tokens[0].casefold() for _, tokens, _ in document.rows("WEIRS")}
+    return storages, ends, weirs
+
+
+def upstream_nodes(ends, storage):
+    """Nodes that drain into ``storage`` (casefolded), following links backwards."""
+    upstream, todo = set(), [storage]
+    while todo:
+        node = todo.pop()
+        for start, end in ends.values():
+            if end == node and start != storage and start not in upstream:
+                upstream.add(start)
+                todo.append(start)
+    return upstream
+
+
+def bypass_weirs(ends, weirs, storage):
+    """Weirs that spill water from upstream of ``storage`` past it."""
+    upstream = upstream_nodes(ends, storage)
+    return sorted(link for link in weirs if ends[link][0] in upstream
+                  and ends[link][1] not in upstream | {storage})
 
 
 def storage_maxima(inp_path, out_path):
@@ -128,7 +148,7 @@ def storage_maxima(inp_path, out_path):
     from swmm.toolkit import output, shared_enum
     from .flow_direction import FLOW_TO_LPS
 
-    storages, ends = _storage_layout(inp_path)
+    storages, ends, weirs = _storage_layout(inp_path)
     if not storages:
         return {}
     handle = output.init()
@@ -156,22 +176,44 @@ def storage_maxima(inp_path, out_path):
             volume = [v * length ** 3 for v in series(shared_enum.NodeAttribute.PONDED_VOLUME)]
             depth = [v * length for v in series(shared_enum.NodeAttribute.INVERT_DEPTH)]
             flooding = [v * flow_factor for v in series(shared_enum.NodeAttribute.FLOODING_LOSSES)]
-            outflow = [0.0] * count
             key = name.casefold()
+
+            def link_flows(link):
+                return [v * flow_factor for v in output.get_link_series(
+                    handle, links[link], shared_enum.LinkAttribute.FLOW_RATE, 0, count - 1)]
+
+            # Outlet: flow leaving through the storage's own outlets (orifices,
+            # weirs, pumps, conduits), the only flow the outlet limit applies to.
+            # Backflow: water pushed back upstream through the inlet links.
+            # Reverse inflow: water entering through the outlets from downstream.
+            outlet, backflow, reverse = [0.0] * count, [0.0] * count, [0.0] * count
             for link, (start, end) in ends.items():
                 if key not in (start, end) or link not in links:
                     continue
-                sign = 1 if start == key else -1
-                flows = output.get_link_series(handle, links[link], shared_enum.LinkAttribute.FLOW_RATE, 0, count - 1)
-                for i, value in enumerate(flows):
-                    outflow[i] += max(0.0, sign * value * flow_factor)
+                for i, value in enumerate(link_flows(link)):
+                    if start == key:
+                        outlet[i] += max(0.0, value)
+                        reverse[i] += max(0.0, -value)
+                    else:
+                        backflow[i] += max(0.0, -value)
+            spilled = [0.0] * count
+            bypass = [link for link in bypass_weirs(ends, weirs, key) if link in links]
+            for link in bypass:
+                for i, value in enumerate(link_flows(link)):
+                    spilled[i] += max(0.0, value)
             peak = max(range(count), key=lambda i: volume[i])
             capacity = layout["capacity"]
             results[name] = {
                 "max_volume_m3": volume[peak],
                 "max_depth_m": max(depth),
                 "time_of_max_s": (peak + 1) * step,
-                "max_outflow_lps": max(outflow),
+                "max_outflow_lps": max(a + b for a, b in zip(outlet, backflow)),
+                "outlet_lps": max(outlet),
+                "backflow_lps": max(backflow),
+                "reverse_inflow_lps": max(reverse),
+                "bypass_weirs": bypass,
+                "upstream_overflow_lps": max(spilled),
+                "upstream_overflow_m3": sum(spilled) * step / 1000.0,
                 "flooding_m3": sum(flooding) * step / 1000.0,
                 "capacity_m3": capacity,
                 "filled_pct": 100.0 * volume[peak] / capacity if capacity else None,
@@ -196,16 +238,26 @@ def critical_runs(runs):
 STORAGE_MARGIN = 0.10      # extra volume when the storage is resized
 
 
-def required_volume(runs, storage_id):
-    """(volume [m³], run): the largest stored plus flooded volume of a storage
-    over all durations.  The flooded part is the volume the storage could not
+def lost_volume(values, count_overflow=True):
+    """Volume [m³] the storage did not hold: flooded at the storage plus, when
+    ``count_overflow``, spilled by weirs upstream of it past the storage."""
+    lost = max(0.0, values.get("flooding_m3") or 0.0)
+    if count_overflow:
+        lost += max(0.0, values.get("upstream_overflow_m3") or 0.0)
+    return lost
+
+
+def required_volume(runs, storage_id, count_overflow=True):
+    """(volume [m³], run): the largest stored plus lost volume of a storage
+    over all durations.  The lost part (flooded at the storage, and spilled
+    upstream past it when ``count_overflow``) is volume the storage could not
     hold, so it counts as missing storage."""
     best = (None, None)
     for run in runs:
         values = run.get("storages", {}).get(storage_id)
         if values is None:
             continue
-        volume = values["max_volume_m3"] + max(0.0, values.get("flooding_m3") or 0.0)
+        volume = values["max_volume_m3"] + lost_volume(values, count_overflow)
         if best[0] is None or volume > best[0]:
             best = (volume, run)
     return best
@@ -229,6 +281,12 @@ def storage_converged(volume_m3, required_m3, flooding_m3):
     """True when the storage never floods and is (almost) full at the
     critical duration: it is just the volume to guarantee."""
     return flooding_m3 <= 0.01 and required_m3 >= (1.0 - STORAGE_TOLERANCE) * volume_m3
+
+
+def stuck_overflow(max_stored_m3, capacity_m3, spilled_m3):
+    """True when weirs upstream spill while the storage still has room: the
+    spill is not caused by a lack of storage, so more volume cannot hold it."""
+    return spilled_m3 > 0.01 and max_stored_m3 < (1.0 - STORAGE_TOLERANCE) * capacity_m3
 
 
 def next_storage_volume(history):
@@ -256,7 +314,9 @@ CSV_COLUMNS = (
     ("storage", "Storage"), ("duration_h", "Duration [h]"), ("depth_mm", "Rain depth [mm]"),
     ("intensity_mm_h", "Intensity [mm/h]"), ("max_volume_m3", "Max volume [m3]"),
     ("max_depth_m", "Max depth [m]"), ("filled_pct", "Max filled [%]"),
-    ("time_of_max_s", "Time of max [s]"), ("max_outflow_lps", "Max outflow [L/s]"),
+    ("time_of_max_s", "Time of max [s]"), ("outlet_lps", "Outlet max [L/s]"),
+    ("backflow_lps", "Backflow upstream max [L/s]"), ("reverse_inflow_lps", "Inflow through outlet max [L/s]"),
+    ("upstream_overflow_m3", "Spilled upstream [m3]"),
     ("flooding_m3", "Flooding [m3]"), ("capacity_m3", "Capacity [m3]"), ("critical", "Critical"),
 )
 

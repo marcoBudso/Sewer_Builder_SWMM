@@ -10,14 +10,16 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from .scenarios import read_manifest
-from .storage_verification import MANIFEST, critical_runs, hours, hours_label, required_volume
+from .storage_verification import MANIFEST, critical_runs, hours, hours_label, lost_volume, required_volume, stuck_overflow
 
 # (label, key in the run results, capacity key giving the reference line, unit format)
 METRICS = (
     ("Max stored volume [m³]", "max_volume_m3", "capacity_m3", "{:.1f}"),
     ("Max water depth [m]", "max_depth_m", "storage_depth_m", "{:.2f}"),
     ("Max storage filled [%]", "filled_pct", None, "{:.1f}"),
-    ("Max outflow [L/s]", "max_outflow_lps", None, "{:.1f}"),
+    ("Outlet max discharge [L/s]", "outlet_lps", None, "{:.1f}"),
+    ("Backflow upstream max [L/s]", "backflow_lps", None, "{:.1f}"),
+    ("Spilled upstream past the storage [m³]", "upstream_overflow_m3", None, "{:.1f}"),
     ("Flooding at the storage [m³]", "flooding_m3", None, "{:.1f}"),
 )
 
@@ -281,21 +283,41 @@ class VerificationPanel(QWidget):
                 f"max stored volume <b>{values['max_volume_m3']:.1f} m³</b>, "
                 f"max depth {values['max_depth_m']:.2f} m.")
         capacity = values.get("capacity_m3")
-        required, _run = required_volume(self.runs, storage)
+        count_overflow = self.record.get("count_upstream_overflow", True)
+        required, _run = required_volume(self.runs, storage, count_overflow)
         if capacity:
             text += (f"<br/>Storage volume in the model <b>{capacity:.1f} m³</b> · required volume "
-                     f"<b>{required:.1f} m³</b> (max stored + flooded) · "
+                     f"<b>{required:.1f} m³</b> (max stored + flooded"
+                     f"{' + spilled upstream' if count_overflow else ''}) · "
                      f"{100.0 * required / capacity:.0f} % used. ")
             if required > capacity * 1.0001 or any(
-                    (run["storages"].get(storage) or {}).get("flooding_m3", 0) > 0.01 for run in self.runs):
+                    lost_volume(run["storages"].get(storage) or {}, count_overflow) > 0.01 for run in self.runs):
                 text += "<b style='color:#b52742'>The storage is insufficient.</b>"
             else:
                 text += "The storage is sufficient for every duration tested."
             if not (self.record.get("storage_sizing") or {}).get(storage):
                 text += (" The verification does not change the model: tick the automatic sizing "
                          "or use <i>Size storage to required volume</i> to write it.")
+        outlet = max(((run["storages"].get(storage) or {}).get("outlet_lps") or 0.0) for run in self.runs)
+        backflow = max(((run["storages"].get(storage) or {}).get("backflow_lps") or 0.0) for run in self.runs)
+        spilled = max(((run["storages"].get(storage) or {}).get("upstream_overflow_m3") or 0.0) for run in self.runs)
+        if any("outlet_lps" in (run["storages"].get(storage) or {}) for run in self.runs):
+            text += f"<br/>Outflow: outlets max <b>{outlet:.1f} L/s</b>"
+            if backflow > 0.5:
+                text += f"; backflow up the inlet sewers max {backflow:.1f} L/s"
+            weirs = sorted({w for run in self.runs for w in (run["storages"].get(storage) or {}).get("bypass_weirs") or []})
+            if weirs:
+                text += "; weirs upstream {} spill up to {:.1f} m³ past the storage{}".format(
+                    ", ".join(weirs), spilled, " (counted as volume not held)" if count_overflow else " (not counted)")
+            text += "."
         sizing = (self.record.get("storage_sizing") or {}).get(storage)
-        if sizing:
+        max_stored = max(((run["storages"].get(storage) or {}).get("max_volume_m3") or 0.0) for run in self.runs)
+        if (sizing and sizing.get("overflow_independent")) or (
+                capacity and stuck_overflow(max_stored, capacity, spilled)):
+            text += (" <b style='color:#b52742'>The upstream weirs spill while the storage is not full: "
+                     "more volume cannot hold that water. Enlarge the sewers into the storage or raise the "
+                     "weir crest (or untick the overflow count for a designed overflow).</b>")
+        if sizing and not sizing.get("overflow_independent"):
             text += ("<br/><b style='color:#176399'>Storage volume to guarantee: {:.1f} m³</b> "
                      "(automatic sizing in {} verifications, critical duration {}; the storage "
                      "and the orifice are written into the model as a new revision).").format(
@@ -318,7 +340,8 @@ class VerificationPanel(QWidget):
         if self.table is None:
             return
         headers = ["Duration [h]", "h [mm]", "i [mm/h]", "Max volume [m³]", "Max depth [m]",
-                   "Filled [%]", "Max outflow [L/s]", "Flooding [m³]"]
+                   "Filled [%]", "Outlet max [L/s]", "Backflow up [L/s]", "Spilled upstream [m³]",
+                   "Flooding [m³]"]
         rows = [run for run in self.runs if storage in run.get("storages", {})]
         self.table.clear()
         self.table.setColumnCount(len(headers))
@@ -330,7 +353,10 @@ class VerificationPanel(QWidget):
             cells = [hours(run['duration_min']), f"{run['depth_mm']:.1f}", f"{run['intensity_mm_h']:.1f}",
                      f"{values['max_volume_m3']:.1f}", f"{values['max_depth_m']:.2f}",
                      "" if values.get("filled_pct") is None else f"{values['filled_pct']:.1f}",
-                     f"{values['max_outflow_lps']:.1f}", f"{values['flooding_m3']:.1f}"]
+                     f"{values.get('outlet_lps', values['max_outflow_lps']):.1f}",
+                     "" if values.get("backflow_lps") is None else f"{values['backflow_lps']:.1f}",
+                     "" if values.get("upstream_overflow_m3") is None else f"{values['upstream_overflow_m3']:.1f}",
+                     f"{values['flooding_m3']:.1f}"]
             for c, text in enumerate(cells):
                 item = QTableWidgetItem(text)
                 item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)

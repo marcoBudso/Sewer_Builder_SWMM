@@ -166,3 +166,43 @@ def test_orifice_sizing_ignores_backflow(tmp_path):
     changes = apply_orifice_flow_limits(InpDocument(text), str(rpt), 0.01, peaks={"or1": 81.0})
     assert len(changes) == 1 and changes[0]["simulated_lps"] == 81.0
     assert changes[0]["new_diameter_m"] == pytest.approx(0.2 * (100 / 81) ** 0.5)
+
+
+def test_lost_volume_counts_upstream_spill():
+    values = {"max_volume_m3": 100.0, "flooding_m3": 5.0, "upstream_overflow_m3": 40.0}
+    assert sv.lost_volume(values) == 45.0
+    assert sv.lost_volume(values, count_overflow=False) == 5.0
+    runs = [{"duration_min": 60, "storages": {"S": values}}]
+    assert sv.required_volume(runs, "S")[0] == 145.0
+    assert sv.required_volume(runs, "S", count_overflow=False)[0] == 105.0
+    assert sv.lost_volume({"max_volume_m3": 1.0, "flooding_m3": 0.0}) == 0.0   # old records
+
+
+def test_bypass_weirs_are_upstream_spills_past_the_storage():
+    ends = {"c1": ("a", "b"), "c2": ("b", "s"), "or": ("s", "d"), "c3": ("d", "out"),
+            "w1": ("b", "cso"), "w2": ("d", "cso2"), "w3": ("s", "out"), "w4": ("a", "b")}
+    weirs = {"w1", "w2", "w3", "w4"}
+    assert sv.upstream_nodes(ends, "s") == {"a", "b"}
+    # w1 spills from upstream to an outfall; w2 is downstream; w3 is the storage's own
+    # outlet; w4 stays inside the upstream network.
+    assert sv.bypass_weirs(ends, weirs, "s") == ["w1"]
+
+
+def test_stuck_overflow_stops_the_sizing():
+    assert sv.stuck_overflow(635.0, 1677.0, 1064.0)       # room left, weir spills anyway
+    assert not sv.stuck_overflow(560.0, 560.0, 1100.0)    # storage full: more volume helps
+    assert not sv.stuck_overflow(300.0, 560.0, 0.0)       # no spill
+
+
+def test_automatic_outfall_with_drawn_outfalls():
+    from SWMM_Sewer_Builder.plugin import automatic_outfall_node
+    conduits = [{"from_node": "1", "to_node": "2"}, {"from_node": "2", "to_node": "3"}]
+    weir = [{"from_node": "2", "to_node": "OUT_1"}]
+    drawn = [{"node_id": "OUT_1"}]
+    assert automatic_outfall_node(conduits, [], []) == "3"
+    # A drawn outfall for a weir no longer hides the network end.
+    assert automatic_outfall_node(conduits, weir, drawn) == "3"
+    # Network ending in a drawn outfall through a weir: no automatic outfall needed.
+    assert automatic_outfall_node(conduits, [{"from_node": "3", "to_node": "OUT_1"}], drawn) is None
+    with pytest.raises(ValueError):
+        automatic_outfall_node(conduits + [{"from_node": "2", "to_node": "4"}], [], [])

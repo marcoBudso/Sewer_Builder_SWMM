@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 from .scenarios import new_archive, write_manifest, read_manifest, saved_archives
-from .storage_verification import DEFAULT_DURATIONS as DEFAULT_STORAGE_DURATIONS
+from .storage_verification import DEFAULT_DURATIONS as DEFAULT_STORAGE_DURATIONS, parse_durations
 from .flow_direction import add_flow_arrow, flow_direction, peak_forward_flows, peak_link_flows
 from .rpt_checks import continuity_warning
 from .inp_checks import validate_model_ids
@@ -22,7 +22,7 @@ from qgis.PyQt.QtWidgets import (
     QHeaderView, QSplitter, QScrollArea, QFormLayout, QGridLayout, QTabWidget, QWidget,
     QStackedWidget,
     QListWidget, QListWidgetItem, QDialogButtonBox, QProgressDialog,
-    QApplication, QInputDialog, QMenu
+    QApplication, QInputDialog, QMenu, QFrame
 )
 from qgis.PyQt.QtGui import QColor, QIcon, QDesktopServices
 from qgis.gui import QgsFieldComboBox, QgsMapLayerComboBox, QgsMapToolEmitPoint, QgsRubberBand, QgsVertexMarker
@@ -2758,12 +2758,28 @@ class MergeSwmmInputsDialog(QDialog):
         return self.txt_points_name.text().strip() or "input_swmm_pozzetti.gpkg"
 
 
+PRIMARY_BUTTON_STYLE = (
+    "QPushButton { background: #1765a8; color: white; font-weight: bold; padding: 5px 13px; border-radius: 3px; }"
+    "QPushButton:hover { background: #124f85; }"
+    "QPushButton:focus { border: 1px solid #0b2940; }"
+)
+NOTE_STYLE = "color: #55606b;"
+RAIN_TAG_STYLE = "background: #e8eef5; color: #1e4a73; border-radius: 8px; padding: 1px 8px;"
+RAIN_WARN_STYLE = "background: #fdf0dc; color: #8a5300; border-radius: 8px; padding: 1px 8px;"
+# Sizing collection referenced by a simulation record -> (manifest key, viewer).
+SIZING_LINKS = (("coordinated", "show_coordinated_sizing"), ("weir_sizing", "show_weir_sizing"),
+                ("verification", "show_storage_verification"))
+
+
 class SWMMOptimizationDialog(QDialog):
     """Collect settings for the SWMM network optimiser (optimizer.py)."""
 
-    def __init__(self, default_dir, parent=None):
+    def __init__(self, default_dir, parent=None, mode="conduits"):
         super().__init__(parent)
-        self.setWindowTitle("Automatic SWMM network optimization")
+        # mode "conduits": diameters (and, if ticked, pumps); "pumps": pump
+        # stations only, conduit diameters left as they are.
+        self.mode = mode
+        self.setWindowTitle("Size pump capacity" if mode == "pumps" else "Automatic SWMM network optimization")
         self.resize(720, 760)
         layout = QVBoxLayout(self)
         note = QLabel(
@@ -2874,6 +2890,19 @@ class SWMMOptimizationDialog(QDialog):
         )
         form.addRow(self.chk_load_final_results)
         layout.addLayout(form)
+        if mode == "pumps":
+            note.setText(
+                "Select the simulation report of the network whose pump stations are to be sized (run it "
+                "with the Chicago storm). Conduit diameters are not changed. When a node at or upstream of a "
+                "wet well floods, the pump capacity is raised by the next factor, split into duty pumps and "
+                "checked against the start-ups per hour; then it is reduced to the smallest factor that "
+                "still meets the thresholds.")
+            self.chk_pumps.setChecked(True)
+            self.chk_pumps.hide()
+            self.txt_diameters.setEnabled(False)
+            form.labelForField(self.txt_diameters).hide()
+            self.txt_diameters.hide()
+            self.txt_output.setText(os.path.join(default_dir, "dimensionamento_pompe_swmm"))
 
         warning = QLabel(
             "The optimizer only changes conduit diameters from the catalogue and, if enabled, "
@@ -2919,6 +2948,7 @@ class SWMMOptimizationDialog(QDialog):
         )
         values["max_simulations"] = int(self.spn_max_sims.value())
         values["optimize_pumps"] = self.chk_pumps.isChecked()
+        values["optimize_conduits"] = self.mode != "pumps"
         if values["optimize_pumps"]:
             raw = self.txt_pump_factors.text().replace(";", ",")
             try:
@@ -3046,7 +3076,7 @@ class SewerSWMMBuilderDialog(QDialog):
         tab_input.addWidget(box_workdir)
         tab_input.addStretch(1)
 
-        box_layers = QGroupBox("Network")
+        box_layers = QGroupBox("① Network")
         l_layers = QVBoxLayout(box_layers)
         network_fields = QFormLayout()
         self.cmb_nodi = QComboBox()
@@ -3732,7 +3762,7 @@ class SewerSWMMBuilderDialog(QDialog):
         self.cmb_nodi.currentIndexChanged.connect(self.lbl_outfall_resolved.hide)
         self.cmb_condotte.currentIndexChanged.connect(self.lbl_outfall_resolved.hide)
 
-        box_out = QGroupBox("Simulation")
+        box_out = QGroupBox("② Check the network (one simulation)")
         l_out = QVBoxLayout(box_out)
         form_scenario = QFormLayout()
         stage_row = QHBoxLayout()
@@ -3752,6 +3782,7 @@ class SewerSWMMBuilderDialog(QDialog):
         l_out.addLayout(form_scenario)
         self.lbl_simulation_summary = QLabel()
         self.lbl_simulation_summary.setWordWrap(True)
+        self.lbl_simulation_summary.setStyleSheet(NOTE_STYLE)
         l_out.addWidget(self.lbl_simulation_summary)
 
         box_manual_swmm = QGroupBox('Final manual additions: nodes, outfalls and conduits')
@@ -4387,11 +4418,7 @@ class SewerSWMMBuilderDialog(QDialog):
         simulation_actions = QHBoxLayout()
         self.btn_generate = QPushButton("Run SWMM")
         self.btn_generate.setDefault(True)
-        self.btn_generate.setStyleSheet(
-            "QPushButton { background: #1765a8; color: white; font-weight: bold; padding: 5px 13px; border-radius: 3px; }"
-            "QPushButton:hover { background: #124f85; }"
-            "QPushButton:focus { border: 1px solid #0b2940; }"
-        )
+        self.btn_generate.setStyleSheet(PRIMARY_BUTTON_STYLE)
         self.btn_generate.clicked.connect(self.generate_model)
         simulation_actions.addWidget(self.btn_generate)
         self.btn_storage_check = QPushButton("Run storage verification")
@@ -4408,43 +4435,92 @@ class SewerSWMMBuilderDialog(QDialog):
         self.storage_check_actions.addStretch()
         btn_storage_close = QPushButton("Close")
         self.storage_check_actions.addWidget(btn_storage_close)
-        # The storage verification has its own window, opened from More actions.
+        # The storage verification has its own window, opened from step 3 of tab 4.
         self.storage_check_dialog = QDialog(self)
         self.storage_check_dialog.setWindowTitle("Storage verification")
         self.storage_check_dialog.resize(720, 400)
         QVBoxLayout(self.storage_check_dialog).addWidget(self.box_storage_check)
         btn_storage_close.clicked.connect(self.storage_check_dialog.close)
-        more = QPushButton("More actions")
-        self.run_more_menu = QMenu(more)
+        scenario_more = QPushButton("⋯ Scenario")
+        scenario_more.setToolTip("Duplicate the scenario or write its INP file without running SWMM.")
+        self.run_more_menu = QMenu(scenario_more)
         duplicate = self.run_more_menu.addAction("Duplicate scenario…")
         duplicate.triggered.connect(self._duplicate_scenario)
         self.action_export_inp = self.run_more_menu.addAction("Export INP only…")
         self.action_export_inp.triggered.connect(lambda: self.generate_model(run_simulation=False))
-        storage_check = self.run_more_menu.addAction("Storage verification (several storm durations)…")
-        storage_check.triggered.connect(self.open_storage_verification_dialog)
-        storage_results = self.run_more_menu.addAction("Open storage verification results…")
-        storage_results.triggered.connect(lambda: self.show_storage_verification())
-        weir_sizing = self.run_more_menu.addAction("Size overflow weir from activation flow…")
-        weir_sizing.triggered.connect(self.open_weir_sizing_dialog)
-        weir_results = self.run_more_menu.addAction("Open weir sizing results…")
-        weir_results.triggered.connect(lambda: self.show_weir_sizing())
-        self.run_more_menu.addSeparator()
-        coordinated = self.run_more_menu.addAction("Size all structures together (coordinated)…")
-        coordinated.triggered.connect(self.open_coordinated_sizing_dialog)
-        coordinated_results = self.run_more_menu.addAction("Open coordinated sizing results…")
-        coordinated_results.triggered.connect(lambda: self.show_coordinated_sizing())
-        self.run_more_menu.addSeparator()
-        self.btn_optimize = self.run_more_menu.addAction("Load results and optimize network…")
-        self.btn_optimize.triggered.connect(self.optimize_existing_model)
-        self.run_more_menu.addSeparator()
-        self.chk_load_results = self.run_more_menu.addAction("Load maximum results into QGIS")
-        self.chk_load_results.setCheckable(True)
+        scenario_more.setMenu(self.run_more_menu)
+        self.chk_load_results = QCheckBox("Load maximum results into QGIS")
         self.chk_load_results.setChecked(True)
-        more.setMenu(self.run_more_menu)
-        simulation_actions.addWidget(more)
+        simulation_actions.addWidget(self.chk_load_results)
         simulation_actions.addStretch()
+        simulation_actions.addWidget(scenario_more)
         l_out.addLayout(simulation_actions)
         tab_output.addWidget(box_out)
+
+        # Step 3: sizing. The coordinated sizing is the main action; the
+        # single-element tools stay available to size one structure at a time.
+        box_sizing = QGroupBox("③ Size the structures")
+        l_sizing = QVBoxLayout(box_sizing)
+        coordinated_row = QHBoxLayout()
+        self.btn_coordinated_sizing = QPushButton("Size all structures together…")
+        self.btn_coordinated_sizing.setStyleSheet(PRIMARY_BUTTON_STYLE)
+        self.btn_coordinated_sizing.setToolTip(
+            "Size every weir, storage (with its outlet orifice) and pump station on whole-network SWMM "
+            "runs, from upstream to downstream, repeating until no size changes.")
+        self.btn_coordinated_sizing.clicked.connect(self.open_coordinated_sizing_dialog)
+        coordinated_row.addWidget(self.btn_coordinated_sizing)
+        coordinated_note = QLabel(
+            "Upstream → downstream until nothing changes.\n"
+            "Chicago for weirs and pumps · rectangular durations for storages")
+        coordinated_note.setStyleSheet(NOTE_STYLE)
+        coordinated_row.addWidget(coordinated_note)
+        coordinated_row.addStretch()
+        l_sizing.addLayout(coordinated_row)
+        line = QFrame()
+        line.setFrameShape(QFrame.HLine)
+        line.setStyleSheet("color: #c8d0d8;")
+        l_sizing.addWidget(line)
+        l_sizing.addWidget(QLabel("<b>Or one element at a time</b>"))
+        single = QGridLayout()
+        single.setHorizontalSpacing(10)
+        self.btn_size_conduits = QPushButton("Size conduits from results…")
+        self.btn_size_conduits.setToolTip(
+            "Enlarge the critical conduits of the selected simulation (Results) one catalogue size at a "
+            "time, then reduce them again while the network still meets the limits. Run SWMM with the "
+            "Chicago storm first.")
+        self.btn_size_conduits.clicked.connect(lambda: self.optimize_existing_model("conduits"))
+        self.btn_size_weir = QPushButton("Size weir from activation flow…")
+        self.btn_size_weir.setToolTip(
+            "Crest and length of one overflow weir from the activation flow Qatt, verified and corrected "
+            "with SWMM. Uses the storm of tab 3: choose Chicago there.")
+        self.btn_size_weir.clicked.connect(self.open_weir_sizing_dialog)
+        self.btn_size_pumps = QPushButton("Size pump capacity…")
+        self.btn_size_pumps.setToolTip(
+            "Strengthen the pump stations of the selected simulation (Results), split them into duty "
+            "pumps and check the start-ups per hour. Conduit diameters are not changed. Run SWMM with "
+            "the Chicago storm first.")
+        self.btn_size_pumps.clicked.connect(lambda: self.optimize_existing_model("pumps"))
+        self.btn_size_storage = QPushButton("Size storage and outlet orifice…")
+        self.btn_size_storage.setToolTip(
+            "One SWMM run per rectangular storm duration: required storage volume and the diameter of "
+            "the flow-limited orifice at its outlet.")
+        self.btn_size_storage.clicked.connect(self.open_storage_verification_dialog)
+        self.lbl_rain_conduits = QLabel()
+        self.lbl_rain_weir = QLabel()
+        self.lbl_rain_pumps = QLabel()
+        self.lbl_rain_storage = QLabel()
+        for row, (title, button, tag) in enumerate((
+                ("Conduits", self.btn_size_conduits, self.lbl_rain_conduits),
+                ("Overflow weirs", self.btn_size_weir, self.lbl_rain_weir),
+                ("Pump stations", self.btn_size_pumps, self.lbl_rain_pumps),
+                ("Storages", self.btn_size_storage, self.lbl_rain_storage))):
+            single.addWidget(QLabel(title), row, 0)
+            button.setMinimumWidth(260)
+            single.addWidget(button, row, 1)
+            single.addWidget(tag, row, 2, Qt.AlignLeft)
+        single.setColumnStretch(3, 1)
+        l_sizing.addLayout(single)
+        tab_output.addWidget(box_sizing)
 
         box_results = QGroupBox("Results")
         results = QVBoxLayout(box_results)
@@ -4455,6 +4531,10 @@ class SewerSWMMBuilderDialog(QDialog):
         results.addWidget(self.cmb_simulation_results)
 
         result_actions = QHBoxLayout()
+        self.btn_sizing_report = QPushButton("Open sizing report")
+        self.btn_sizing_report.setToolTip("Summary of the sizing that produced the selected simulation.")
+        self.btn_sizing_report.clicked.connect(self._open_sizing_report)
+        result_actions.addWidget(self.btn_sizing_report)
         self.btn_temporal_map = QPushButton("Open temporal map")
         self.btn_temporal_map.clicked.connect(self.open_temporal_swmm_map)
         result_actions.addWidget(self.btn_temporal_map)
@@ -4478,6 +4558,7 @@ class SewerSWMMBuilderDialog(QDialog):
         self.cmb_main_outfall_mode.currentTextChanged.connect(self._update_simulation_summary)
         self.txt_outfall_fixed_stage.textChanged.connect(self._update_simulation_summary)
         self.cmb_rain_type.currentTextChanged.connect(self._update_simulation_summary)
+        self.txt_storage_durations.textChanged.connect(self._update_rain_tags)
         self.cmb_pervious_runoff.currentTextChanged.connect(self._update_simulation_summary)
         self.spn_duration.valueChanged.connect(self._update_simulation_summary)
         self.spn_post_rain_hours.valueChanged.connect(self._update_simulation_summary)
@@ -4498,9 +4579,10 @@ class SewerSWMMBuilderDialog(QDialog):
         self.txt_outfall_fixed_stage.setVisible(fixed)
         self.txt_simulation_name.setPlaceholderText(self._default_scenario_name())
         self.lbl_simulation_summary.setText(
-            f"{self.cmb_rain_type.currentText()} · {self.spn_duration.value():g} min · "
+            f"Rain from tab 3: {self.cmb_rain_type.currentText()} · {self.spn_duration.value():g} min · "
             f"{self.cmb_pervious_runoff.currentText()} · +{self.spn_post_rain_hours.value():g} h after rainfall"
         )
+        self._update_rain_tags()
 
     def _toggle_run_log(self, visible):
         self.log.setVisible(visible)
@@ -4545,9 +4627,66 @@ class SewerSWMMBuilderDialog(QDialog):
         self._update_result_actions()
 
     def _update_result_actions(self, *_args):
-        available = self.cmb_simulation_results.currentData() is not None or self.temporal_source is not None
+        selected = self.cmb_simulation_results.currentData()
+        available = selected is not None or self.temporal_source is not None
         self.btn_temporal_map.setEnabled(available)
         self.btn_result_folder.setEnabled(available)
+        self.btn_sizing_report.setEnabled(self._sizing_link(selected) is not None)
+        self._update_rain_tags()
+
+    @staticmethod
+    def _sizing_link(selected):
+        """(sizing folder, viewer name) of the sizing that produced a simulation."""
+        if not selected:
+            return None
+        record = selected[1]
+        for key, viewer in SIZING_LINKS:
+            if record.get(key) and Path(record[key]).is_dir():
+                return Path(record[key]), viewer
+        return None
+
+    def _open_sizing_report(self):
+        link = self._sizing_link(self.cmb_simulation_results.currentData())
+        if link is None:
+            QMessageBox.information(
+                self, "Sizing report",
+                "The selected simulation was not produced by a sizing. Select a run of a coordinated "
+                "sizing, a weir sizing or a storage verification in Results.")
+            return
+        folder, viewer = link
+        getattr(self, viewer)(folder)
+
+    def _rain_of_selected_result(self):
+        selected = self.cmb_simulation_results.currentData() if hasattr(self, "cmb_simulation_results") else None
+        if selected:
+            index = (selected[1].get("settings") or {}).get("cmb_rain_type")
+            if isinstance(index, int) and 0 <= index < self.cmb_rain_type.count():
+                return self.cmb_rain_type.itemText(index), "selected run"
+        return self.cmb_rain_type.currentText(), "tab 3"
+
+    def _update_rain_tags(self, *_args):
+        """Show next to each sizing tool the storm it will use, flagged when it is
+        not the storm of the design rule (Chicago; rectangular for storages)."""
+        if not hasattr(self, "lbl_rain_storage"):
+            return
+
+        def tag(label, rain, source):
+            chicago = rain.lower().startswith("chicago")
+            label.setText(rain + ("" if chicago else " · Chicago recommended"))
+            label.setStyleSheet(RAIN_TAG_STYLE if chicago else RAIN_WARN_STYLE)
+            label.setToolTip(f"Storm of the {source}. Networks, weirs and pumps are sized with the Chicago storm.")
+
+        rain, source = self._rain_of_selected_result()
+        tag(self.lbl_rain_conduits, rain, source)
+        tag(self.lbl_rain_pumps, rain, source)
+        tag(self.lbl_rain_weir, self.cmb_rain_type.currentText(), "tab 3")
+        try:
+            count = len(parse_durations(self.txt_storage_durations.text()))
+        except Exception:
+            count = 0
+        self.lbl_rain_storage.setText(f"Rectangular, {count} durations" if count else "Rectangular, several durations")
+        self.lbl_rain_storage.setStyleSheet(RAIN_TAG_STYLE)
+        self.lbl_rain_storage.setToolTip("Durations [h] set in the storage window: " + self.txt_storage_durations.text())
 
     def log_msg(self, msg):
         self.log.append(str(msg))
@@ -9999,9 +10138,10 @@ class SewerSWMMBuilderDialog(QDialog):
         if self.temporal_dock is dock:
             self.temporal_dock = None
 
-    def optimize_existing_model(self):
-        """Run the bounded hydraulic optimiser on an existing INP/RPT pair."""
-        dialog = SWMMOptimizationDialog(self.output_dir_path(), self)
+    def optimize_existing_model(self, mode="conduits"):
+        """Run the bounded hydraulic optimiser on an existing INP/RPT pair
+        (mode "pumps": pump stations only, diameters unchanged)."""
+        dialog = SWMMOptimizationDialog(self.output_dir_path(), self, mode)
         default_rpt = os.path.join(self.output_dir_path(), "modello_swmm.rpt")
         default_inp = os.path.join(self.output_dir_path(), "modello_swmm.inp")
         selected = self.cmb_simulation_results.currentData()
@@ -11069,6 +11209,7 @@ class SewerSWMMBuilderDialog(QDialog):
                     "completed_at": datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"),
                     "revision": str(self.active_revision.resolve()) if self.active_revision else None,
                     "inp": Path(final["inp"]).name, "out": Path(final["out"]).name, "crs": nodi_layer.crs().toWkt(),
+                    "weir_sizing": str(Path(base).resolve()),
                 })
                 archived = folder
                 warning = continuity_warning(str(folder / Path(final["rpt"]).name))

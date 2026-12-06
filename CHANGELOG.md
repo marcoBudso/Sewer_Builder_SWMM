@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Tab 4 reorganized in three steps: ① Network, ② Check the network (one
+  simulation), ③ Size the structures. The "More actions" menu is gone:
+  "Size all structures together…" is the main sizing button, with one row per
+  single-element tool below it (conduits, overflow weirs, pump stations,
+  storages) and a tag with the storm each one uses (flagged when it is not the
+  Chicago storm, rectangular durations for storages). "Size pump capacity…"
+  sizes only the pump stations, leaving conduit diameters unchanged. "Duplicate
+  scenario" and "Export INP only" are in the "⋯ Scenario" menu, "Load maximum
+  results into QGIS" is a visible check box, and the three "Open … results"
+  entries are replaced by "Open sizing report" in Results, enabled when the
+  selected run comes from a sizing.
 - Coordinated sizing of all structures (More actions → "Size all structures
   together (coordinated)…"). Overflow weirs (from Qatt), flow-limited orifices,
   storages with their outlet orifice and pump stations are sized together on

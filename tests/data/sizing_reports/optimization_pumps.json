@@ -1,0 +1,234 @@
+{
+  "schema": 1,
+  "mode": "pumps",
+  "name": "Base Chicago",
+  "completed_at": "2026-12-06_163634.069153",
+  "source_inp": "/data/out/Simulations/2026-12-06_163632__Base-Chicago__a9zgu9b_/modello_swmm.inp",
+  "source_rpt": "/data/out/Simulations/2026-12-06_163632__Base-Chicago__a9zgu9b_/modello_swmm.rpt",
+  "best_inp": "/data/out/opt_pumps/modello_swmm_ottimizzato.inp",
+  "feasible": false,
+  "simulations": 11,
+  "settings": {
+    "max_fill_pct": 80.0,
+    "max_flood_m3": 0.0,
+    "diameters_m": [
+      0.2,
+      0.25,
+      0.3,
+      0.4,
+      0.5,
+      0.6,
+      0.8,
+      1.0,
+      1.2,
+      1.5,
+      2.0,
+      2.5
+    ],
+    "max_continuity_error_pct": 5.0,
+    "max_simulations": 150,
+    "max_grow_stall": 3,
+    "optimize_pumps": true,
+    "pump_factors": [
+      1.25,
+      1.5,
+      1.75,
+      2.0,
+      2.5,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      8.0,
+      10.0
+    ],
+    "max_starts_per_hour": 10.0,
+    "max_duty_pumps": 3,
+    "standby_pump": true,
+    "wet_well_min_level_m": 0.0,
+    "wet_well_max_level_m": 0.0,
+    "optimize_conduits": false,
+    "pump_ids": [],
+    "pump_min_flow": {}
+  },
+  "initial": {
+    "flood_m3": 190.0,
+    "overload_pct": 39.99999999999999,
+    "flooded_nodes": [
+      "N3"
+    ],
+    "critical_links": [
+      "C1",
+      "C2"
+    ],
+    "feasible": false,
+    "continuity_error_pct": -3.594
+  },
+  "final": {
+    "flood_m3": 0,
+    "overload_pct": 39.99999999999999,
+    "flooded_nodes": [],
+    "critical_links": [
+      "C1",
+      "C2"
+    ],
+    "feasible": false,
+    "continuity_error_pct": -0.133
+  },
+  "conduits": [
+    {
+      "id": "C1",
+      "length_m": 80.895,
+      "old_m": 0.6,
+      "new_m": 0.6,
+      "changed": false
+    },
+    {
+      "id": "C2",
+      "length_m": 82.462,
+      "old_m": 0.6,
+      "new_m": 0.6,
+      "changed": false
+    },
+    {
+      "id": "C4",
+      "length_m": 80.623,
+      "old_m": 0.6,
+      "new_m": 0.6,
+      "changed": false
+    }
+  ],
+  "pumps": {
+    "P1": {
+      "factor": 10.0,
+      "max_flow": 15.0,
+      "new_max_flow": 150.0,
+      "duty_pumps": 2,
+      "standby_pumps": 1,
+      "pump_ids": [
+        "P1",
+        "P1_2"
+      ],
+      "flow_per_pump": 75.0,
+      "levels": [
+        [
+          1.425,
+          0.3
+        ],
+        [
+          1.5250000000000001,
+          0.4
+        ]
+      ],
+      "starts_per_hour": 3,
+      "starts_limit": 10.0,
+      "starts_ok": true,
+      "wet_well_area_factor": 1.0,
+      "wet_well_area_m2": 6.0,
+      "useful_volume_m3": 6.75,
+      "changed": true
+    }
+  },
+  "skipped_pumps": [],
+  "trials": [
+    {
+      "run": 1,
+      "action": "Enlarge: pump P1 x1.00->x1.25 (max 15.0->18.8)",
+      "score": 179004000.0,
+      "flood_m3": 179.0,
+      "overload_pct": 39.99999999999999,
+      "accepted": true,
+      "reason": "Improves the best configuration so far"
+    },
+    {
+      "run": 2,
+      "action": "Enlarge: pump P1 x1.25->x1.50 (max 18.8->22.5)",
+      "score": 166004000.0,
+      "flood_m3": 166.0,
+      "overload_pct": 39.99999999999999,
+      "accepted": true,
+      "reason": "Improves the best configuration so far"
+    },
+    {
+      "run": 3,
+      "action": "Enlarge: pump P1 x1.50->x1.75 (max 22.5->26.2)",
+      "score": 152004000.0,
+      "flood_m3": 152.0,
+      "overload_pct": 39.99999999999999,
+      "accepted": true,
+      "reason": "Improves the best configuration so far"
+    },
+    {
+      "run": 4,
+      "action": "Enlarge: pump P1 x1.75->x2.00 (max 26.2->30.0)",
+      "score": 144004000.0,
+      "flood_m3": 144.0,
+      "overload_pct": 39.99999999999999,
+      "accepted": true,
+      "reason": "Improves the best configuration so far"
+    },
+    {
+      "run": 5,
+      "action": "Enlarge: pump P1 x2.00->x2.50 (max 30.0->37.5)",
+      "score": 120004000.0,
+      "flood_m3": 120.0,
+      "overload_pct": 39.99999999999999,
+      "accepted": true,
+      "reason": "Improves the best configuration so far"
+    },
+    {
+      "run": 6,
+      "action": "Enlarge: pump P1 x2.50->x3.00 (max 37.5->45.0)",
+      "score": 99004000.0,
+      "flood_m3": 99.0,
+      "overload_pct": 39.99999999999999,
+      "accepted": true,
+      "reason": "Improves the best configuration so far"
+    },
+    {
+      "run": 7,
+      "action": "Enlarge: pump P1 x3.00->x4.00 (max 45.0->60.0)",
+      "score": 80004000.0,
+      "flood_m3": 80.0,
+      "overload_pct": 39.99999999999999,
+      "accepted": true,
+      "reason": "Improves the best configuration so far"
+    },
+    {
+      "run": 8,
+      "action": "Enlarge: pump P1 x4.00->x5.00 (max 60.0->75.0)",
+      "score": 53004000.0,
+      "flood_m3": 53.0,
+      "overload_pct": 39.99999999999999,
+      "accepted": true,
+      "reason": "Improves the best configuration so far"
+    },
+    {
+      "run": 9,
+      "action": "Enlarge: pump P1 x5.00->x6.00 (max 75.0->90.0)",
+      "score": 33004000.0,
+      "flood_m3": 33.0,
+      "overload_pct": 39.99999999999999,
+      "accepted": true,
+      "reason": "Improves the best configuration so far"
+    },
+    {
+      "run": 10,
+      "action": "Enlarge: pump P1 x6.00->x8.00 (max 90.0->120.0)",
+      "score": 18004000.0,
+      "flood_m3": 18.0,
+      "overload_pct": 39.99999999999999,
+      "accepted": true,
+      "reason": "Improves the best configuration so far"
+    },
+    {
+      "run": 11,
+      "action": "Enlarge: pump P1 x8.00->x10.00 (max 120.0->150.0)",
+      "score": 3999.999999999999,
+      "flood_m3": 0,
+      "overload_pct": 39.99999999999999,
+      "accepted": true,
+      "reason": "Final solution selected"
+    }
+  ]
+}

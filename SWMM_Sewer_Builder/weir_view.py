@@ -26,11 +26,13 @@ def _nice_step(span, ticks=5):
 class WeirHydrograph(QWidget):
     """Inflow, downstream flow and spilled flow over time, with the Qatt line."""
 
-    def __init__(self, series, q_att):
+    def __init__(self, series, q_att, labels=None):
         super().__init__()
         self.setMinimumHeight(320)
         self.series = series or {}
         self.q_att = q_att
+        # Optional texts (e.g. another language): series keys, "flow", "time", "no_series".
+        self.labels = labels or {}
 
     def paintEvent(self, _event):
         painter = QPainter(self)
@@ -38,7 +40,7 @@ class WeirHydrograph(QWidget):
         painter.fillRect(self.rect(), QColor(255, 255, 255))
         times = self.series.get("t_h") or []
         if len(times) < 2:
-            painter.drawText(self.rect(), Qt.AlignCenter, "No simulation series.")
+            painter.drawText(self.rect(), Qt.AlignCenter, self.labels.get("no_series", "No simulation series."))
             return
         # Show the part of the event with flow, plus a margin.
         active = [i for i, v in enumerate(self.series.get("inflow_lps", [])) if v > 0.01 * max(
@@ -72,8 +74,8 @@ class WeirHydrograph(QWidget):
             x = point(t, 0).x()
             painter.drawText(QRectF(x - 30, plot.bottom() + 4, 60, 16), Qt.AlignCenter, f"{t:g}")
             t += t_step
-        painter.drawText(QRectF(plot.left(), self.height() - 20, plot.width(), 18), Qt.AlignCenter, "Time [h]")
-        painter.drawText(QRectF(4, 6, 200, 18), Qt.AlignLeft, "Flow [L/s]")
+        painter.drawText(QRectF(plot.left(), self.height() - 20, plot.width(), 18), Qt.AlignCenter, self.labels.get("time", "Time [h]"))
+        painter.drawText(QRectF(4, 6, 200, 18), Qt.AlignLeft, self.labels.get("flow", "Flow [L/s]"))
         painter.setPen(QPen(QColor(60, 60, 60), 1))
         painter.drawRect(plot)
         for key, _label, color in SERIES:
@@ -86,8 +88,11 @@ class WeirHydrograph(QWidget):
         y = point(0, self.q_att).y()
         painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
         # Legend
-        x = plot.left() + 8
-        for label, color, dashed in [(label, color, False) for _k, label, color in SERIES] + \
+        flow_text = self.labels.get("flow", "Flow [L/s]")
+        metrics = painter.fontMetrics()
+        flow_width = metrics.horizontalAdvance(flow_text) if hasattr(metrics, "horizontalAdvance") else metrics.width(flow_text)
+        x = max(plot.left() + 8, 4 + flow_width + 18)
+        for label, color, dashed in [(self.labels.get(k, label), color, False) for k, label, color in SERIES] + \
                 [(f"Qatt {self.q_att:g} L/s", QColor(200, 40, 60), True)]:
             painter.setPen(QPen(color, 2, Qt.DashLine if dashed else Qt.SolidLine))
             painter.drawLine(QPointF(x, 16), QPointF(x + 20, 16))

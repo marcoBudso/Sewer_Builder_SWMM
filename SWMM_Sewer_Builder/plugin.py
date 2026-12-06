@@ -2768,7 +2768,7 @@ RAIN_TAG_STYLE = "background: #e8eef5; color: #1e4a73; border-radius: 8px; paddi
 RAIN_WARN_STYLE = "background: #fdf0dc; color: #8a5300; border-radius: 8px; padding: 1px 8px;"
 # Sizing collection referenced by a simulation record -> (manifest key, viewer).
 SIZING_LINKS = (("coordinated", "show_coordinated_sizing"), ("weir_sizing", "show_weir_sizing"),
-                ("verification", "show_storage_verification"))
+                ("verification", "show_storage_verification"), ("optimization", "show_optimization"))
 
 
 class SWMMOptimizationDialog(QDialog):
@@ -4535,6 +4535,11 @@ class SewerSWMMBuilderDialog(QDialog):
         self.btn_sizing_report.setToolTip("Summary of the sizing that produced the selected simulation.")
         self.btn_sizing_report.clicked.connect(self._open_sizing_report)
         result_actions.addWidget(self.btn_sizing_report)
+        self.btn_export_report = QPushButton("Export report (PDF)…")
+        self.btn_export_report.setToolTip(
+            "Save the report of the sizing that produced the selected simulation as a PDF, in English or Italian.")
+        self.btn_export_report.clicked.connect(self._export_selected_sizing_report)
+        result_actions.addWidget(self.btn_export_report)
         self.btn_temporal_map = QPushButton("Open temporal map")
         self.btn_temporal_map.clicked.connect(self.open_temporal_swmm_map)
         result_actions.addWidget(self.btn_temporal_map)
@@ -4632,6 +4637,7 @@ class SewerSWMMBuilderDialog(QDialog):
         self.btn_temporal_map.setEnabled(available)
         self.btn_result_folder.setEnabled(available)
         self.btn_sizing_report.setEnabled(self._sizing_link(selected) is not None)
+        self.btn_export_report.setEnabled(self._sizing_link(selected) is not None)
         self._update_rain_tags()
 
     @staticmethod
@@ -4651,10 +4657,101 @@ class SewerSWMMBuilderDialog(QDialog):
             QMessageBox.information(
                 self, "Sizing report",
                 "The selected simulation was not produced by a sizing. Select a run of a coordinated "
-                "sizing, a weir sizing or a storage verification in Results.")
+                "sizing, a weir sizing, a storage verification or a conduit/pump sizing in Results.")
             return
         folder, viewer = link
         getattr(self, viewer)(folder)
+
+    def _export_selected_sizing_report(self):
+        link = self._sizing_link(self.cmb_simulation_results.currentData())
+        if link is None:
+            QMessageBox.information(
+                self, "Sizing report",
+                "The selected simulation was not produced by a sizing. Select a run of a coordinated "
+                "sizing, a weir sizing, a storage verification or a conduit/pump sizing in Results.")
+            return
+        self.export_sizing_report(link[0])
+
+    def _report_button(self, folder, parent=None):
+        button = QPushButton("Export report (PDF)…")
+        button.setToolTip("Save this sizing as a PDF report (method, data, results, iterations and charts), "
+                          "in English or Italian.")
+        button.clicked.connect(lambda: self.export_sizing_report(folder, parent))
+        return button
+
+    def export_sizing_report(self, folder, parent=None):
+        """Ask for language and file, then write the PDF report of the sizing in folder."""
+        from qgis.PyQt.QtCore import QSettings
+        from . import sizing_report as sr
+
+        parent = parent or self
+        try:
+            kind, record = sr.load_record(folder)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(parent, "Sizing report", str(error))
+            return None
+        store = QSettings()
+        lang = store.value("SWMMSewerBuilder/report_language", "en")
+        dialog = QDialog(parent)
+        dialog.setWindowTitle("Export sizing report")
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        language = QComboBox()
+        for code, label in sr.LANGUAGES:
+            language.addItem(label, code)
+        language.setCurrentIndex(max(0, language.findData(lang)))
+        form.addRow("Report language:", language)
+        path_row = QHBoxLayout()
+        path_edit = QLineEdit(str(Path(folder) / sr.default_file_name(kind, record, lang)))
+        path_edit.setMinimumWidth(460)
+        path_row.addWidget(path_edit, 1)
+        browse = QPushButton("Browse…")
+        path_row.addWidget(browse)
+        form.addRow("PDF file:", path_row)
+        open_after = QCheckBox("Open the PDF when it is ready")
+        open_after.setChecked(store.value("SWMMSewerBuilder/report_open", True, type=bool))
+        form.addRow(open_after)
+        layout.addLayout(form)
+
+        def language_changed():
+            current = Path(path_edit.text().strip() or str(Path(folder) / "report.pdf"))
+            defaults = {sr.default_file_name(kind, record, code) for code, _l in sr.LANGUAGES}
+            if current.name in defaults:
+                path_edit.setText(str(current.with_name(sr.default_file_name(kind, record, language.currentData()))))
+
+        def choose():
+            path, _filter = QFileDialog.getSaveFileName(dialog, "Save sizing report", path_edit.text(), "PDF (*.pdf)")
+            if path:
+                path_edit.setText(path if path.lower().endswith(".pdf") else path + ".pdf")
+
+        language.currentIndexChanged.connect(language_changed)
+        browse.clicked.connect(choose)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec_() != QDialog.Accepted:
+            return None
+        path = path_edit.text().strip()
+        if not path:
+            return None
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        store.setValue("SWMMSewerBuilder/report_language", language.currentData())
+        store.setValue("SWMMSewerBuilder/report_open", open_after.isChecked())
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            sr.export_report(folder, path, language.currentData(), kind)
+        except Exception as error:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(parent, "Sizing report", "The report could not be written:\n{}".format(error))
+            return None
+        QApplication.restoreOverrideCursor()
+        self.log_msg("Sizing report saved: {}".format(path))
+        if open_after.isChecked():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        return path
 
     def _rain_of_selected_result(self):
         selected = self.cmb_simulation_results.currentData() if hasattr(self, "cmb_simulation_results") else None
@@ -10217,10 +10314,12 @@ class SewerSWMMBuilderDialog(QDialog):
             self.run_swmm_with_orifice_flow_limits(result.best_inp, final_rpt, final_out)
             result.best_rpt = final_rpt
             result.best_out = final_out
+            optimization_record = self._write_optimization_manifest(
+                output_dir, dialog.mode, inp_path, rpt_path, result, settings, initial, final_rpt, conduit_ids)
             self._set_temporal_source(result.best_inp, final_out, self.get_layer(self.cmb_nodi))
             if self.temporal_source is not None:
                 archive = self._archive_optimized_model(inp_path, result.best_inp, final_rpt, final_out,
-                                                        self.temporal_source[2].toWkt())
+                                                        self.temporal_source[2].toWkt(), output_dir)
                 if archive is not None:
                     self._set_temporal_source(str(archive / "modello_swmm_ottimizzato.inp"),
                                               str(archive / "modello_swmm_ottimizzato.out"),
@@ -10234,7 +10333,8 @@ class SewerSWMMBuilderDialog(QDialog):
                     folder = Path(final_out).parent.resolve()
                     self.optimized_result = (folder, {"name": "Optimized model", "inp": Path(result.best_inp).name,
                                                        "out": Path(final_out).name,
-                                                       "crs": self.temporal_source[2].toWkt()})
+                                                       "crs": self.temporal_source[2].toWkt(),
+                                                       "optimization": str(Path(output_dir).resolve())})
                     self._refresh_simulation_results(preferred=folder)
             self.log_msg("Final simulation of the optimized model completed.")
 
@@ -10298,16 +10398,20 @@ class SewerSWMMBuilderDialog(QDialog):
                 if results_loaded else
                 "The final RPT and OUT files are in the optimization folder."
             )
-            QMessageBox.information(
-                self, "SWMM optimization",
-                "{}\n\nOptimization simulations: {}\nAccepted changes: {}\n"
-                "Final simulation: complete\n{}\n{}\n\nOptimized model:\n{}\n\n"
-                "The CSV summary is in the same folder.".format(
-                    status, result.simulations, accepted,
-                    ("\n" + "\n".join(pump_lines)) if pump_lines else "",
-                    display_note, result.best_inp
+            if optimization_record is not None:
+                self.log_msg("{} {}".format(status, display_note))
+                self.show_optimization(output_dir)
+            else:
+                QMessageBox.information(
+                    self, "SWMM optimization",
+                    "{}\n\nOptimization simulations: {}\nAccepted changes: {}\n"
+                    "Final simulation: complete\n{}\n{}\n\nOptimized model:\n{}\n\n"
+                    "The CSV summary is in the same folder.".format(
+                        status, result.simulations, accepted,
+                        ("\n" + "\n".join(pump_lines)) if pump_lines else "",
+                        display_note, result.best_inp
+                    )
                 )
-            )
         except InterruptedError as error:
             self.log_msg(str(error))
         except Exception as error:
@@ -10315,7 +10419,51 @@ class SewerSWMMBuilderDialog(QDialog):
             self._show_run_error()
             QMessageBox.critical(self, "SWMM optimization error", str(error))
 
-    def _archive_optimized_model(self, source_inp, best_inp, final_rpt, final_out, crs_wkt):
+    def _write_optimization_manifest(self, output_dir, mode, inp_path, rpt_path, result, settings, initial,
+                                     final_rpt, conduit_ids):
+        """Archive what the optimizer did (optimization.json in its folder), for
+        the summary window and the PDF report. Returns the record or None."""
+        import dataclasses
+        from . import optimizer as engine
+        from .coordinated import _jsonable
+
+        try:
+            final = engine.hydraulic_metrics(final_rpt, settings, conduit_ids)
+            before = engine.read_circular_diameters(inp_path)
+            after = engine.read_circular_diameters(result.best_inp)
+            lengths = {}
+            for _i, tokens, _c in engine.InpDocument.read(inp_path).rows("CONDUITS"):
+                try:
+                    lengths[tokens[0]] = float(tokens[3])
+                except (IndexError, ValueError):
+                    pass
+            conduits = [{"id": link, "length_m": lengths.get(link), "old_m": before[link], "new_m": after[link],
+                         "changed": abs(after[link] - before[link]) > 1e-9}
+                        for link in sorted(set(before) & set(after) & set(lengths))]
+            keys = ("flood_m3", "overload_pct", "flooded_nodes", "critical_links", "feasible",
+                    "continuity_error_pct")
+            record = {
+                "schema": 1, "mode": mode, "name": Path(inp_path).resolve().parent.name if mode else "",
+                "completed_at": datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"),
+                "source_inp": str(Path(inp_path).resolve()), "source_rpt": str(Path(rpt_path).resolve()),
+                "best_inp": str(Path(result.best_inp).resolve()), "feasible": result.feasible,
+                "simulations": result.simulations, "settings": dataclasses.asdict(settings),
+                "initial": {k: initial.get(k) for k in keys}, "final": {k: final.get(k) for k in keys},
+                "conduits": conduits, "pumps": result.pumps, "skipped_pumps": result.skipped_pumps,
+                "trials": [{k: v for k, v in dataclasses.asdict(t).items()
+                            if k not in ("inp_path", "rpt_path", "out_path")} for t in result.trials],
+            }
+            source_manifest = Path(inp_path).resolve().parent / "simulation.json"
+            if source_manifest.is_file():
+                record["name"] = read_manifest(source_manifest).get("name") or record["name"]
+            record = _jsonable(record)
+            write_manifest(output_dir, "optimization.json", record)
+            return record
+        except Exception as error:  # the summary is a bonus: never lose the optimized model for it
+            self.log_msg("The optimization summary could not be saved: {}".format(error))
+            return None
+
+    def _archive_optimized_model(self, source_inp, best_inp, final_rpt, final_out, crs_wkt, optimization=None):
         """Copy the optimized model into the Simulations archive, next to the
         original run, so the temporal map can compare the two.
 
@@ -10349,6 +10497,7 @@ class SewerSWMMBuilderDialog(QDialog):
             "revision": source.get("revision"),
             "inp": Path(best_inp).name, "out": Path(final_out).name, "crs": crs_wkt,
             "optimized_from": str(Path(source_inp).resolve()),
+            "optimization": str(Path(optimization).resolve()) if optimization else None,
         })
         return archive
 
@@ -11706,6 +11855,7 @@ class SewerSWMMBuilderDialog(QDialog):
         buttons = QHBoxLayout()
         open_folder = QPushButton("Open folder")
         open_folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))))
+        buttons.addWidget(self._report_button(folder, dialog))
         buttons.addWidget(open_folder)
         buttons.addStretch()
         close = QPushButton("Close")
@@ -11740,6 +11890,103 @@ class SewerSWMMBuilderDialog(QDialog):
         scroll.setWidget(WeirSizingPanel(record))
         layout.addWidget(scroll, 1)
         buttons = QHBoxLayout()
+        buttons.addWidget(self._report_button(folder, dialog))
+        buttons.addStretch()
+        close = QPushButton("Close")
+        close.clicked.connect(dialog.accept)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+        dialog.exec_()
+
+    def show_optimization(self, folder=None):
+        """Summary window of a conduit / pump-station sizing (optimizer)."""
+        if folder is None:
+            path, _filter = QFileDialog.getOpenFileName(
+                self, "Open conduit/pump sizing", self.output_dir_path(), "Optimization summary (optimization.json)")
+            if not path:
+                return
+            folder = Path(path).parent
+        try:
+            record = read_manifest(Path(folder) / "optimization.json")
+        except (OSError, ValueError):
+            record = None
+        if not record:
+            QMessageBox.warning(self, "Conduit and pump sizing", f"No optimization results in {folder}.")
+            return
+        pumps_only = record.get("mode") == "pumps"
+        initial, final = record.get("initial") or {}, record.get("final") or {}
+        dialog = QDialog(self)
+        dialog.setWindowTitle("{} · {}".format("Pump station sizing" if pumps_only else "Conduit and pump sizing",
+                                               record.get("name", "")))
+        dialog.resize(1000, 720)
+        layout = QVBoxLayout(dialog)
+        status = QLabel("<b>{}</b> · {} SWMM simulations, {} accepted changes".format(
+            "All thresholds met" if record.get("feasible") else "Best solution found: some thresholds are still exceeded",
+            record.get("simulations"), sum(1 for t in record.get("trials") or [] if t.get("accepted"))))
+        status.setWordWrap(True)
+        layout.addWidget(status)
+
+        def fill(table, headers, rows):
+            table.setColumnCount(len(headers))
+            table.setRowCount(len(rows))
+            table.setHorizontalHeaderLabels(headers)
+            table.verticalHeader().setVisible(False)
+            for r, values in enumerate(rows):
+                for c, value in enumerate(values):
+                    item = QTableWidgetItem(str(value))
+                    item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    table.setItem(r, c, item)
+            table.resizeColumnsToContents()
+            table.horizontalHeader().setStretchLastSection(True)
+
+        def names(values):
+            return ", ".join(values or []) or "-"
+
+        compare = QTableWidget()
+        fill(compare, ["", "Starting model", "Sized model"], [
+            ["Flooding above the allowed [m³]", "{:.1f}".format(initial.get("flood_m3") or 0.0),
+             "{:.1f}".format(final.get("flood_m3") or 0.0)],
+            ["Flooded nodes", names(initial.get("flooded_nodes")), names(final.get("flooded_nodes"))],
+            ["Conduits above the filling limit", names(initial.get("critical_links")),
+             names(final.get("critical_links"))],
+            ["Summed excess filling [%]", "{:.1f}".format(initial.get("overload_pct") or 0.0),
+             "{:.1f}".format(final.get("overload_pct") or 0.0)],
+        ])
+        compare.setMinimumHeight(175)
+        compare.setMaximumHeight(175)
+        layout.addWidget(compare)
+        if not pumps_only:
+            changed = [c for c in record.get("conduits") or [] if c.get("changed")]
+            layout.addWidget(QLabel("<b>Conduits changed: {}</b>".format(len(changed))))
+            conduits = QTableWidget()
+            fill(conduits, ["Conduit", "Length [m]", "Ø before [m]", "Ø after [m]"],
+                 [[c["id"], "{:.1f}".format(c.get("length_m") or 0.0), "{:.3f}".format(c["old_m"]),
+                   "{:.3f}".format(c["new_m"])] for c in changed])
+            layout.addWidget(conduits, 2)
+        pumps = record.get("pumps") or {}
+        if pumps:
+            layout.addWidget(QLabel("<b>Pump stations</b>"))
+            table = QTableWidget()
+            rows = []
+            for pump, info in sorted(pumps.items()):
+                if not info.get("changed"):
+                    rows.append([pump, "{:.1f}".format(info.get("max_flow") or 0.0), "unchanged", "", "", ""])
+                    continue
+                rows.append([pump, "{:.1f}".format(info.get("max_flow") or 0.0),
+                             "{:.1f}".format(info.get("new_max_flow") or 0.0),
+                             "{} x {:.1f}{}".format(info.get("duty_pumps"), info.get("flow_per_pump") or 0.0,
+                                                    " + standby" if info.get("standby_pumps") else ""),
+                             "" if not info.get("wet_well_area_m2") else "{:.1f}".format(info["wet_well_area_m2"]),
+                             "" if info.get("starts_per_hour") is None else "{} (limit {:g})".format(
+                                 info["starts_per_hour"], info.get("starts_limit") or 0)])
+            fill(table, ["Pump", "Q before [L/s]", "Q after [L/s]", "Duty pumps [L/s]", "Wet well [m²]",
+                         "Start-ups/h"], rows)
+            layout.addWidget(table, 1)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self._report_button(folder, dialog))
+        open_folder = QPushButton("Open folder")
+        open_folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))))
+        buttons.addWidget(open_folder)
         buttons.addStretch()
         close = QPushButton("Close")
         close.clicked.connect(dialog.accept)
@@ -11777,6 +12024,7 @@ class SewerSWMMBuilderDialog(QDialog):
         buttons.addWidget(btn_map)
         btn_png = QPushButton("Export chart as PNG…")
         buttons.addWidget(btn_png)
+        buttons.addWidget(self._report_button(folder, dialog))
         btn_orifice = QPushButton("Use sized orifice in the model")
         btn_orifice.setToolTip("Write the sized orifice diameter into Manual SWMM additions and apply it as a new revision.")
         btn_orifice.setVisible(bool(record.get("orifices")))

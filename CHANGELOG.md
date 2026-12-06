@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- PDF report of every sizing, in English or Italian: "Export report (PDF)…" in
+  the summary window of each sizing (overflow weir, storage verification,
+  conduit/pump sizing, coordinated sizing) and in Results next to "Open sizing
+  report". The report has a summary, the method, the model and design storm,
+  the input data, the results, the iterations and the charts (weir hydrograph,
+  maximum volume and outflow against the storm duration, optimizer search),
+  plus the warnings of the sizing. It is built from the archived results, so it
+  can be exported again later. Written with Qt only (no extra packages).
+- Conduit and pump sizing ("Size conduits from results…", "Size pump
+  capacity…") now saves optimization.json and opens a summary window (network
+  before/after, conduits changed, pump stations) instead of a message box; its
+  runs in Results open it with "Open sizing report".
 - Tab 4 reorganized in three steps: ① Network, ② Check the network (one
   simulation), ③ Size the structures. The "More actions" menu is gone:
   "Size all structures together…" is the main sizing button, with one row per

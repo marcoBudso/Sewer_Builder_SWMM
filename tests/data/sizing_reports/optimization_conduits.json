@@ -1,0 +1,229 @@
+{
+  "schema": 1,
+  "mode": "conduits",
+  "name": "Base Chicago",
+  "completed_at": "2026-12-06_163346.923382",
+  "source_inp": "/data/out/Simulations/2026-12-06_163344__Base-Chicago__b62p3rzn/modello_swmm.inp",
+  "source_rpt": "/data/out/Simulations/2026-12-06_163344__Base-Chicago__b62p3rzn/modello_swmm.rpt",
+  "best_inp": "/data/out/opt_conduits/modello_swmm_ottimizzato.inp",
+  "feasible": true,
+  "simulations": 13,
+  "settings": {
+    "max_fill_pct": 80.0,
+    "max_flood_m3": 0.0,
+    "diameters_m": [
+      0.2,
+      0.25,
+      0.3,
+      0.4,
+      0.5,
+      0.6,
+      0.8,
+      1.0,
+      1.2,
+      1.5,
+      2.0,
+      2.5
+    ],
+    "max_continuity_error_pct": 5.0,
+    "max_simulations": 150,
+    "max_grow_stall": 3,
+    "optimize_pumps": true,
+    "pump_factors": [
+      1.25,
+      1.5,
+      1.75,
+      2.0,
+      2.5,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      8.0,
+      10.0
+    ],
+    "max_starts_per_hour": 10.0,
+    "max_duty_pumps": 3,
+    "standby_pump": true,
+    "wet_well_min_level_m": 0.0,
+    "wet_well_max_level_m": 0.0,
+    "optimize_conduits": true,
+    "pump_ids": [],
+    "pump_min_flow": {}
+  },
+  "initial": {
+    "flood_m3": 41.0,
+    "overload_pct": 79.99999999999999,
+    "flooded_nodes": [
+      "N2",
+      "N3"
+    ],
+    "critical_links": [
+      "C1",
+      "C2",
+      "C3",
+      "C4"
+    ],
+    "feasible": false,
+    "continuity_error_pct": -0.771
+  },
+  "final": {
+    "flood_m3": 0,
+    "overload_pct": 0.0,
+    "flooded_nodes": [],
+    "critical_links": [],
+    "feasible": true,
+    "continuity_error_pct": -0.118
+  },
+  "conduits": [
+    {
+      "id": "C1",
+      "length_m": 80.895,
+      "old_m": 0.4,
+      "new_m": 0.4,
+      "changed": false
+    },
+    {
+      "id": "C2",
+      "length_m": 82.462,
+      "old_m": 0.4,
+      "new_m": 0.6,
+      "changed": true
+    },
+    {
+      "id": "C3",
+      "length_m": 82.0,
+      "old_m": 0.4,
+      "new_m": 0.6,
+      "changed": true
+    },
+    {
+      "id": "C4",
+      "length_m": 80.623,
+      "old_m": 0.4,
+      "new_m": 0.8,
+      "changed": true
+    }
+  ],
+  "pumps": {},
+  "skipped_pumps": [],
+  "trials": [
+    {
+      "run": 1,
+      "action": "Enlarge: C1 0.400->0.500 m, C2 0.400->0.500 m, C3 0.400->0.500 m, C4 0.400->0.500 m",
+      "score": 7599.999999999998,
+      "flood_m3": 0,
+      "overload_pct": 75.99999999999997,
+      "accepted": true,
+      "reason": "Improves the best configuration so far"
+    },
+    {
+      "run": 2,
+      "action": "Enlarge: C1 0.500->0.600 m, C2 0.500->0.600 m, C3 0.500->0.600 m, C4 0.500->0.600 m",
+      "score": 1499.999999999999,
+      "flood_m3": 0,
+      "overload_pct": 14.999999999999991,
+      "accepted": true,
+      "reason": "Improves the best configuration so far"
+    },
+    {
+      "run": 3,
+      "action": "Enlarge: C3 0.600->0.800 m, C4 0.600->0.800 m",
+      "score": 0.0,
+      "flood_m3": 0,
+      "overload_pct": 0.0,
+      "accepted": true,
+      "reason": "Improves the best configuration so far"
+    },
+    {
+      "run": 4,
+      "action": "Reduce: C3 0.800->0.600 m",
+      "score": 0.0,
+      "flood_m3": 0,
+      "overload_pct": 0.0,
+      "accepted": true,
+      "reason": "Smaller, result not worse"
+    },
+    {
+      "run": 5,
+      "action": "Reduce: C2 0.600->0.500 m",
+      "score": 199.99999999999906,
+      "flood_m3": 0,
+      "overload_pct": 1.9999999999999907,
+      "accepted": false,
+      "reason": "Reduction would worsen the result"
+    },
+    {
+      "run": 6,
+      "action": "Reduce: C1 0.600->0.500 m",
+      "score": 0.0,
+      "flood_m3": 0,
+      "overload_pct": 0.0,
+      "accepted": true,
+      "reason": "Smaller, result not worse"
+    },
+    {
+      "run": 7,
+      "action": "Reduce: C4 0.800->0.600 m",
+      "score": 1599.999999999999,
+      "flood_m3": 0,
+      "overload_pct": 15.999999999999993,
+      "accepted": false,
+      "reason": "Reduction would worsen the result"
+    },
+    {
+      "run": 8,
+      "action": "Reduce: C2 0.600->0.500 m",
+      "score": 299.99999999999915,
+      "flood_m3": 0,
+      "overload_pct": 2.9999999999999916,
+      "accepted": false,
+      "reason": "Reduction would worsen the result"
+    },
+    {
+      "run": 9,
+      "action": "Reduce: C3 0.600->0.500 m",
+      "score": 1200.0,
+      "flood_m3": 0,
+      "overload_pct": 12.0,
+      "accepted": false,
+      "reason": "Reduction would worsen the result"
+    },
+    {
+      "run": 10,
+      "action": "Reduce: C1 0.500->0.400 m",
+      "score": 0.0,
+      "flood_m3": 0,
+      "overload_pct": 0.0,
+      "accepted": true,
+      "reason": "Final solution selected"
+    },
+    {
+      "run": 11,
+      "action": "Reduce: C4 0.800->0.600 m",
+      "score": 1599.999999999999,
+      "flood_m3": 0,
+      "overload_pct": 15.999999999999993,
+      "accepted": false,
+      "reason": "Reduction would worsen the result"
+    },
+    {
+      "run": 12,
+      "action": "Reduce: C2 0.600->0.500 m",
+      "score": 299.99999999999915,
+      "flood_m3": 0,
+      "overload_pct": 2.9999999999999916,
+      "accepted": false,
+      "reason": "Reduction would worsen the result"
+    },
+    {
+      "run": 13,
+      "action": "Reduce: C3 0.600->0.500 m",
+      "score": 1300.0,
+      "flood_m3": 0,
+      "overload_pct": 13.0,
+      "accepted": false,
+      "reason": "Reduction would worsen the result"
+    }
+  ]
+}

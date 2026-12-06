@@ -1,0 +1,73 @@
+"""PDF reports of the sizings, built from manifests archived by real runs
+(weir, storage verification, pump and conduit optimization, coordinated)."""
+import shutil
+from pathlib import Path
+
+import pytest
+
+from SWMM_Sewer_Builder import sizing_report as sr
+
+DATA = Path(__file__).parent / "data" / "sizing_reports"
+CASES = [
+    ("weir", "weir_sizing.json", "Overflow weir sizing", "Dimensionamento dello sfioro"),
+    ("storage", "verification.json", "Storage sizing", "Dimensionamento dell'invaso"),
+    ("optimization", "optimization_pumps.json", "Pump station sizing", "Dimensionamento dei sollevamenti"),
+    ("optimization", "optimization_conduits.json", "Conduit and pump sizing", "Dimensionamento di condotte e pompe"),
+    ("coordinated", "coordinated_sizing.json", "Coordinated sizing", "Dimensionamento coordinato"),
+]
+
+
+def _folder(tmp_path, kind, name):
+    folder = tmp_path / kind
+    folder.mkdir()
+    shutil.copy(DATA / name, folder / sr.MANIFESTS[kind])
+    return folder
+
+
+@pytest.mark.parametrize("kind,name,title_en,title_it", CASES)
+def test_report_in_both_languages(tmp_path, kind, name, title_en, title_it):
+    folder = _folder(tmp_path, kind, name)
+    assert sr.detect_kind(folder) == kind
+    _kind, record = sr.load_record(folder)
+    for lang, title in (("en", title_en), ("it", title_it)):
+        report = sr.BUILDERS[kind](record, str(folder), lang)
+        assert report.title.startswith(title)
+        html = report.html(700)
+        assert "@W" not in html
+        path = Path(sr.export_report(folder, tmp_path / f"{kind}_{lang}.pdf", lang))
+        data = path.read_bytes()
+        assert data.startswith(b"%PDF") and len(data) > 20000
+        assert b"/Type /Page" in data or b"/Type/Page" in data
+
+
+def test_charts_and_italian_text(tmp_path):
+    _kind, record = sr.load_record(_folder(tmp_path, "storage", "verification.json"))
+    english = sr.build_storage(record, "x", "en")
+    italian = sr.build_storage(record, "x", "it")
+    assert len(italian.images) == len(english.images) >= 2
+    text = italian.html(700)
+    assert "Durata critica" in text and "Critical duration" not in text
+    # Decimal comma and thousands point in Italian.
+    assert italian.n(1234.5, 1) == "1.234,5" and english.n(1234.5, 1) == "1,234.5"
+    assert italian.dur(15) == "0,25" and english.dur(15) == "0.25"
+
+
+def test_warnings_are_translated():
+    report = sr.Report("it")
+    text = report.warning("Storage N4 reaches 101.49 m, above the crest of weir W1 (99.82 m): "
+                          "the storage pushes water back to the weir.")
+    assert text.startswith("L&#x27;invaso N4 arriva a quota 101,49 m")
+    # Unknown text is kept as it is.
+    assert report.warning("Something new.") == "Something new."
+    assert sr.Report("en").warning("Storage N4 floods 2.0 m³.") == "Storage N4 floods 2.0 m³."
+
+
+def test_default_file_names():
+    record = {"name": "Vasca N4 · prova"}
+    assert sr.default_file_name("storage", record, "it") == "report_dimensionamento_invaso_Vasca_N4_prova.pdf"
+    assert sr.default_file_name("weir", {}, "en") == "report_weir_sizing.pdf"
+
+
+def test_missing_manifest_is_refused(tmp_path):
+    with pytest.raises(ValueError):
+        sr.load_record(tmp_path)

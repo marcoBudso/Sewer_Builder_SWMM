@@ -61,6 +61,10 @@ class DurationChart(QWidget):
         self.current = None       # duration of the simulation open in the map
         self.title = ""
         self.value_format = "{:.1f}"
+        # Texts that a report in another language can replace.
+        self.x_label = "Storm duration [h]"
+        self.curve_label = "Maximum per storm duration"
+        self.critical_label = "Critical"
 
     @staticmethod
     def _ticks(low, high, count=4):
@@ -124,7 +128,7 @@ class DurationChart(QWidget):
         painter.drawLine(plot.bottomLeft(), plot.bottomRight())
         painter.drawLine(plot.bottomLeft(), plot.topLeft())
         painter.drawText(QRectF(plot.left(), plot.bottom() + line + 2, plot.width(), line),
-                         Qt.AlignCenter, "Storm duration [h]")
+                         Qt.AlignCenter, self.x_label)
         painter.save()
         painter.translate(line / 2, plot.center().y())
         painter.rotate(-90)
@@ -162,7 +166,7 @@ class DurationChart(QWidget):
                 painter.setPen(QPen(accent, 1.2))
                 painter.setBrush(QBrush(accent))
                 painter.drawEllipse(point, 5.5, 5.5)
-                text = f"Critical: {hours_label(d)} · {self.value_format.format(v)}"
+                text = f"{self.critical_label}: {hours_label(d)} · {self.value_format.format(v)}"
                 width = font.horizontalAdvance(text) + 8
                 x = min(max(point.x() - width / 2, plot.left()), plot.right() - width)
                 # Below the point when the curve is near the top or the reference line is just above.
@@ -177,7 +181,7 @@ class DurationChart(QWidget):
                 painter.drawText(box, Qt.AlignCenter, text)
 
         legend_y = plot.bottom() + 2 * line + 8
-        entries = [(QPen(curve, 2.2), "Maximum per storm duration" + (" (ring: run open in the map)" if self.current is not None else ""))]
+        entries = [(QPen(curve, 2.2), self.curve_label + (" (ring: run open in the map)" if self.current is not None else ""))]
         if self.reference:
             entries.append((QPen(reference, 1.6, Qt.DashLine), self.reference_label))
         for index, (pen, label) in enumerate(entries):

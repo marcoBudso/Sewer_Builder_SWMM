@@ -1,0 +1,266 @@
+{
+  "schema": 1,
+  "name": "Vasca N4",
+  "a": 45.0,
+  "n": 0.35,
+  "durations": [
+    15,
+    30,
+    60,
+    120,
+    180,
+    360,
+    720
+  ],
+  "completed_at": "2026-12-06_163628.147857",
+  "crs": "PROJCS[\"WGS 84 / UTM zone 33N\",GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AUTHORITY[\"EPSG\",\"4326\"]],PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"latitude_of_origin\",0],PARAMETER[\"central_meridian\",15],PARAMETER[\"scale_factor\",0.9996],PARAMETER[\"false_easting\",500000],PARAMETER[\"false_northing\",0],UNIT[\"metre\",1,AUTHORITY[\"EPSG\",\"9001\"]],AXIS[\"Easting\",EAST],AXIS[\"Northing\",NORTH],AUTHORITY[\"EPSG\",\"32633\"]]",
+  "runs": [
+    {
+      "duration_min": 15,
+      "depth_mm": 27.700749300260618,
+      "intensity_mm_h": 110.80299720104247,
+      "folder": "/data/out/Simulations/2026-12-06_163628__Vasca-N4-D0-25h__6kozbrib",
+      "inp": "modello_swmm.inp",
+      "out": "modello_swmm.out",
+      "storages": {
+        "N4": {
+          "max_volume_m3": 188.56358337402344,
+          "max_depth_m": 1.5572055578231812,
+          "time_of_max_s": 1800,
+          "max_outflow_lps": 23.029905319213867,
+          "outlet_lps": 23.029905319213867,
+          "backflow_lps": 0.0,
+          "reverse_inflow_lps": 0.0,
+          "bypass_weirs": [],
+          "upstream_overflow_lps": 0.0,
+          "upstream_overflow_m3": 0.0,
+          "flooding_m3": 0.0,
+          "capacity_m3": 326.9457,
+          "filled_pct": 57.674281501186115,
+          "storage_depth_m": 2.7
+        }
+      },
+      "continuity_warning": null
+    },
+    {
+      "duration_min": 30,
+      "depth_mm": 35.306284405353786,
+      "intensity_mm_h": 70.61256881070757,
+      "folder": "/data/out/Simulations/2026-12-06_163628__Vasca-N4-D0-5h__ktvf14dp",
+      "inp": "modello_swmm.inp",
+      "out": "modello_swmm.out",
+      "storages": {
+        "N4": {
+          "max_volume_m3": 229.97738647460938,
+          "max_depth_m": 1.8992112874984741,
+          "time_of_max_s": 2640,
+          "max_outflow_lps": 25.499862670898438,
+          "outlet_lps": 25.499862670898438,
+          "backflow_lps": 0.0,
+          "reverse_inflow_lps": 0.0,
+          "bypass_weirs": [],
+          "upstream_overflow_lps": 0.0,
+          "upstream_overflow_m3": 0.0,
+          "flooding_m3": 0.0,
+          "capacity_m3": 326.9457,
+          "filled_pct": 70.3411564900867,
+          "storage_depth_m": 2.7
+        }
+      },
+      "continuity_warning": null
+    },
+    {
+      "duration_min": 60,
+      "depth_mm": 45.0,
+      "intensity_mm_h": 45.0,
+      "folder": "/data/out/Simulations/2026-12-06_163628__Vasca-N4-D1h___eicx6ns",
+      "inp": "modello_swmm.inp",
+      "out": "modello_swmm.out",
+      "storages": {
+        "N4": {
+          "max_volume_m3": 280.17132568359375,
+          "max_depth_m": 2.313725233078003,
+          "time_of_max_s": 4260,
+          "max_outflow_lps": 28.208772659301758,
+          "outlet_lps": 28.208772659301758,
+          "backflow_lps": 0.0,
+          "reverse_inflow_lps": 0.0,
+          "bypass_weirs": [],
+          "upstream_overflow_lps": 0.0,
+          "upstream_overflow_m3": 0.0,
+          "flooding_m3": 0.0,
+          "capacity_m3": 326.9457,
+          "filled_pct": 85.69353433417041,
+          "storage_depth_m": 2.7
+        }
+      },
+      "continuity_warning": null
+    },
+    {
+      "duration_min": 120,
+      "depth_mm": 57.3552282293668,
+      "intensity_mm_h": 28.6776141146834,
+      "folder": "/data/out/Simulations/2026-12-06_163628__Vasca-N4-D2h__mp28i8o_",
+      "inp": "modello_swmm.inp",
+      "out": "modello_swmm.out",
+      "storages": {
+        "N4": {
+          "max_volume_m3": 321.3481750488281,
+          "max_depth_m": 2.6537742614746094,
+          "time_of_max_s": 7800,
+          "max_outflow_lps": 30.24910545349121,
+          "outlet_lps": 30.24910545349121,
+          "backflow_lps": 0.0,
+          "reverse_inflow_lps": 0.0,
+          "bypass_weirs": [],
+          "upstream_overflow_lps": 0.0,
+          "upstream_overflow_m3": 0.0,
+          "flooding_m3": 0.0,
+          "capacity_m3": 326.9457,
+          "filled_pct": 98.28793437223005,
+          "storage_depth_m": 2.7
+        }
+      },
+      "continuity_warning": "SWMM finished, but the results are NOT reliable: flow routing continuity error -5.02 % (limit 5 %). The model is numerically unstable. Check very short conduits, sudden diameter or slope changes, and reduce the routing time step before using these results."
+    },
+    {
+      "duration_min": 180,
+      "depth_mm": 66.10053170700331,
+      "intensity_mm_h": 22.033510569001105,
+      "folder": "/data/out/Simulations/2026-12-06_163628__Vasca-N4-D3h__pvkuth3m",
+      "inp": "modello_swmm.inp",
+      "out": "modello_swmm.out",
+      "storages": {
+        "N4": {
+          "max_volume_m3": 322.821044921875,
+          "max_depth_m": 2.6659374237060547,
+          "time_of_max_s": 11340,
+          "max_outflow_lps": 30.319377899169922,
+          "outlet_lps": 30.319377899169922,
+          "backflow_lps": 0.0,
+          "reverse_inflow_lps": 0.0,
+          "bypass_weirs": [],
+          "upstream_overflow_lps": 0.0,
+          "upstream_overflow_m3": 0.0,
+          "flooding_m3": 0.0,
+          "capacity_m3": 326.9457,
+          "filled_pct": 98.7384281004078,
+          "storage_depth_m": 2.7
+        }
+      },
+      "continuity_warning": null
+    },
+    {
+      "duration_min": 360,
+      "depth_mm": 84.24913515861492,
+      "intensity_mm_h": 14.04152252643582,
+      "folder": "/data/out/Simulations/2026-12-06_163628__Vasca-N4-D6h__cdrg12rt",
+      "inp": "modello_swmm.inp",
+      "out": "modello_swmm.out",
+      "storages": {
+        "N4": {
+          "max_volume_m3": 274.0918273925781,
+          "max_depth_m": 2.263519287109375,
+          "time_of_max_s": 22080,
+          "max_outflow_lps": 27.893695831298828,
+          "outlet_lps": 27.893695831298828,
+          "backflow_lps": 0.0,
+          "reverse_inflow_lps": 0.0,
+          "bypass_weirs": [],
+          "upstream_overflow_lps": 0.0,
+          "upstream_overflow_m3": 0.0,
+          "flooding_m3": 0.0,
+          "capacity_m3": 326.9457,
+          "filled_pct": 83.83405176840623,
+          "storage_depth_m": 2.7
+        }
+      },
+      "continuity_warning": null
+    },
+    {
+      "duration_min": 720,
+      "depth_mm": 107.38063055886953,
+      "intensity_mm_h": 8.948385879905794,
+      "folder": "/data/out/Simulations/2026-12-06_163628__Vasca-N4-D12h__f_k3pffv",
+      "inp": "modello_swmm.inp",
+      "out": "modello_swmm.out",
+      "storages": {
+        "N4": {
+          "max_volume_m3": 196.00689697265625,
+          "max_depth_m": 1.6186742782592773,
+          "time_of_max_s": 43620,
+          "max_outflow_lps": 23.492555618286133,
+          "outlet_lps": 23.492555618286133,
+          "backflow_lps": 0.0,
+          "reverse_inflow_lps": 0.0,
+          "bypass_weirs": [],
+          "upstream_overflow_lps": 0.0,
+          "upstream_overflow_m3": 0.0,
+          "flooding_m3": 0.0,
+          "capacity_m3": 326.9457,
+          "filled_pct": 59.950902236260106,
+          "storage_depth_m": 2.7
+        }
+      },
+      "continuity_warning": null
+    }
+  ],
+  "orifices": [
+    {
+      "link_id": "C4",
+      "qmax_lps": 30.0,
+      "converged": true,
+      "diameter_m": 0.091238,
+      "peak_lps": 30.319377899169922,
+      "governing_duration_min": 180
+    }
+  ],
+  "sizing_rounds": [
+    {
+      "round": 1,
+      "orifices": {
+        "C4": {
+          "diameter_m": 0.091238,
+          "peak_lps": 30.319377899169922,
+          "governing_duration_min": 180
+        }
+      }
+    }
+  ],
+  "storage_sizing": {
+    "N4": {
+      "volume_m3": 326.9457,
+      "required_m3": 322.821044921875,
+      "flooding_m3": 0.0,
+      "upstream_overflow_m3": 0.0,
+      "count_upstream_overflow": true,
+      "critical_duration_min": 180,
+      "converged": true,
+      "rounds": [
+        {
+          "volume_m3": 405.0,
+          "required_m3": 332.9660339355469
+        },
+        {
+          "volume_m3": 336.29580000000004,
+          "required_m3": 325.14154052734375
+        },
+        {
+          "volume_m3": 326.9457,
+          "required_m3": 322.821044921875
+        }
+      ],
+      "curve": [
+        [
+          0.0,
+          121.091
+        ],
+        [
+          2.7,
+          121.091
+        ]
+      ]
+    }
+  },
+  "count_upstream_overflow": true
+}

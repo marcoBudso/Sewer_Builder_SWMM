@@ -90,3 +90,31 @@ def test_conduit_warnings_are_translated():
         "Condotte oltre il riempimento limite del 80 % con la pioggia Chicago: C1, C2."
     assert report.warning("Conduits already at the largest diameter of the catalogue (2.50 m): C9.").startswith(
         "Condotte già al diametro più grande del catalogo (2,50 m)")
+
+
+def test_pump_report_has_level_and_flow_charts(tmp_path):
+    from conftest import D
+    from swmm.toolkit import solver
+    from test_optimizer import pump_model
+    from SWMM_Sewer_Builder import optimizer
+
+    inp, rpt = pump_model(tmp_path, "start", 40.0, 1.0)
+    settings = optimizer.OptimizerSettings(optimize_conduits=False, max_starts_per_hour=10, max_simulations=6)
+    opt = tmp_path / "opt"
+    result = optimizer.optimize(inp, rpt, str(opt), settings, solver.swmm_run)
+    final_rpt, final_out = str(opt / "modello_swmm_ottimizzato.rpt"), str(opt / "modello_swmm_ottimizzato.out")
+    solver.swmm_run(result.best_inp, final_rpt, final_out)
+    ids = {t[0] for _i, t, _c in optimizer.InpDocument.read(inp).rows("CONDUITS") if t}
+    initial = optimizer.hydraulic_metrics(rpt, settings, ids)
+
+    class Log:
+        log_msg = staticmethod(print)
+
+    assert D._write_optimization_manifest(Log(), str(opt), "pumps", inp, rpt, result, settings, initial,
+                                          final_rpt, ids)
+    _kind, record = sr.load_record(opt)
+    italian = sr.build_optimization(record, str(opt), "it")
+    text = italian.html(700)
+    assert "Sollevamento P1: pozzo N3" in text and "Livello nel pozzo N3" in text
+    # Level and flow of the station, plus the search history.
+    assert len(italian.images) == 3

@@ -172,6 +172,24 @@ def test_pump_station_takes_the_flow_passed_on_by_the_weir(tmp_path):
     assert headers[:3] == ["Structure", "Storms", "Final check"] and headers[-1].startswith("Pass") and len(rows) == 3
     path = co.write_csv(tmp_path / "summary.csv", result)
     assert "pump P1" in path.read_text()
+    # The final runs are kept as series for the report charts.
+    pump = result["checks"]["pump:P1"]
+    assert pump["wet_well"] == "N3" and len(pump["series"]["nodes"]["N3"]["depth_m"]) == len(pump["series"]["t_h"])
+    assert set(pump["pump_ids"]) <= set(pump["series"]["links"])
+    assert result["checks"]["weir:W1"]["series"]["weir_lps"]
+    storage = result["checks"]["storage:N4"]["series"]
+    assert storage["duration_min"] == result["checks"]["storage:N4"]["critical_duration_min"]
+    assert "OR1" in storage["links"]
+    assert result["details"]["pump:P1"]["history"]
+    from SWMM_Sewer_Builder import sizing_report as sr
+
+    record = co._jsonable(dict({k: v for k, v in result.items() if k != "files"}, name="test", params=params))
+    for lang in ("en", "it"):
+        report = sr.build_coordinated(record, str(tmp_path), lang)
+        # Weir hydrograph, pump level and flow, storage: volume and outflow per
+        # duration, level and flows in time.
+        assert len(report.images) >= 7
+    assert "livello nel pozzo N3" in report.html(700) and "Le opere una per una" in report.html(700)
 
 
 def test_conduits_are_sized_in_the_same_loop(tmp_path):

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- The coordinated sizing PDF report has a section for every structure with
+  its charts: weir hydrograph with Qatt and its SWMM iterations; storage volume
+  iterations, maximum volume and outflow against the storm duration, water
+  depth and inflow/outflow in time with the critical storm; orifice flow with
+  Qlim; pump station level in the wet well with the start/stop levels, inflow
+  and pumped flow (each pump), and the changes accepted by the search;
+  conduit filling per pipe against the limit and the diameter search of every
+  pass. The series of the final runs are kept in coordinated_sizing.json;
+  reports of earlier coordinated sizings read them from the archived runs.
+- The pump station report ("Size pumps from results…") has the level in the
+  wet well and the pumped flow, sized station against the starting model.
+- Coordinated report: the pump size in "Final sizes" was cut at the decimal
+  comma in Italian (3 × 83 instead of 3 × 83,3 L/s).
+
 - The coordinated sizing now sizes the conduit diameters too ("Conduit
   diameters of the whole network" row, ticked by default): at the end of every
   pass the circular conduits are chosen from the catalogue with the Chicago

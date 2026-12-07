@@ -1,0 +1,728 @@
+{
+  "pump_stations": {},
+  "structures": [
+    {
+      "kind": "weir",
+      "id": "W1",
+      "node": "N2",
+      "rain": "chicago",
+      "key": "weir:W1",
+      "below": 4
+    },
+    {
+      "kind": "storage",
+      "id": "N4",
+      "node": "N4",
+      "rain": "rectangular",
+      "outlets": [
+        "C4"
+      ],
+      "limits": {
+        "C4": 30.0
+      },
+      "key": "storage:N4",
+      "below": 1
+    },
+    {
+      "kind": "conduits",
+      "id": "network",
+      "node": null,
+      "rain": "chicago",
+      "key": "conduits:network",
+      "below": 0,
+      "count": 3
+    }
+  ],
+  "state": {
+    "weirs": {
+      "W1": {
+        "type": "TRANSVERSE",
+        "coeff": 1.8160732364087082,
+        "offset": 0.15471406846766927,
+        "width": 0.2,
+        "height": 2.445285931532331
+      }
+    },
+    "orifices": {
+      "C4": 0.11752731810008736
+    },
+    "storages": {
+      "N4": [
+        [
+          0.0,
+          1106.969
+        ],
+        [
+          2.7,
+          1106.969
+        ]
+      ]
+    },
+    "pumps": {},
+    "conduits": {
+      "C1": 0.5,
+      "C2": 0.6,
+      "C3": 0.8
+    }
+  },
+  "passes": [
+    {
+      "pass": 1,
+      "changed": [
+        "weir:W1",
+        "storage:N4",
+        "conduits:network"
+      ],
+      "values": {
+        "weir:W1": {
+          "crest_m": 0.22061940385056233,
+          "length_m": 1.4805126065749532,
+          "crest_elevation": 99.82061940385056
+        },
+        "storage:N4": {
+          "volume_m3": 1869.5718,
+          "orifices": {
+            "C4": 0.11593772491377322
+          },
+          "useful_volume_m3": 706.7115762858587,
+          "useful_depth_m": 1.02061940385056
+        },
+        "conduits:network": {
+          "count": 3,
+          "enlarged": 3,
+          "max_diameter_m": 1.0,
+          "diameters": {
+            "C1": 0.5,
+            "C2": 0.5,
+            "C3": 1.0
+          }
+        }
+      },
+      "simulations": 65
+    },
+    {
+      "pass": 2,
+      "changed": [
+        "weir:W1",
+        "storage:N4",
+        "conduits:network"
+      ],
+      "values": {
+        "weir:W1": {
+          "crest_m": 0.16239503250797083,
+          "length_m": 0.32122558425486203,
+          "crest_elevation": 99.76239503250797
+        },
+        "storage:N4": {
+          "volume_m3": 2916.1836000000003,
+          "orifices": {
+            "C4": 0.11752731810008736
+          },
+          "useful_volume_m3": 1039.4520779708187,
+          "useful_depth_m": 0.9623950325079704
+        },
+        "conduits:network": {
+          "count": 3,
+          "enlarged": 3,
+          "max_diameter_m": 0.8,
+          "diameters": {
+            "C1": 0.5,
+            "C2": 0.6,
+            "C3": 0.8
+          }
+        }
+      },
+      "simulations": 74
+    },
+    {
+      "pass": 3,
+      "changed": [
+        "weir:W1"
+      ],
+      "values": {
+        "weir:W1": {
+          "crest_m": 0.15471406846766927,
+          "length_m": 0.2,
+          "crest_elevation": 99.75471406846766
+        },
+        "storage:N4": {
+          "volume_m3": 2988.8163000000004,
+          "orifices": {
+            "C4": 0.11752731810008736
+          },
+          "useful_volume_m3": 1056.8388776575841,
+          "useful_depth_m": 0.9547140684676663
+        },
+        "conduits:network": {
+          "count": 3,
+          "enlarged": 3,
+          "max_diameter_m": 0.8,
+          "diameters": {
+            "C1": 0.5,
+            "C2": 0.6,
+            "C3": 0.8
+          }
+        }
+      },
+      "simulations": 19
+    },
+    {
+      "pass": 4,
+      "changed": [],
+      "values": {
+        "weir:W1": {
+          "crest_m": 0.15471406846766927,
+          "length_m": 0.2,
+          "crest_elevation": 99.75471406846766
+        },
+        "storage:N4": {
+          "volume_m3": 2988.8163000000004,
+          "orifices": {
+            "C4": 0.11752731810008736
+          },
+          "useful_volume_m3": 1056.8388776575841,
+          "useful_depth_m": 0.9547140684676663
+        },
+        "conduits:network": {
+          "count": 3,
+          "enlarged": 3,
+          "max_diameter_m": 0.8,
+          "diameters": {
+            "C1": 0.5,
+            "C2": 0.6,
+            "C3": 0.8
+          }
+        }
+      },
+      "simulations": 11
+    }
+  ],
+  "details": {
+    "weir:W1": {
+      "rounds": [
+        {
+          "pass": 1,
+          "round": 1,
+          "crest_m": 0.22061940385056233,
+          "length_m": 1.0037363763385938,
+          "activation_lps": 23.18852236263819,
+          "max_head_m": 0.3887313370590141,
+          "max_backflow_lps": 138.96986389160156,
+          "spilled_m3": 410.0438069611788,
+          "flow_ok": false,
+          "head_ok": false
+        },
+        {
+          "pass": 1,
+          "round": 2,
+          "crest_m": 0.31981946940968253,
+          "length_m": 1.4805126065749532,
+          "activation_lps": 23.61336235463079,
+          "max_head_m": 0.306684236568711,
+          "max_backflow_lps": 138.39039611816406,
+          "spilled_m3": 400.525942062065,
+          "flow_ok": false,
+          "head_ok": true
+        },
+        {
+          "pass": 1,
+          "round": 3,
+          "crest_m": 0.4797292041145238,
+          "length_m": 1.4805126065749532,
+          "activation_lps": 25.725998200125183,
+          "max_head_m": 0.28919670111313733,
+          "max_backflow_lps": 132.0260009765625,
+          "spilled_m3": 377.82676693081856,
+          "flow_ok": false,
+          "head_ok": true
+        },
+        {
+          "pass": 2,
+          "round": 1,
+          "crest_m": 0.16239503250797083,
+          "length_m": 0.32122558425486203,
+          "activation_lps": 58.90927580878515,
+          "max_head_m": 0.2999626673630924,
+          "max_backflow_lps": -0.0,
+          "spilled_m3": 36.20576602868736,
+          "flow_ok": true,
+          "head_ok": true
+        },
+        {
+          "pass": 3,
+          "round": 1,
+          "crest_m": 0.16239503250797083,
+          "length_m": 0.32122558425486203,
+          "activation_lps": 66.13976239916681,
+          "max_head_m": 0.2247818685940952,
+          "max_backflow_lps": -0.0,
+          "spilled_m3": 25.05874470703304,
+          "flow_ok": false,
+          "head_ok": false
+        },
+        {
+          "pass": 3,
+          "round": 2,
+          "crest_m": 0.15471406846766927,
+          "length_m": 0.20833880142982666,
+          "activation_lps": 61.27533543362485,
+          "max_head_m": 0.24618021578068278,
+          "max_backflow_lps": -0.0,
+          "spilled_m3": 19.079783458715248,
+          "flow_ok": true,
+          "head_ok": false
+        },
+        {
+          "pass": 3,
+          "round": 3,
+          "crest_m": 0.15471406846766927,
+          "length_m": 0.2,
+          "activation_lps": 61.27531214274781,
+          "max_head_m": 0.2475389334606602,
+          "max_backflow_lps": -0.0,
+          "spilled_m3": 18.439762311112137,
+          "flow_ok": true,
+          "head_ok": true
+        },
+        {
+          "pass": 4,
+          "round": 1,
+          "crest_m": 0.15471406846766927,
+          "length_m": 0.2,
+          "activation_lps": 61.276056098921664,
+          "max_head_m": 0.24753583401913187,
+          "max_backflow_lps": -0.0,
+          "spilled_m3": 18.433574223294855,
+          "flow_ok": true,
+          "head_ok": true
+        }
+      ],
+      "sized": true,
+      "design": {
+        "kind": "frontal",
+        "swmm_type": "TRANSVERSE",
+        "cd": 0.41,
+        "q_att_lps": 60.0,
+        "q_design_lps": 379.93096923828125,
+        "crest_m": 0.1518256453077073,
+        "head_m": 0.3,
+        "head_limit": "allowed head",
+        "q_down_design_lps": 391.787593561994,
+        "spill_lps": 319.93096923828125,
+        "length_m": 1.0721141831557335,
+        "de_marchi_length_m": null,
+        "channel_width_m": null,
+        "coeff": 1.8160732364087082,
+        "height_m": 2.4481743546922927,
+        "warnings": [
+          "The design inflow does not raise the level to the design head: the length is sized on Qp − Qatt."
+        ]
+      },
+      "converged": true,
+      "node": "N2",
+      "backwater": false,
+      "crest_elevation": 99.75471406846766,
+      "downstream": "C2",
+      "activation_lps": 61.276056098921664,
+      "max_head_m": 0.24753583401913187
+    },
+    "storage:N4": {
+      "volume_m3": 1056.8388776575841,
+      "full_volume_m3": 2988.8163000000004,
+      "required_m3": 1056.96337890625,
+      "flooding_m3": 0.0,
+      "max_depth_m": 0.9548265337944031,
+      "useful_depth_m": 0.9547140684676663,
+      "limited_by_weir": "W1",
+      "critical_duration_min": 720,
+      "converged": true,
+      "max_volume_m3": 1056.96337890625,
+      "rounds": [
+        {
+          "volume_m3": 1056.8388776575841,
+          "required_m3": 1056.96337890625
+        }
+      ],
+      "orifices": {
+        "C4": {
+          "diameter_m": 0.11752731810008736,
+          "qmax_lps": 30.0,
+          "peak_lps": 29.573122024536133,
+          "governing_duration_min": 720
+        }
+      },
+      "orifice_rounds": [
+        {
+          "C4": {
+            "diameter_m": 0.11752731810008736,
+            "peak_lps": 29.573122024536133,
+            "governing_duration_min": 720
+          }
+        }
+      ],
+      "curve": [
+        [
+          0.0,
+          1106.969
+        ],
+        [
+          2.7,
+          1106.969
+        ]
+      ]
+    },
+    "conduits:network": {
+      "rounds": [
+        {
+          "pass": 1,
+          "trials": 13,
+          "changed": [
+            "C1",
+            "C2",
+            "C3"
+          ],
+          "enlarged": 3,
+          "feasible": true,
+          "flood_m3": 0,
+          "overload_pct": 0.0
+        },
+        {
+          "pass": 2,
+          "trials": 5,
+          "changed": [
+            "C2",
+            "C3"
+          ],
+          "enlarged": 3,
+          "feasible": true,
+          "flood_m3": 0,
+          "overload_pct": 0.0
+        },
+        {
+          "pass": 3,
+          "trials": 2,
+          "changed": [],
+          "enlarged": 3,
+          "feasible": true,
+          "flood_m3": 0,
+          "overload_pct": 0.0
+        },
+        {
+          "pass": 4,
+          "trials": 2,
+          "changed": [],
+          "enlarged": 3,
+          "feasible": true,
+          "flood_m3": 0,
+          "overload_pct": 0.0
+        }
+      ],
+      "feasible": true,
+      "enlarged": 3,
+      "count": 3,
+      "flood_m3": 0,
+      "overload_pct": 0.0,
+      "critical_links": [],
+      "flooded_nodes": [],
+      "catalogue_m": [
+        0.2,
+        0.25,
+        0.3,
+        0.4,
+        0.5,
+        0.6,
+        0.8,
+        1.0,
+        1.2,
+        1.5,
+        2.0,
+        2.5
+      ]
+    }
+  },
+  "checks": {
+    "weir:W1": {
+      "activation_lps": 61.276056098921664,
+      "max_head_m": 0.24753583401913187,
+      "max_inflow_lps": 373.9365539550781,
+      "max_down_lps": 338.5926208496094,
+      "max_weir_lps": 44.969547271728516,
+      "spilled_m3": 18.433574223294855,
+      "max_backflow_lps": -0.0,
+      "q_att_lps": 60.0
+    },
+    "conduits:network": {
+      "max_fill_pct": 74.0,
+      "fill_limit_pct": 80.0,
+      "critical_links": [],
+      "flooded_nodes": [],
+      "flood_m3": 0,
+      "feasible": true,
+      "count": 3,
+      "enlarged": 3,
+      "max_diameter_m": 0.8,
+      "diameters": {
+        "C1": 0.5,
+        "C2": 0.6,
+        "C3": 0.8
+      }
+    },
+    "storage:N4": {
+      "durations": [
+        {
+          "duration_min": 30,
+          "max_volume_m3": 583.4361572265625,
+          "max_depth_m": 0.5270573496818542,
+          "time_of_max_s": 3060,
+          "max_outflow_lps": 25.901623725891113,
+          "outlet_lps": 21.378063201904297,
+          "backflow_lps": 4.781035423278809,
+          "reverse_inflow_lps": 0.0,
+          "bypass_weirs": [
+            "w1"
+          ],
+          "upstream_overflow_lps": 8.33411693572998,
+          "upstream_overflow_m3": 11.783209856129252,
+          "flooding_m3": 0.0,
+          "capacity_m3": 2988.8163000000004,
+          "filled_pct": 19.520642912264712,
+          "storage_depth_m": 2.7
+        },
+        {
+          "duration_min": 60,
+          "max_volume_m3": 725.6506958007812,
+          "max_depth_m": 0.6555293798446655,
+          "time_of_max_s": 4800,
+          "max_outflow_lps": 27.485312700271606,
+          "outlet_lps": 24.134695053100586,
+          "backflow_lps": 3.5927135944366455,
+          "reverse_inflow_lps": 0.0,
+          "bypass_weirs": [
+            "w1"
+          ],
+          "upstream_overflow_lps": 2.276447057723999,
+          "upstream_overflow_m3": 6.70723937485367,
+          "flooding_m3": 0.0,
+          "capacity_m3": 2988.8163000000004,
+          "filled_pct": 24.278865710173662,
+          "storage_depth_m": 2.7
+        },
+        {
+          "duration_min": 120,
+          "max_volume_m3": 883.4972534179688,
+          "max_depth_m": 0.7981228232383728,
+          "time_of_max_s": 8220,
+          "max_outflow_lps": 26.863069534301758,
+          "outlet_lps": 26.863069534301758,
+          "backflow_lps": 0.0,
+          "reverse_inflow_lps": 0.0,
+          "bypass_weirs": [
+            "w1"
+          ],
+          "upstream_overflow_lps": 0.0,
+          "upstream_overflow_m3": 0.0,
+          "flooding_m3": 0.0,
+          "capacity_m3": 2988.8163000000004,
+          "filled_pct": 29.56010556480064,
+          "storage_depth_m": 2.7
+        },
+        {
+          "duration_min": 240,
+          "max_volume_m3": 1022.377197265625,
+          "max_depth_m": 0.9235825538635254,
+          "time_of_max_s": 15300,
+          "max_outflow_lps": 29.074832916259766,
+          "outlet_lps": 29.05363655090332,
+          "backflow_lps": 0.72731614112854,
+          "reverse_inflow_lps": 0.0,
+          "bypass_weirs": [
+            "w1"
+          ],
+          "upstream_overflow_lps": 0.0,
+          "upstream_overflow_m3": 0.0,
+          "flooding_m3": 0.0,
+          "capacity_m3": 2988.8163000000004,
+          "filled_pct": 34.206759286799425,
+          "storage_depth_m": 2.7
+        },
+        {
+          "duration_min": 720,
+          "max_volume_m3": 1056.96337890625,
+          "max_depth_m": 0.9548265337944031,
+          "time_of_max_s": 43740,
+          "max_outflow_lps": 29.573122024536133,
+          "outlet_lps": 29.573122024536133,
+          "backflow_lps": 0.0,
+          "reverse_inflow_lps": 0.0,
+          "bypass_weirs": [
+            "w1"
+          ],
+          "upstream_overflow_lps": 0.0,
+          "upstream_overflow_m3": 0.0,
+          "flooding_m3": 0.0,
+          "capacity_m3": 2988.8163000000004,
+          "filled_pct": 35.36394588406955,
+          "storage_depth_m": 2.7
+        },
+        {
+          "duration_min": 1440,
+          "max_volume_m3": 831.7568359375,
+          "max_depth_m": 0.7513822317123413,
+          "time_of_max_s": 86880,
+          "max_outflow_lps": 26.000425338745117,
+          "outlet_lps": 26.000425338745117,
+          "backflow_lps": 0.0,
+          "reverse_inflow_lps": 0.0,
+          "bypass_weirs": [
+            "w1"
+          ],
+          "upstream_overflow_lps": 0.0,
+          "upstream_overflow_m3": 0.0,
+          "flooding_m3": 0.0,
+          "capacity_m3": 2988.8163000000004,
+          "filled_pct": 27.828971487391176,
+          "storage_depth_m": 2.7
+        }
+      ],
+      "critical_duration_min": 720,
+      "max_volume_m3": 1056.96337890625,
+      "max_level": 99.7548265337944,
+      "flooding_m3": 0.0,
+      "orifices": {
+        "C4": 29.573122024536133
+      },
+      "weirs_upstream": {
+        "W1": 99.75471406846766
+      }
+    }
+  },
+  "metrics": {
+    "flood_m3": 0,
+    "flooded_nodes": [],
+    "critical_links": [],
+    "feasible": true,
+    "continuity_error_pct": -0.107
+  },
+  "warnings": [],
+  "converged": true,
+  "simulations": 176,
+  "chicago": {
+    "duration_min": 60
+  },
+  "durations": [
+    30,
+    60,
+    120,
+    240,
+    720,
+    1440
+  ],
+  "conduits": [
+    {
+      "id": "C1",
+      "length_m": 80.895,
+      "input_m": 0.25,
+      "final_m": 0.5,
+      "changed": true
+    },
+    {
+      "id": "C2",
+      "length_m": 82.462,
+      "input_m": 0.25,
+      "final_m": 0.6,
+      "changed": true
+    },
+    {
+      "id": "C3",
+      "length_m": 82.0,
+      "input_m": 0.25,
+      "final_m": 0.8,
+      "changed": true
+    }
+  ],
+  "conduit_layer": {
+    "layer": "conduits",
+    "fields": [
+      "diam_mm"
+    ],
+    "written": 3,
+    "additions": 0
+  },
+  "schema": 1,
+  "name": "Rete e opere insieme",
+  "params": {
+    "storage_roles": {
+      "N4": "storage"
+    },
+    "weirs": {
+      "W1": {
+        "q_att_lps": 60.0,
+        "max_head_m": 0.3,
+        "q_down_max_lps": 0.0,
+        "kind": "frontal",
+        "cd": 0.41
+      }
+    },
+    "chicago_min": 60,
+    "durations": "0.5, 1, 2, 4, 12, 24",
+    "duration_list": [
+      30,
+      60,
+      120,
+      240,
+      720,
+      1440
+    ],
+    "limit_storage_to_crest": true,
+    "count_overflow": false,
+    "max_passes": 4,
+    "max_starts_per_hour": 10.0,
+    "max_duty_pumps": 3,
+    "size_conduits": true,
+    "max_fill_pct": 80.0,
+    "max_flood_m3": 0.0,
+    "diameters": "0.20, 0.25, 0.30, 0.40, 0.50, 0.60, 0.80, 1.00, 1.20, 1.50, 2.00, 2.50",
+    "diameters_m": [
+      0.2,
+      0.25,
+      0.3,
+      0.4,
+      0.5,
+      0.6,
+      0.8,
+      1.0,
+      1.2,
+      1.5,
+      2.0,
+      2.5
+    ],
+    "write_diameters": true
+  },
+  "include": [
+    "conduits:network",
+    "storage:N4",
+    "weir:W1"
+  ],
+  "simulations_archived": [
+    {
+      "label": "Chicago 60 min",
+      "folder": "/home/user/harness/work/out/Simulations/2026-12-07_092900__Rete-e-opere-insieme-chicago__bgpivetf",
+      "inp": "modello_swmm.inp",
+      "out": "modello_swmm.out"
+    },
+    {
+      "label": "D 12 h",
+      "folder": "/home/user/harness/work/out/Simulations/2026-12-07_092900__Rete-e-opere-insieme-D12h__yeb8p7cx",
+      "inp": "modello_swmm.inp",
+      "out": "modello_swmm.out"
+    }
+  ],
+  "changed": [
+    "weir W1 crest 0.155 m, length 0.20 m",
+    "orifice C4 Ø 0.118 m",
+    "storage N4",
+    "3 conduit diameters in layer conduits"
+  ],
+  "completed_at": "2026-12-07_092900.217191",
+  "crs": "PROJCS[\"WGS 84 / UTM zone 33N\",GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AUTHORITY[\"EPSG\",\"4326\"]],PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"latitude_of_origin\",0],PARAMETER[\"central_meridian\",15],PARAMETER[\"scale_factor\",0.9996],PARAMETER[\"false_easting\",500000],PARAMETER[\"false_northing\",0],UNIT[\"metre\",1,AUTHORITY[\"EPSG\",\"9001\"]],AXIS[\"Easting\",EAST],AXIS[\"Northing\",NORTH],AUTHORITY[\"EPSG\",\"32633\"]]"
+}

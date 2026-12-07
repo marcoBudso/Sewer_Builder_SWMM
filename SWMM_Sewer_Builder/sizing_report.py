@@ -118,6 +118,11 @@ WARNINGS_IT = (
      r"it is the real maximum\.",
      "Invaso {}: la durata critica è la più breve provata ({}): aggiungere durate più brevi per essere certi del "
      "massimo."),
+    (r"Conduits above the (.+?) % filling limit with the Chicago storm: (.+?)\.",
+     "Condotte oltre il riempimento limite del {} % con la pioggia Chicago: {}."),
+    (r"Conduits already at the largest diameter of the catalogue \((.+?) m\): (.+?)\.",
+     "Condotte già al diametro più grande del catalogo ({} m): {}."),
+    (r"Conduits not sized in the last pass: (.+)", "Condotte non dimensionate nell'ultima passata: {}"),
     (r"Weir (.+?): crest and length not converged\.", "Sfioro {}: soglia e lunghezza non arrivate a convergenza."),
     (r"The sizes still changed in the last pass \((.*?)\): run again or allow more passes\.",
      "Le dimensioni sono cambiate ancora nell'ultima passata ({}): ripetere o ammettere più passate."),
@@ -1093,6 +1098,9 @@ def _size_text(r, kind, v, detail=None, area=True):
     """Size of a structure in the report language."""
     if not v:
         return "-"
+    if kind == "conduits":
+        return r.t("{} of {} enlarged, largest Ø {}", "{} di {} ingrandite, Ø massimo {}").format(
+            v.get("enlarged", 0), v.get("count", 0), r.n(v.get("max_diameter_m"), 2, "m"))
     if kind == "weir":
         return r.t("crest {} (el. {}), length {}", "soglia {} (quota {}), lunghezza {}").format(
             r.n(v.get("crest_m"), 3, "m"), r.n(v.get("crest_elevation"), 2, "m"), r.n(v.get("length_m"), 2, "m"))
@@ -1127,13 +1135,19 @@ def build_coordinated(record, folder, lang="en"):
     checks = record.get("checks") or {}
     details = record.get("details") or {}
     params = record.get("params") or {}
+    with_conduits = any(item["kind"] == "conduits" for item in structures)
     r.header(r.t("Coordinated sizing of the structures", "Dimensionamento coordinato delle opere"),
-             _subtitle(r, record, r.t("weirs, orifices, storages and pump stations sized together",
+             _subtitle(r, record, r.t("conduits, weirs, orifices, storages and pump stations sized together"
+                                      if with_conduits else "weirs, orifices, storages and pump stations sized together",
+                                      "condotte, sfiori, bocche tarate, invasi e sollevamenti dimensionati insieme"
+                                      if with_conduits else
                                       "sfiori, bocche tarate, invasi e sollevamenti dimensionati insieme")))
     r.lead("<b>{}</b> {}".format(r.t("In short.", "In sintesi."), r.t(
-        "{} structures sized together in {} pass(es) and {} SWMM simulations: {}. {}",
-        "{} opere dimensionate insieme in {} passata/e e {} simulazioni SWMM: {}. {}").format(
-        len(structures), len(passes), record.get("simulations"),
+        "{} structures{} sized together in {} pass(es) and {} SWMM simulations: {}. {}",
+        "{} opere{} dimensionate insieme in {} passata/e e {} simulazioni SWMM: {}. {}").format(
+        len(structures) - int(with_conduits),
+        r.t(" and the conduits of the network", " e le condotte della rete") if with_conduits else "",
+        len(passes), record.get("simulations"),
         r.t("the sizes are consistent with each other" if record.get("converged") else "the sizes were still changing",
             "le dimensioni sono coerenti tra loro" if record.get("converged") else "le dimensioni cambiavano ancora"),
         r.t("Every structure meets its target." if not record.get("warnings") else
@@ -1157,6 +1171,18 @@ def build_coordinated(record, folder, lang="en"):
             "Sfiori: soglia dalla portata di attivazione Qatt e lunghezza dal carico ammesso, corrette con SWMM. "
             "Invasi: volume dalla durata critica, bocca tarata di uscita al suo Qlim. Pompe: portata, pompe in "
             "servizio e avviamenti orari."),
+    ] + ([
+        r.t("At the end of every pass the circular conduits of the whole network are sized with the Chicago storm, "
+            "with every structure at its current size: the critical conduits (filling above {}, flooded node "
+            "upstream) are enlarged together along the catalogue, then each one is reduced again while the "
+            "network still meets the limits. The diameters entered are the smallest allowed; the pipe that "
+            "carries Qatt on from a weir is first made able to carry it within the filling limit.",
+            "Alla fine di ogni passata le condotte circolari di tutta la rete sono dimensionate con la pioggia "
+            "Chicago, con ogni opera alla sua dimensione corrente: le condotte critiche (riempimento oltre {}, "
+            "nodo esondato a monte) sono ingrandite insieme lungo il catalogo, poi ognuna viene ridotta di nuovo "
+            "finché la rete rispetta ancora i limiti. I diametri inseriti sono i minimi ammessi; la condotta che "
+            "porta a valle Qatt di uno sfioro viene prima resa capace di portarla entro il riempimento limite.").format(
+            r.n(params.get("max_fill_pct", 80.0), 0, "%"))] if with_conduits else []) + [
         r.t("The pass is repeated starting from the sizes found until no structure changes any more (at most {} passes).",
             "La passata si ripete partendo dalle dimensioni trovate finché nessuna opera cambia più (al massimo {} "
             "passate).").format(params.get("max_passes", "-")),
@@ -1179,9 +1205,24 @@ def build_coordinated(record, folder, lang="en"):
     r.h2(r.t("Design data of the structures", "Dati di progetto delle opere"))
     rows = []
     kinds = {"weir": r.t("Overflow weir", "Sfioro"), "orifice": r.t("Orifice", "Bocca tarata"),
-             "storage": r.t("Storage", "Invaso"), "pump": r.t("Pump station", "Sollevamento")}
+             "storage": r.t("Storage", "Invaso"), "pump": r.t("Pump station", "Sollevamento"),
+             "conduits": r.t("Conduits", "Condotte")}
+
+    def name(item):
+        if item["kind"] == "conduits":
+            return r.t("Conduits of the network", "Condotte della rete")
+        return kinds[item["kind"]] + " " + r.esc(item["id"])
+
     for item in structures:
         sid = item["id"]
+        if item["kind"] == "conduits":
+            catalogue = params.get("diameters_m") or []
+            rows.append([name(item), r.t("{} circular conduits", "{} condotte circolari").format(item.get("count", "-")),
+                         "Chicago", r.t("filling ≤ {}, flooding ≤ {} per node, catalogue Ø {} m",
+                                        "riempimento ≤ {}, esondazione ≤ {} per nodo, catalogo Ø {} m").format(
+                             r.n(params.get("max_fill_pct", 80.0), 0, "%"), r.n(params.get("max_flood_m3", 0.0), 1, "m³"),
+                             r.esc(" · ".join(r.n(d, 2) for d in catalogue)) if catalogue else "-")])
+            continue
         if item["kind"] == "weir":
             w = (params.get("weirs") or {}).get(sid) or {}
             data = r.t("{}, Qatt {}, head {}{}", "{}, Qatt {}, carico {}{}").format(
@@ -1198,7 +1239,7 @@ def build_coordinated(record, folder, lang="en"):
         else:
             data = r.t("start-ups ≤ {}/h, up to {} duty pumps", "avviamenti ≤ {}/h, fino a {} pompe in servizio").format(
                 r.n(params.get("max_starts_per_hour"), 0), params.get("max_duty_pumps", "-"))
-        rows.append([kinds[item["kind"]] + " " + r.esc(sid), r.t("node", "nodo") + " " + r.esc(item["node"]),
+        rows.append([name(item), r.t("node", "nodo") + " " + r.esc(item["node"]),
                      "Chicago" if item["rain"] == CHICAGO else r.t("rectangular", "rettangolari"), data])
     r.table([r.t("Structure", "Opera"), r.t("Position", "Posizione"), r.t("Storms", "Piogge"),
              r.t("Design data", "Dati")], rows)
@@ -1220,6 +1261,11 @@ def build_coordinated(record, folder, lang="en"):
         elif item["kind"] == "orifice":
             result = r.t("peak {} (Qlim {})", "picco {} (Qlim {})").format(
                 r.n(check.get("peak_lps"), 1, "L/s"), r.n(check.get("qmax_lps"), 1)) if check else "-"
+        elif item["kind"] == "conduits":
+            result = r.t("max filling {} (limit {}), {} above the limit, flooding {}",
+                         "riempimento max {} (limite {}), {} oltre il limite, esondazione {}").format(
+                r.n(check.get("max_fill_pct"), 0, "%"), r.n(check.get("fill_limit_pct"), 0, "%"),
+                len(check.get("critical_links") or []), r.n(check.get("flood_m3"), 1, "m³")) if check else "-"
         elif item["kind"] == "storage":
             result = r.t("max {} at D {}, level {}", "max {} a D {}, quota {}").format(
                 r.n(check.get("max_volume_m3"), 0, "m³"),
@@ -1229,14 +1275,14 @@ def build_coordinated(record, folder, lang="en"):
                 result += ", {} {}".format(r.esc(o), r.n(peak, 1, "L/s"))
         else:
             result = r.t("{} start-ups/h", "{} avviamenti/h").format(check.get("starts_per_hour", "-"))
-        rows.append([kinds[item["kind"]] + " " + r.esc(sid), size, result])
+        rows.append([name(item), size, result])
     r.table([r.t("Structure", "Opera"), r.t("Size", "Dimensione"), r.t("Check with the final sizes", "Verifica finale")], rows)
 
     if passes:
         r.h2(r.t("Sizes per pass", "Dimensioni per passata"))
         rows = []
         for item in structures:
-            row = [kinds[item["kind"]] + " " + r.esc(item["id"])]
+            row = [name(item)]
             for p in passes:
                 text = _size_text(r, item["kind"], (p.get("values") or {}).get(item["key"]), area=False)
                 row.append(text + (" <b>*</b>" if item["key"] in (p.get("changed") or []) else ""))
@@ -1244,6 +1290,34 @@ def build_coordinated(record, folder, lang="en"):
         r.table([r.t("Structure", "Opera")] + [r.t("Pass {} ({} sim.)", "Passata {} ({} sim.)").format(
             p["pass"], p.get("simulations", "-")) for p in passes], rows)
         r.p(r.t("* = changed in that pass.", "* = cambiata in quella passata."), "small")
+
+    conduits = record.get("conduits") or []
+    if with_conduits:
+        changed = [c for c in conduits if c.get("changed")]
+        r.h2(r.t("Conduit diameters", "Diametri delle condotte"))
+        if changed:
+            rows = [[r.esc(c["id"]), r.n(c.get("length_m"), 1), r.n(c["input_m"], 3), r.n(c["final_m"], 3)]
+                    for c in changed]
+            r.table([r.t("Conduit", "Condotta"), r.t("Length [m]", "Lunghezza [m]"),
+                     r.t("Ø entered [m]", "Ø inserito [m]"), r.t("Ø sized [m]", "Ø dimensionato [m]")],
+                    rows, numeric=(1, 2, 3))
+            r.p(r.t("{} of {} conduits changed; the others keep the diameter entered.",
+                    "{} di {} condotte modificate; le altre mantengono il diametro inserito.").format(
+                len(changed), len(conduits)), "small")
+        else:
+            r.p(r.t("Every conduit keeps the diameter entered.", "Ogni condotta mantiene il diametro inserito."))
+        layer = record.get("conduit_layer") or {}
+        if layer.get("written"):
+            r.p(r.t("The sized diameters were written into the conduit layer {} (fields {}); the diameters "
+                    "entered are kept in coordinated_diameters.csv.",
+                    "I diametri dimensionati sono stati scritti nel layer delle condotte {} (campi {}); i diametri "
+                    "inseriti restano in coordinated_diameters.csv.").format(
+                r.esc(layer.get("layer", "")), r.esc(", ".join(layer.get("fields") or []))), "small")
+        elif changed:
+            r.p(r.t("The sized diameters were not written into the conduit layer: they are in "
+                    "coordinated_diameters.csv and in the archived models.",
+                    "I diametri dimensionati non sono stati scritti nel layer delle condotte: sono in "
+                    "coordinated_diameters.csv e nei modelli archiviati."), "small")
 
     for item in structures:
         if item["kind"] != "storage":

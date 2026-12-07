@@ -366,8 +366,12 @@ def summarize(depth, inflow, weir_flow, down, crest, step_s):
     }
 
 
-def check(result, target, q_att_lps):
-    """(activation ok, head ok) for a simulation of the designed weir."""
+def check(result, target, q_att_lps, length=None):
+    """(activation ok, head ok) for a simulation of the designed weir.
+
+    The head is a limit: a weir already at its shortest length (``length``)
+    whose head stays below the design head is accepted (the conduit
+    downstream takes so much that the level never reaches it)."""
     activation = result["activation_lps"]
     if activation is None:
         # The weir never spilled: correct only if the downstream flow never reached Qatt.
@@ -375,6 +379,8 @@ def check(result, target, q_att_lps):
         return flow_ok, True
     flow_ok = abs(activation - q_att_lps) <= FLOW_TOLERANCE * q_att_lps
     head_ok = abs(result["max_head_m"] - target["head_m"]) <= HEAD_TOLERANCE * target["head_m"]
+    if not head_ok and length is not None and length <= MIN_LENGTH + 1e-6:
+        head_ok = result["max_head_m"] <= target["head_m"] * (1 + HEAD_TOLERANCE)
     return flow_ok, head_ok
 
 

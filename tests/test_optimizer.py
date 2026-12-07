@@ -458,3 +458,23 @@ def test_start_up_readers_agree_with_the_report(tmp_path):
     assert total >= 2 and seen <= total and 1 <= best <= seen
     assert pump_station.startups_per_hour(rpt, inp[:-4] + ".out", ["P1"])["P1"] <= total
     assert pump_station.startups_per_hour(rpt, "", ["P1"])["P1"] == total
+
+
+def test_search_can_start_above_the_base_diameters(tmp_path, flooded_model):
+    """start_diameters: the search starts from larger pipes (as in a later
+    pass of the coordinated sizing) and may shrink them down to the base
+    diameters, never below."""
+    inp, _rpt = flooded_model
+    start = optimizer.InpDocument.read(inp)
+    for index, tokens, comment in list(start.rows("XSECTIONS")):
+        start.set_tokens("XSECTIONS", index, [tokens[0], tokens[1], "1.500"] + tokens[3:], comment)
+    start_inp = str(tmp_path / "start.inp")
+    start.write(start_inp)
+    _run(start_inp, start_inp[:-4] + ".rpt", start_inp[:-4] + ".out")
+    links = list(optimizer.read_circular_diameters(inp))
+    settings = optimizer.OptimizerSettings(start_diameters={link: 1.5 for link in links})
+    result = optimizer.optimize(inp, start_inp[:-4] + ".rpt", str(tmp_path / "opt"), settings, _run)
+    assert result.feasible
+    final = optimizer.read_circular_diameters(result.best_inp)
+    assert all(0.4 - 1e-9 <= final[link] < 1.5 for link in links)
+    assert result.trials and all(t.action.startswith("Reduce") for t in result.trials)

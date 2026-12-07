@@ -25,7 +25,17 @@ This module sizes them together:
    it would push water back to the weir and spill it.  Optionally the storage
    volume is sized below the crest elevation (its useful depth is limited to
    the crest) so the two structures stay consistent.
-4. The whole pass is repeated, starting from the sizes of the previous pass,
+4. When the conduits are sized too (the "conduits" item), at the end of
+   every pass the circular conduit diameters of the whole network are
+   chosen from the catalogue with the Chicago storm, by the same search as
+   the conduit optimizer (critical conduits enlarged together, then reduced
+   again while the limits hold), on the network with every structure at its
+   current size: the pipes carry the flows that the weirs pass on, the
+   storages let out and the pumps deliver.  The diameters entered by the
+   user are the smallest allowed; a later pass may shrink a conduit that an
+   earlier pass enlarged.  The next pass sizes the structures again with the
+   new pipes (e.g. a weir crest depends on the pipe downstream of it).
+5. The whole pass is repeated, starting from the sizes of the previous pass,
    until no structure changes any more (within tolerances) or the pass limit
    is reached.  A final verification runs the Chicago storm and every
    rectangular storm with the final sizes and lists what still does not hold.
@@ -44,12 +54,13 @@ import shutil
 from . import pump_station as stations
 from . import storage_verification as sv
 from . import weir_sizing as ws
-from .optimizer import InpDocument, OptimizerSettings, _Network, hydraulic_metrics, optimize
+from .optimizer import InpDocument, OptimizerSettings, _Network, hydraulic_metrics, optimize, parse_report
 
 CHICAGO = "chicago"
 RECTANGULAR = "rectangular"
 MAX_PASSES = 4
 MANIFEST = "coordinated_sizing.json"
+CONDUITS_KEY = "conduits:network"
 CREST_TOLERANCE_M = 0.005
 LENGTH_TOLERANCE = 0.03
 DIAMETER_TOLERANCE = 0.02
@@ -248,7 +259,15 @@ def initial_state(doc):
                            "width": _float(x[3], 1.0) if x and len(x) > 3 else 1.0}
     orifices = {o: _float(xs[o][2], 0.1) for o in qmax_orifices(doc) if o in xs}
     storages = {s: [tuple(p) for p in points] for s, (_name, points) in storage_curves(doc).items()}
-    return {"weirs": weirs, "orifices": orifices, "storages": storages, "pumps": {}}
+    return {"weirs": weirs, "orifices": orifices, "storages": storages, "pumps": {},
+            "conduits": circular_conduits(doc)}
+
+
+def circular_conduits(doc):
+    """{conduit: diameter [m]} of the circular conduits."""
+    conduits = {t[0] for _i, t, _c in doc.rows("CONDUITS") if t}
+    return {t[0]: _float(t[2], 0.3) for _i, t, _c in doc.rows("XSECTIONS")
+            if len(t) >= 3 and t[0] in conduits and t[1].upper() == "CIRCULAR"}
 
 
 def compose(base, state, storm=None, settings=None, skip_pump=None):
@@ -268,6 +287,7 @@ def compose(base, state, storm=None, settings=None, skip_pump=None):
             tokens[4] = "{:.4f}".format(weir["offset"])
             tokens[5] = "{:.4f}".format(weir["coeff"])
             doc.set_tokens("WEIRS", index, tokens, comment)
+    conduits = state.get("conduits") or {}
     for index, t, comment in list(doc.rows("XSECTIONS")):
         if t[0] in state["weirs"] and len(t) >= 4:
             weir = state["weirs"][t[0]]
@@ -279,6 +299,11 @@ def compose(base, state, storm=None, settings=None, skip_pump=None):
         elif t[0] in state["orifices"] and len(t) >= 3:
             tokens = list(t)
             tokens[2] = "{:.6f}".format(state["orifices"][t[0]])
+            doc.set_tokens("XSECTIONS", index, tokens, comment)
+        elif t[0] in conduits and len(t) >= 3 and t[1].upper() == "CIRCULAR" and \
+                abs(_float(t[2], 0.0) - conduits[t[0]]) > 1e-9:
+            tokens = list(t)
+            tokens[2] = "{:.3f}".format(conduits[t[0]])
             doc.set_tokens("XSECTIONS", index, tokens, comment)
     curves = storage_curves(doc)
     for storage, points in state["storages"].items():
@@ -338,6 +363,17 @@ class Coordinator:
         self.log = log or (lambda text: None)
         self.structures = find_structures(self.base, self.params.get("storage_roles"), include)
         self.state = initial_state(self.base)
+        self.input_diameters = dict(self.state["conduits"])
+        # Smallest diameters allowed by the structures (the pipe that carries
+        # Qatt on from a weir), on top of the ones entered by the user.
+        self.min_diameters = {}
+        if self.params.get("size_conduits") or (include is not None and CONDUITS_KEY in include):
+            if not self.input_diameters:
+                raise ValueError("The model has no circular conduit to size.")
+            # Last in every pass: the pipes are sized for the flows that the
+            # structures above them, already sized, let through.
+            self.structures.append({"kind": "conduits", "id": "network", "node": None, "rain": CHICAGO,
+                                    "key": CONDUITS_KEY, "below": 0, "count": len(self.input_diameters)})
         self.links = link_ends(self.base)
         self.nodes = node_table(self.base)
         self.simulations = 0
@@ -375,10 +411,11 @@ class Coordinator:
         a, b = self.nodes[conduit[1]], self.nodes[conduit[2]]
         length = max(_float(conduit[3], 1.0), 1e-6)
         drop = a["invert"] + _float(conduit[5], 0.0) - b["invert"] - _float(conduit[6], 0.0)
-        pipe = {"shape": xs[1].upper(), "geom1": _float(xs[2], 0.3), "geom2": _float(xs[3], 0.0) if len(xs) > 3 else 0.0,
+        # The pipe as it is now: the conduit sizing may have changed it.
+        pipe = {"shape": xs[1].upper(), "geom1": self.state["conduits"].get(down, _float(xs[2], 0.3)), "geom2": _float(xs[3], 0.0) if len(xs) > 3 else 0.0,
                 "slope": max(drop / length, ws.MIN_SLOPE), "n": _float(conduit[4], 0.013), "id": down,
                 "length": length}
-        incoming = [_float(t[2], 0.0) for _i, t, _c in self.base.rows("XSECTIONS")
+        incoming = [self.state["conduits"].get(t[0], _float(t[2], 0.0)) for _i, t, _c in self.base.rows("XSECTIONS")
                     if t[0] in self.links and self.links[t[0]][1] == start and self.links[t[0]][2] == "CONDUITS"]
         storage = None
         curves = storage_curves(self.base)
@@ -398,6 +435,7 @@ class Coordinator:
         folder = self._folder("pass_{}".format(pass_no), item["key"].replace(":", "_"))
         weir = self.state["weirs"][weir_id]
         q_att = float(p["q_att_lps"])
+        self.fit_weir_pipe(weir_id, ctx, q_att, pass_no)
 
         def run(label, crest, length, target):
             trial = copy.deepcopy(self.state)
@@ -427,7 +465,7 @@ class Coordinator:
                 pass_no, weir_id, round_no, crest, length))
             result = run("round_{}".format(round_no), crest, length, target)
             history.append((crest, result["activation_lps"]))
-            flow_ok, head_ok = ws.check(result, target, q_att)
+            flow_ok, head_ok = ws.check(result, target, q_att, length)
             rounds.append({"pass": pass_no, "round": round_no, "crest_m": crest, "length_m": length,
                            "activation_lps": result["activation_lps"], "max_head_m": result["max_head_m"],
                            "max_backflow_lps": result["max_backflow_lps"], "spilled_m3": result["spilled_m3"],
@@ -468,6 +506,33 @@ class Coordinator:
                      q_att, final["max_head_m"] if final else 0.0, target["head_m"],
                      "" if converged else " - NOT converged"))
         shutil.rmtree(folder, ignore_errors=True)
+
+    def sizes_conduits(self):
+        return any(s["kind"] == "conduits" for s in self.structures)
+
+    def fit_weir_pipe(self, weir_id, ctx, q_att, pass_no):
+        """When the conduits are sized too, the pipe downstream of a weir must
+        at least carry Qatt within the filling limit (the crest is set on that
+        flow): it is enlarged along the catalogue if needed, and it is never
+        made smaller than that by the conduit sizing."""
+        down, pipe = ctx["down"], ctx["pipe"]
+        if not self.sizes_conduits() or down not in self.state["conduits"] or pipe["shape"] != "CIRCULAR":
+            return
+        limit = min(max(self.settings.max_fill_pct / 100.0, 0.05), 0.938)
+        sizes = sorted(float(d) for d in self.settings.diameters_m)
+        diameter = pipe["geom1"]
+        while ws.manning_flow(dict(pipe, geom1=diameter), limit * diameter) * 1000.0 < q_att:
+            bigger = next((d for d in sizes if d > diameter + 1e-9), None)
+            if bigger is None:
+                break
+            diameter = bigger
+        self.min_diameters[down] = max(diameter, self.min_diameters.get(down, 0.0))
+        if diameter > pipe["geom1"] + 1e-9:
+            self.log("Pass {} - weir {}: conduit {} enlarged from Ø {:.2f} to {:.2f} m to carry Qatt {:.1f} L/s "
+                     "within the {:g} % filling limit.".format(pass_no, weir_id, down, pipe["geom1"], diameter,
+                                                               q_att, self.settings.max_fill_pct))
+            self.state["conduits"][down] = diameter
+            pipe["geom1"] = diameter
 
     @staticmethod
     def _weir_values(ctx, crest, length, target, old):
@@ -685,6 +750,79 @@ class Coordinator:
         self.run_solver(inp, rpt, out)
         self.simulations += 1
 
+    # --------------------------------------------------------- conduits --
+    def conduit_settings(self):
+        settings = copy.copy(self.settings)
+        settings.optimize_conduits = True
+        settings.optimize_pumps = False
+        settings.pump_ids = ()
+        settings.pump_min_flow = {}
+        settings.start_diameters = dict(self.state["conduits"])
+        if self.params.get("conduit_max_simulations"):
+            settings.max_simulations = int(self.params["conduit_max_simulations"])
+        return settings
+
+    def size_conduits(self, item, pass_no):
+        """Circular conduit diameters of the whole network, Chicago storm,
+        every structure at its current size (see the module docstring)."""
+        folder = self._folder("pass_{}".format(pass_no), "conduits")
+        os.makedirs(folder, exist_ok=True)
+        # The diameters entered by the user are the smallest allowed.
+        floor = copy.deepcopy(self.state)
+        floor["conduits"] = {link: max(d, self.min_diameters.get(link, 0.0))
+                             for link, d in self.input_diameters.items()}
+        base_inp = os.path.join(folder, "input_diameters.inp")
+        compose(self.base, floor, self.chicago, self.settings).write(base_inp)
+        self.progress("Pass {} · conduits: network with the Chicago storm".format(pass_no))
+        _inp, rpt, _out = self.simulate(compose(self.base, self.state, self.chicago, self.settings),
+                                        os.path.join(folder, "start"))
+        progress = self.progress
+
+        def step(run, action, metrics):
+            progress("Pass {} · conduits · run {}: {}".format(pass_no, run, action))
+
+        before = dict(self.state["conduits"])
+        try:
+            result = optimize(base_inp, rpt, os.path.join(folder, "trials"), self.conduit_settings(),
+                              self._counted_solver, step)
+        except ValueError as error:
+            # E.g. an unstable run while the structures are still far from
+            # their size: keep the pipes and try again next pass.
+            self.log("Pass {} - conduits not sized in this pass: {}".format(pass_no, error))
+            self.details.setdefault(item["key"], {})["error"] = str(error)
+            shutil.rmtree(folder, ignore_errors=True)
+            return
+        for link in self.state["conduits"]:
+            if link in result.design:
+                self.state["conduits"][link] = float(result.design[link])
+        final = hydraulic_metrics(result.best_rpt, self.settings, set(self.links_of("CONDUITS")))
+        changed = sorted(link for link, d in self.state["conduits"].items() if abs(d - before[link]) > 1e-9)
+        enlarged = sorted(link for link, d in self.state["conduits"].items()
+                          if d > self.input_diameters[link] + 1e-9)
+        record = self.details.setdefault(item["key"], {"rounds": []})
+        record.pop("error", None)
+        record.update(feasible=result.feasible, enlarged=len(enlarged), count=len(self.input_diameters),
+                      flood_m3=final["flood_m3"], overload_pct=final["overload_pct"],
+                      critical_links=final["critical_links"], flooded_nodes=final["flooded_nodes"],
+                      catalogue_m=sorted(float(d) for d in self.settings.diameters_m))
+        record["rounds"].append({"pass": pass_no, "trials": result.simulations, "changed": changed,
+                                 "enlarged": len(enlarged), "feasible": result.feasible,
+                                 "flood_m3": final["flood_m3"], "overload_pct": final["overload_pct"]})
+        self.log("Pass {} - conduits: {} of {} enlarged above the input diameter, {} changed in this pass, "
+                 "{} trial runs{}.".format(pass_no, len(enlarged), len(self.input_diameters), len(changed),
+                                          result.simulations, "" if result.feasible else " - limits NOT met"))
+        shutil.rmtree(folder, ignore_errors=True)
+
+    def links_of(self, section):
+        return [link for link, (_a, _b, s) in self.links.items() if s == section]
+
+    def conduit_table(self):
+        """[{id, length_m, input_m, final_m, changed}] of the circular conduits."""
+        lengths = {t[0]: _float(t[3], 0.0) for _i, t, _c in self.base.rows("CONDUITS") if len(t) >= 4}
+        return [{"id": link, "length_m": lengths.get(link), "input_m": self.input_diameters[link],
+                 "final_m": d, "changed": abs(d - self.input_diameters[link]) > 1e-9}
+                for link, d in self.state["conduits"].items()]
+
     # ------------------------------------------------------------ passes --
     def snapshot(self):
         return copy.deepcopy(self.state)
@@ -712,6 +850,9 @@ class Coordinator:
             elif item["kind"] == "pump":
                 if _pump_design(before["pumps"].get(sid), sid) != _pump_design(self.state["pumps"].get(sid), sid):
                     changed.append(key)
+            elif item["kind"] == "conduits":
+                if any(abs(d - before["conduits"].get(link, d)) > 1e-9 for link, d in self.state["conduits"].items()):
+                    changed.append(key)
         return changed
 
     def summary(self):
@@ -738,17 +879,19 @@ class Coordinator:
                 values[item["key"]] = {"factor": d.get("factor", 1.0), "duty_pumps": d.get("duty_pumps", 1),
                                        "flow_per_pump": d.get("flow_per_pump"),
                                        "starts_per_hour": d.get("starts_per_hour")}
+            elif item["kind"] == "conduits":
+                values[item["key"]] = conduit_values(self.input_diameters, self.state["conduits"])
         return values
 
     def run(self):
         if not self.structures:
-            raise ValueError("There is no weir, storage, flow-limited orifice or pump station to size.")
+            raise ValueError("There is no weir, storage, flow-limited orifice, pump station or conduit to size.")
         self.log("Coordinated sizing, upstream to downstream: " + ", ".join(
             "{} ({})".format(s["key"], "Chicago" if s["rain"] == CHICAGO else "rectangular storms")
             for s in self.structures))
         max_passes = max(1, int(self.params.get("max_passes") or MAX_PASSES))
         sizers = {"weir": self.size_weir, "orifice": self.size_orifice,
-                  "storage": self.size_storage, "pump": self.size_pump}
+                  "storage": self.size_storage, "pump": self.size_pump, "conduits": self.size_conduits}
         converged = False
         for pass_no in range(1, max_passes + 1):
             before = self.snapshot()
@@ -815,6 +958,26 @@ class Coordinator:
                 if limit and checks[key]["starts_per_hour"] > limit:
                     warnings.append("Pump station {}: {} start-ups per hour (limit {:g}).".format(
                         sid, checks[key]["starts_per_hour"], limit))
+        conduit_item = next((s for s in self.structures if s["kind"] == "conduits"), None)
+        if conduit_item is not None:
+            fills = parse_report(rpt)[0]
+            circular = self.state["conduits"]
+            largest = max(float(d) for d in self.settings.diameters_m) if self.settings.diameters_m else None
+            checks[CONDUITS_KEY] = {
+                "max_fill_pct": max(((fills.get(c) or {}).get("fill_ratio") or 0.0) * 100.0 for c in circular),
+                "fill_limit_pct": self.settings.max_fill_pct, "critical_links": metrics["critical_links"],
+                "flooded_nodes": metrics["flooded_nodes"], "flood_m3": metrics["flood_m3"],
+                "feasible": metrics["feasible"], **conduit_values(self.input_diameters, circular)}
+            if metrics["critical_links"]:
+                warnings.append("Conduits above the {:g} % filling limit with the Chicago storm: {}.".format(
+                    self.settings.max_fill_pct, ", ".join(metrics["critical_links"])))
+            at_top = sorted(c for c in metrics["critical_links"]
+                            if largest is not None and circular.get(c, 0.0) >= largest - 1e-9)
+            if at_top:
+                warnings.append("Conduits already at the largest diameter of the catalogue ({:.2f} m): {}.".format(
+                    largest, ", ".join(at_top)))
+            if (self.details.get(CONDUITS_KEY) or {}).get("error"):
+                warnings.append("Conduits not sized in the last pass: {}".format(self.details[CONDUITS_KEY]["error"]))
         if metrics["flooded_nodes"]:
             warnings.append("Chicago storm: flooding {:.1f} m³ at {}.".format(
                 metrics["flood_m3"], ", ".join(metrics["flooded_nodes"])))
@@ -890,6 +1053,7 @@ class Coordinator:
             "warnings": warnings, "converged": self.converged, "simulations": self.simulations,
             "files": files, "chicago": {"duration_min": self.chicago.duration_min},
             "durations": [s.duration_min for s in self.rectangular],
+            "conduits": self.conduit_table() if conduit_item is not None else [],
         }
 
     def pump_stations(self):
@@ -955,6 +1119,15 @@ def _next_diameter(diameter, qlim, peak):
     return max(0.001, min(5.0, max(diameter * 0.5, min(diameter * 2.0, calculated))))
 
 
+def conduit_values(inputs, diameters):
+    """Short values of the conduit diameters: how many were enlarged, the
+    largest one and every diameter."""
+    enlarged = [c for c, d in diameters.items() if d > inputs.get(c, d) + 1e-9]
+    return {"count": len(diameters), "enlarged": len(enlarged),
+            "max_diameter_m": max(diameters.values(), default=None),
+            "diameters": dict(diameters)}
+
+
 def _pump_design(design, pump):
     """Pump design without the entries that leave the station as entered."""
     design = dict(design or {})
@@ -1004,6 +1177,9 @@ def _structure_values(kind, values):
     if kind == "pump":
         return "{} x {:.1f} L/s, {} start-ups/h".format(
             values.get("duty_pumps", 1), values.get("flow_per_pump") or 0.0, values.get("starts_per_hour"))
+    if kind == "conduits":
+        return "{} of {} enlarged, largest Ø {:.2f} m".format(
+            values.get("enlarged", 0), values.get("count", 0), values.get("max_diameter_m") or 0.0)
     return ""
 
 
@@ -1027,6 +1203,10 @@ def _check_text(kind, check):
         return text
     if kind == "pump":
         return "{} start-ups/h".format(check.get("starts_per_hour"))
+    if kind == "conduits":
+        return "max filling {:.0f} % (limit {:g} %), {} above the limit, flooding {:.1f} m³".format(
+            check.get("max_fill_pct") or 0.0, check.get("fill_limit_pct") or 0.0,
+            len(check.get("critical_links") or []), check.get("flood_m3") or 0.0)
     return ""
 
 
@@ -1038,7 +1218,8 @@ def summary_rows(record):
     rows = []
     for item in record.get("structures") or []:
         key = item["key"]
-        row = [key.replace(":", " "), "Chicago" if item["rain"] == CHICAGO else "rectangular",
+        label = "conduits (network)" if item["kind"] == "conduits" else key.replace(":", " ")
+        row = [label, "Chicago" if item["rain"] == CHICAGO else "rectangular",
                _check_text(item["kind"], (record.get("checks") or {}).get(key))]
         for p in passes:
             text = _structure_values(item["kind"], (p.get("values") or {}).get(key))
@@ -1059,4 +1240,18 @@ def write_csv(path, record):
         writer.writerow(["* = changed in that pass"])
         for warning in record.get("warnings") or []:
             writer.writerow(["Warning", warning])
+    return path
+
+
+def write_conduits_csv(path, record):
+    """Diameters of the conduits before and after the sizing (also the
+    record of what was written into the conduit layer)."""
+    import csv
+
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle, delimiter=";")
+        writer.writerow(["conduit", "length_m", "input_diameter_m", "sized_diameter_m", "changed"])
+        for row in record.get("conduits") or []:
+            writer.writerow([row["id"], "{:.2f}".format(row.get("length_m") or 0.0), "{:.3f}".format(row["input_m"]),
+                             "{:.3f}".format(row["final_m"]), "YES" if row["changed"] else "NO"])
     return path

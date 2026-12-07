@@ -136,3 +136,14 @@ def test_swmm_verification_converges(tmp_path):
     assert result["max_head_m"] == pytest.approx(0.30, rel=ws.HEAD_TOLERANCE)
     assert result["max_inflow_lps"] == pytest.approx(600.0, rel=0.02)
     assert result["spilled_m3"] > 0
+
+
+def test_head_below_the_design_head_is_accepted_at_the_shortest_length():
+    from SWMM_Sewer_Builder import weir_sizing as ws_mod
+    target = {"head_m": 0.30}
+    result = {"activation_lps": 59.5, "max_head_m": 0.25, "max_down_lps": 300.0}
+    assert ws_mod.check(result, target, 60.0) == (True, False)
+    assert ws_mod.check(result, target, 60.0, 1.0) == (True, False)
+    assert ws_mod.check(result, target, 60.0, ws_mod.MIN_LENGTH) == (True, True)
+    # Above the design head it is never accepted.
+    assert ws_mod.check(dict(result, max_head_m=0.4), target, 60.0, ws_mod.MIN_LENGTH) == (True, False)

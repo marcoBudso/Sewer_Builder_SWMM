@@ -14,6 +14,7 @@ CASES = [
     ("optimization", "optimization_pumps.json", "Pump station sizing", "Dimensionamento dei sollevamenti"),
     ("optimization", "optimization_conduits.json", "Conduit and pump sizing", "Dimensionamento di condotte e pompe"),
     ("coordinated", "coordinated_sizing.json", "Coordinated sizing", "Dimensionamento coordinato"),
+    ("coordinated", "coordinated_conduits.json", "Coordinated sizing", "Dimensionamento coordinato"),
 ]
 
 
@@ -71,3 +72,21 @@ def test_default_file_names():
 def test_missing_manifest_is_refused(tmp_path):
     with pytest.raises(ValueError):
         sr.load_record(tmp_path)
+
+
+def test_coordinated_report_with_conduits(tmp_path):
+    _kind, record = sr.load_record(_folder(tmp_path, "coordinated", "coordinated_conduits.json"))
+    italian = sr.build_coordinated(record, "x", "it").html(700)
+    english = sr.build_coordinated(record, "x", "en").html(700)
+    assert "Diametri delle condotte" in italian and "Condotte della rete" in italian
+    assert "Conduit diameters" in english and "written into the conduit layer" in english
+    for row in record["conduits"]:
+        assert row["id"] in english
+
+
+def test_conduit_warnings_are_translated():
+    report = sr.Report("it")
+    assert report.warning("Conduits above the 80 % filling limit with the Chicago storm: C1, C2.") == \
+        "Condotte oltre il riempimento limite del 80 % con la pioggia Chicago: C1, C2."
+    assert report.warning("Conduits already at the largest diameter of the catalogue (2.50 m): C9.").startswith(
+        "Condotte già al diametro più grande del catalogo (2,50 m)")

@@ -172,3 +172,47 @@ def test_pump_station_takes_the_flow_passed_on_by_the_weir(tmp_path):
     assert headers[:3] == ["Structure", "Storms", "Final check"] and headers[-1].startswith("Pass") and len(rows) == 3
     path = co.write_csv(tmp_path / "summary.csv", result)
     assert "pump P1" in path.read_text()
+
+
+def test_conduits_are_sized_in_the_same_loop(tmp_path):
+    """DN250 pipes cannot carry the storm nor Qatt on from the weir: the
+    coordinated sizing enlarges them along the catalogue in the same passes
+    that size the weir and the storage, and every check holds at the end."""
+    nodes, conduits, *rest = network()
+    for c in conduits:
+        c["geom1"] = c["diam_m"] = 0.25
+    doc, chicago, rect = storms((nodes, conduits, *rest), durations=(30, 60, 120, 240, 720, 1440))
+    params = {"weirs": {"W1": {"q_att_lps": 60.0, "max_head_m": 0.3}}, "max_passes": 5, "size_conduits": True}
+    logs = []
+    coordinator = co.Coordinator(doc, str(tmp_path / "work"), chicago, rect, params, _run, log=logs.append)
+    assert [s["key"] for s in coordinator.structures][-1] == co.CONDUITS_KEY
+    result = coordinator.run()
+    assert result["converged"], result["warnings"]
+    check = result["checks"][co.CONDUITS_KEY]
+    assert check["feasible"] and not check["critical_links"] and check["max_fill_pct"] <= 80.0 + 1e-6
+    table = {row["id"]: row for row in result["conduits"]}
+    assert all(row["input_m"] == pytest.approx(0.25) and row["final_m"] >= 0.25 for row in table.values())
+    assert any(row["changed"] for row in table.values())
+    # The pipe downstream of the weir was first made able to carry Qatt.
+    assert any("to carry Qatt" in line for line in logs)
+    # The weir is sized on the final pipe and still starts at Qatt.
+    weir = result["checks"]["weir:W1"]
+    assert weir["activation_lps"] == pytest.approx(60.0, rel=ws.FLOW_TOLERANCE)
+    assert result["checks"]["storage:N4"]["flooding_m3"] < 0.01
+    # The final diameters are in the composed model.
+    final = co.circular_conduits(co.compose(doc, coordinator.state))
+    assert final == {k: pytest.approx(row["final_m"]) for k, row in table.items()}
+    headers, rows = co.summary_rows(result)
+    assert rows[-1][0] == "conduits (network)" and "enlarged" in rows[-1][-1]
+    path = co.write_conduits_csv(tmp_path / "conduits.csv", result)
+    assert "C1;80.00;0.250" in path.read_text()
+
+
+def test_conduits_alone_and_left_out(tmp_path):
+    doc, chicago, rect = storms(network(), durations=(60,))
+    # Not asked: the structures only, diameters untouched.
+    plain = co.Coordinator(doc, str(tmp_path / "a"), chicago, rect, {}, _run)
+    assert co.CONDUITS_KEY not in [s["key"] for s in plain.structures]
+    # Only the conduits ticked: one item, as with include from the plugin.
+    only = co.Coordinator(doc, str(tmp_path / "b"), chicago, rect, {}, _run, include={co.CONDUITS_KEY})
+    assert [s["key"] for s in only.structures] == [co.CONDUITS_KEY]

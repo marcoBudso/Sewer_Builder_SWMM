@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- The coordinated sizing now sizes the conduit diameters too ("Conduit
+  diameters of the whole network" row, ticked by default): at the end of every
+  pass the circular conduits are chosen from the catalogue with the Chicago
+  storm, by the same search as "Size conduits from results…", on the network
+  with every structure at its current size, so network, weirs, storages and
+  pumps converge together in one run. The diameters entered are the smallest
+  allowed (a later pass may shrink a conduit an earlier pass enlarged); the pipe
+  that carries Qatt on from a weir is first made able to carry it within the
+  filling limit. Filling limit, allowable flooding and catalogue are in the
+  coordinated window. The sized diameters are written into the conduit layer
+  (every diameter field it has, m or mm; conduit shape overrides and manual
+  conduits in Manual SWMM additions), with the entered ones kept in
+  coordinated_diameters.csv; untick the option to leave the layer as it is.
+  Summary window, coordinated_sizing.json and PDF report list the diameters.
+  The single-element tools are unchanged.
+- Weir sizing: a weir already at its shortest length (0.20 m) whose head stays
+  below the design head is accepted, instead of being reported as not
+  converged (the conduit downstream takes so much that the level never
+  reaches the design head).
+
 - PDF report of every sizing, in English or Italian: "Export report (PDF)…" in
   the summary window of each sizing (overflow weir, storage verification,
   conduit/pump sizing, coordinated sizing) and in Results next to "Open sizing

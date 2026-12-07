@@ -2968,6 +2968,23 @@ class SWMMOptimizationDialog(QDialog):
         return OptimizerSettings(**values)
 
 
+def parse_diameter_catalogue(text):
+    """Diameters [m] of a comma-separated catalogue (decimal comma accepted
+    when the values are separated by semicolons or spaces)."""
+    raw = str(text or "").strip()
+    if ";" in raw:
+        values = [v.replace(",", ".") for v in raw.split(";")]
+    else:
+        values = re.split(r"[,\s]+", raw)
+    try:
+        diameters = sorted({float(v) for v in values if v.strip()})
+    except ValueError:
+        raise ValueError("The diameter catalogue must be numbers in metres separated by commas.")
+    if not diameters or diameters[0] <= 0:
+        raise ValueError("Enter at least one available diameter greater than zero.")
+    return diameters
+
+
 def automatic_outfall_node(conduits, other_links, extra_outfalls):
     """The main outfall node: the single node where the network ends.
 
@@ -4465,13 +4482,13 @@ class SewerSWMMBuilderDialog(QDialog):
         self.btn_coordinated_sizing = QPushButton("Size all structures together…")
         self.btn_coordinated_sizing.setStyleSheet(PRIMARY_BUTTON_STYLE)
         self.btn_coordinated_sizing.setToolTip(
-            "Size every weir, storage (with its outlet orifice) and pump station on whole-network SWMM "
-            "runs, from upstream to downstream, repeating until no size changes.")
+            "Size every weir, storage (with its outlet orifice), pump station and the conduit diameters "
+            "on whole-network SWMM runs, from upstream to downstream, repeating until no size changes.")
         self.btn_coordinated_sizing.clicked.connect(self.open_coordinated_sizing_dialog)
         coordinated_row.addWidget(self.btn_coordinated_sizing)
         coordinated_note = QLabel(
             "Upstream → downstream until nothing changes.\n"
-            "Chicago for weirs and pumps · rectangular durations for storages")
+            "Chicago for conduits, weirs and pumps · rectangular durations for storages")
         coordinated_note.setStyleSheet(NOTE_STYLE)
         coordinated_row.addWidget(coordinated_note)
         coordinated_row.addStretch()
@@ -11303,7 +11320,7 @@ class SewerSWMMBuilderDialog(QDialog):
                     step("Round {}: crest {:.3f} m, length {:.2f} m".format(round_no, crest, length))
                     result = simulate(f"round_{round_no}", crest, length, target)
                     history.append((crest, result["activation_lps"]))
-                    flow_ok, head_ok = check(result, target, q_att)
+                    flow_ok, head_ok = check(result, target, q_att, length)
                     rounds.append({
                         "round": round_no, "crest_m": crest, "length_m": length,
                         "activation_lps": result["activation_lps"], "max_head_m": result["max_head_m"],
@@ -11436,6 +11453,11 @@ class SewerSWMMBuilderDialog(QDialog):
         for item in self.pump_definitions:
             rows.append(("pump:{}".format(item.get("pump_id")), "pump", str(item.get("pump_id")),
                          "Pump station {} (wet well {})".format(item.get("pump_id"), item.get("from_node"))))
+        # The pipes come last in every pass: they are sized for the flows the
+        # structures above them let through.
+        rows.append(("conduits:network", "conduits", "network",
+                     "Conduit diameters of the whole network (circular, from the catalogue; "
+                     "after the structures in every pass)"))
         return rows
 
     def open_coordinated_sizing_dialog(self):
@@ -11461,8 +11483,12 @@ class SewerSWMMBuilderDialog(QDialog):
             "the structures above it let through, and checked against the ones below it. Overflow weirs "
             "(activation flow Qatt), flow-limited orifices and pump stations are sized with the Chicago "
             "storm; storages and the orifice at their outlet with the rectangular storms of several "
-            "durations. The single-element tools (weir sizing, storage verification, optimizer) stay "
-            "available to size one structure at a time. The result is written as a new revision.")
+            "durations. When 'Conduit diameters' is ticked, at the end of every pass the circular conduits "
+            "are sized too (Chicago storm, filling limit and catalogue below), on the network with every "
+            "structure at its current size, so network and structures converge together. The single-element "
+            "tools (conduits, weir sizing, storage verification, pumps) stay available to size one element "
+            "at a time. The structures are written as a new revision; the diameters can be written into the "
+            "conduit layer.")
         note.setWordWrap(True)
         layout.addWidget(note)
         table = self.tbl_coordinated = QTableWidget(len(rows), 7)
@@ -11557,6 +11583,31 @@ class SewerSWMMBuilderDialog(QDialog):
         self.spn_co_pumps.setRange(1, 6)
         self.spn_co_pumps.setValue(int(memory.get("max_duty_pumps", 3)))
         form.addRow("Duty pumps per station (max):", self.spn_co_pumps)
+        self.spn_co_fill = QDoubleSpinBox()
+        self.spn_co_fill.setRange(1.0, 200.0)
+        self.spn_co_fill.setSuffix(" %")
+        self.spn_co_fill.setValue(float(memory.get("max_fill_pct", 80.0)))
+        form.addRow("Conduits · maximum filling:", self.spn_co_fill)
+        self.spn_co_flood = QDoubleSpinBox()
+        self.spn_co_flood.setRange(0.0, 1000000.0)
+        self.spn_co_flood.setDecimals(3)
+        self.spn_co_flood.setSuffix(" m³/node")
+        self.spn_co_flood.setValue(float(memory.get("max_flood_m3", 0.0)))
+        form.addRow("Conduits · allowable flooding:", self.spn_co_flood)
+        self.txt_co_diameters = QLineEdit(memory.get(
+            "diameters", "0.20, 0.25, 0.30, 0.40, 0.50, 0.60, 0.80, 1.00, 1.20, 1.50, 2.00, 2.50"))
+        self.txt_co_diameters.setToolTip(
+            "Available internal diameters in metres, separated by commas. The diameters of the conduit "
+            "layer are the smallest allowed: a conduit is never made smaller than entered.")
+        form.addRow("Conduits · diameter catalogue [m]:", self.txt_co_diameters)
+        self.chk_co_write_diameters = QCheckBox(
+            "Write the sized diameters into the conduit layer (the entered ones are kept in a CSV)")
+        self.chk_co_write_diameters.setChecked(memory.get("write_diameters", True))
+        self.chk_co_write_diameters.setToolTip(
+            "So that the next simulation, a new coordinated sizing or any single-element tool starts from "
+            "the sized network. Off: the diameters are only in the results (archived models, results layer, "
+            "coordinated_diameters.csv).")
+        form.addRow(self.chk_co_write_diameters)
         layout.addLayout(form)
         buttons = QHBoxLayout()
         run = QPushButton("Size all structures together")
@@ -11602,6 +11653,12 @@ class SewerSWMMBuilderDialog(QDialog):
             "max_passes": int(self.spn_co_passes.value()),
             "max_starts_per_hour": float(self.spn_co_starts.value()),
             "max_duty_pumps": int(self.spn_co_pumps.value()),
+            "size_conduits": include.get("conduits:network", False),
+            "max_fill_pct": float(self.spn_co_fill.value()),
+            "max_flood_m3": float(self.spn_co_flood.value()),
+            "diameters": self.txt_co_diameters.text(),
+            "diameters_m": parse_diameter_catalogue(self.txt_co_diameters.text()),
+            "write_diameters": self.chk_co_write_diameters.isChecked(),
         }
         self.coordinated_memory = {k: v for k, v in params.items() if k != "duration_list"}
         return params
@@ -11663,7 +11720,9 @@ class SewerSWMMBuilderDialog(QDialog):
         with open(base_inp, "w", encoding="utf-8") as handle:
             handle.write(chicago_text)
         optimizer_settings = OptimizerSettings(
-            max_starts_per_hour=params["max_starts_per_hour"], max_duty_pumps=params["max_duty_pumps"])
+            max_starts_per_hour=params["max_starts_per_hour"], max_duty_pumps=params["max_duty_pumps"],
+            max_fill_pct=params.get("max_fill_pct", 80.0), max_flood_m3=params.get("max_flood_m3", 0.0),
+            diameters_m=tuple(params.get("diameters_m") or OptimizerSettings().diameters_m))
         progress = QProgressDialog("Preparing coordinated sizing...", "Cancel", 0, 0, self)
         progress.setWindowTitle("Coordinated sizing")
         progress.setWindowModality(Qt.WindowModal)
@@ -11682,7 +11741,16 @@ class SewerSWMMBuilderDialog(QDialog):
                 settings=optimizer_settings, progress=step, log=self.log_msg, include=include)
             result = coordinator.run()
             step("Writing the sized structures into the model...")
+            conduit_layer = None
+            if result.get("conduits"):
+                co.write_conduits_csv(Path(base) / "coordinated_diameters.csv", result)
+                if params.get("write_diameters"):
+                    conduit_layer = self._write_coordinated_diameters(result["conduits"])
             changed = self._write_coordinated_sizes(result)
+            if conduit_layer and (conduit_layer.get("written") or conduit_layer.get("additions")):
+                changed.append("{} conduit diameters{}".format(
+                    conduit_layer["written"] + conduit_layer["additions"],
+                    " in layer " + conduit_layer["layer"] if conduit_layer.get("written") else ""))
             applied = self._capture_additions()
             # Archive the final runs: the Chicago storm and the critical
             # rectangular storm of every storage.
@@ -11714,6 +11782,8 @@ class SewerSWMMBuilderDialog(QDialog):
             progress.close()
             shutil.rmtree(work, ignore_errors=True)
         record = {k: v for k, v in result.items() if k != "files"}
+        if conduit_layer:
+            record["conduit_layer"] = conduit_layer
         record.update(schema=1, name=name, params={k: v for k, v in params.items() if k != "include"},
                       include=sorted(include), simulations_archived=archived, changed=changed,
                       completed_at=datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"), crs=crs_wkt)
@@ -11803,6 +11873,64 @@ class SewerSWMMBuilderDialog(QDialog):
         self.log_msg("Coordinated sizing written into the model (new revision): " + "; ".join(changed) + ".")
         return changed
 
+    def _write_coordinated_diameters(self, conduits):
+        """Write the sized diameters where the model reads them: a conduit
+        shape override or a manual conduit (Manual SWMM additions, new
+        revision), otherwise the conduit layer (every diameter field it has,
+        in metres or millimetres; a diam_m field is added when it has none).
+        Returns {"layer", "fields", "written", "additions"}."""
+        changed = {c["id"]: float(c["final_m"]) for c in conduits if c.get("changed")}
+        info = {"layer": "", "fields": [], "written": 0, "additions": 0}
+        if not changed:
+            return info
+        for table, column in ((self.tbl_conduit_shape_overrides, 2), (self.tbl_extra_links, 4)):
+            for row in range(table.rowCount()):
+                link = self._table_text(table, row, 0)
+                if link in changed and self._table_text(table, row, column - 1, "CIRCULAR").upper() == "CIRCULAR":
+                    table.setItem(row, column, QTableWidgetItem("{:.3f}".format(changed.pop(link))))
+                    info["additions"] += 1
+        if info["additions"]:
+            self._save_revision()
+        layer = self.get_layer(self.cmb_condotte)
+        if layer is None or not changed:
+            return info
+        info["layer"] = layer.name()
+        names = layer.fields().names()
+        metres = [n for n in ("D", "diam_m") if n in names]
+        millimetres = [n for n in ("diam_mm", "DN", "diametro", "D_mm") if n in names]
+        was_editing = layer.isEditable()
+        if not was_editing and not layer.startEditing():
+            self.log_msg("Warning: the conduit layer {} cannot be edited: the sized diameters are in "
+                         "coordinated_diameters.csv.".format(layer.name()))
+            return info
+        if not metres and not millimetres:
+            layer.addAttribute(QgsField("diam_m", QVariant.Double))
+            layer.updateFields()
+            metres = ["diam_m"]
+        fields = layer.fields()
+        for feature in layer.getFeatures():
+            link = self._conduit_id_from_feature(feature)
+            if link not in changed:
+                continue
+            for name in metres + millimetres:
+                index = fields.indexOf(name)
+                value = changed[link] if name in metres else changed[link] * 1000.0
+                if fields.at(index).type() in (QVariant.Int, QVariant.LongLong):
+                    value = int(round(value))
+                layer.changeAttributeValue(feature.id(), index, value)
+            info["written"] += 1
+        if not was_editing and not layer.commitChanges():
+            self.log_msg("Warning: the diameters could not be saved in {}: {}".format(
+                layer.name(), "; ".join(layer.commitErrors())))
+            layer.rollBack()
+            info["written"] = 0
+            return info
+        info["fields"] = metres + millimetres
+        self.log_msg("{} sized conduit diameters written into layer {} ({}){}.".format(
+            info["written"], layer.name(), ", ".join(info["fields"]),
+            "; save the layer edits to keep them" if was_editing else ""))
+        return info
+
     def show_coordinated_sizing(self, folder=None):
         """Summary window of a coordinated sizing: sizes per pass and final checks."""
         from .coordinated import MANIFEST, summary_rows
@@ -11846,6 +11974,28 @@ class SewerSWMMBuilderDialog(QDialog):
         table.resizeRowsToContents()
         table.horizontalHeader().setStretchLastSection(True)
         layout.addWidget(table, 1)
+        sized = [c for c in record.get("conduits") or [] if c.get("changed")]
+        if record.get("conduits"):
+            written = (record.get("conduit_layer") or {})
+            where = ("written into layer {}".format(written["layer"]) if written.get("written")
+                     else "not written into the conduit layer (see coordinated_diameters.csv)")
+            caption = QLabel("<b>Conduit diameters</b> · {} of {} changed{}".format(
+                len(sized), len(record["conduits"]), ", " + where if sized else ""))
+            caption.setWordWrap(True)
+            layout.addWidget(caption)
+        if sized:
+            pipes = QTableWidget(len(sized), 4)
+            pipes.setHorizontalHeaderLabels(["Conduit", "Length [m]", "Ø entered [m]", "Ø sized [m]"])
+            pipes.verticalHeader().setVisible(False)
+            for r, c in enumerate(sized):
+                for col, value in enumerate((c["id"], "{:.1f}".format(c.get("length_m") or 0.0),
+                                             "{:.3f}".format(c["input_m"]), "{:.3f}".format(c["final_m"]))):
+                    item = QTableWidgetItem(value)
+                    item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    pipes.setItem(r, col, item)
+            pipes.horizontalHeader().setStretchLastSection(True)
+            pipes.setMaximumHeight(170)
+            layout.addWidget(pipes)
         warnings = record.get("warnings") or []
         text = QLabel("<b>Checks with the final sizes</b><br>" + (
             "<br>".join("• " + w for w in warnings) if warnings else "Every structure meets its target."))

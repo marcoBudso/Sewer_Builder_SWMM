@@ -77,6 +77,11 @@ class OptimizerSettings:
     # {pump: flow in the INP flow units}: the station never pumps less (e.g.
     # the flow an overflow weir upstream passes on downstream).
     pump_min_flow: dict = field(default_factory=dict)
+    # {conduit: diameter [m]}: the search starts from these diameters instead
+    # of the ones of the base model, which stay the smallest allowed (as in
+    # the coordinated sizing, where a later pass may shrink a conduit that an
+    # earlier pass enlarged). The initial report must be a run of them.
+    start_diameters: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -795,7 +800,11 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
         return state
 
     initial_out = os.path.splitext(initial_rpt)[0] + ".out"
-    start = {"design": network.initial_design(), "metrics": initial, "volume": 0.0, "pump_flow": 0.0,
+    first = network.initial_design()
+    for link, diameter in (settings.start_diameters or {}).items():
+        if link in network.original:
+            first[link] = max(float(diameter), network.original[link])
+    start = {"design": first, "metrics": initial, "volume": network.added_volume(first), "pump_flow": 0.0,
              "starts": stations.startups_per_hour(
                  initial_rpt, initial_out if os.path.isfile(initial_out) else "", list(network.pumps)),
              "trial": None, "rpt": initial_rpt, "out": ""}

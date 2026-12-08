@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Storage verification: a storage node that a pump draws from (the pump's wet
+  well) is verified but no longer resized as a detention storage by the
+  automatic sizing; it is sized with the pump station. The report marks it as
+  a pump wet well, and the Qlim line of an outlet orifice is drawn only for
+  the storage it belongs to.
 - The coordinated sizing PDF report has a section for every structure with
   its charts: weir hydrograph with Qatt and its SWMM iterations; storage volume
   iterations, maximum volume and outflow against the storm duration, water

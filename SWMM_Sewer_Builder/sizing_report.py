@@ -794,7 +794,11 @@ def build_storage(record, folder, lang="en"):
         required, _run = required_volume(runs, name, count_overflow)
         capacity = values.get("capacity_m3")
         done = sizing.get(name)
-        if done and not done.get("overflow_independent"):
+        if name in (record.get("pump_wet_wells") or []):
+            text = r.t("pump wet well <b>{}</b>: verified only, sized with the pump station (max stored {})",
+                       "pozzo di sollevamento <b>{}</b>: solo verificato, si dimensiona con la stazione di pompaggio "
+                       "(massimo invasato {})").format(r.esc(name), r.n(values.get("max_volume_m3"), 1, "m³"))
+        elif done and not done.get("overflow_independent"):
             text = r.t("storage <b>{}</b>: volume to guarantee <b>{}</b> (automatic sizing in {} verifications)",
                        "invaso <b>{}</b>: volume da garantire <b>{}</b> (dimensionamento automatico in {} verifiche)"
                        ).format(r.esc(name), r.n(done["volume_m3"], 1, "m³"), len(done.get("rounds") or []))
@@ -840,8 +844,27 @@ def build_storage(record, folder, lang="en"):
                       len(runs), r.dur_label(runs[0]["duration_min"]), r.dur_label(runs[-1]["duration_min"]))
                   if runs else None)
 
+    # Node each flow-limited orifice starts from: its Qlim belongs to that storage only.
+    outlet_of = {}
+    if run_folder and first.get("inp"):
+        try:
+            from .optimizer import InpDocument
+
+            outlet_of = {t[0]: t[1] for _i, t, _c in InpDocument.read(str(Path(run_folder) / first["inp"])).rows("ORIFICES")
+                         if len(t) > 1}
+        except OSError:
+            outlet_of = {}
     for name in storages:
-        r.h2(r.t("Storage {}", "Invaso {}").format(name))
+        wet_well = name in (record.get("pump_wet_wells") or [])
+        r.h2(r.t("Pump wet well {}", "Pozzo di sollevamento {}").format(name) if wet_well
+             else r.t("Storage {}", "Invaso {}").format(name))
+        if wet_well:
+            r.p(r.t("A pump draws from this node: its volume is part of the pump station and is sized with it "
+                    "(Size pumps from results, or the coordinated sizing), not as a storage. The values below "
+                    "are the check with rectangular storms only.",
+                    "Da questo nodo aspira una pompa: il suo volume fa parte della stazione di pompaggio e si "
+                    "dimensiona con essa (dimensionamento delle pompe o coordinato), non come invaso. I valori "
+                    "sotto sono solo la verifica con le piogge rettangolari."), "small")
         crit = critical.get(name)
         values = (crit or {}).get("storages", {}).get(name) or {}
         required, _run = required_volume(runs, name, count_overflow)
@@ -852,7 +875,7 @@ def build_storage(record, folder, lang="en"):
             (r.t("Max stored volume · max depth", "Volume massimo invasato · tirante massimo"),
              "{} · {}".format(r.n(values.get("max_volume_m3"), 1, "m³"), r.n(values.get("max_depth_m"), 2, "m"))),
             (r.t("Storage volume in the model", "Volume dell'invaso nel modello"), r.n(values.get("capacity_m3"), 1, "m³")),
-            (r.t("Required volume", "Volume richiesto"), "<b>{}</b>".format(r.n(required, 1, "m³"))),
+            None if wet_well else (r.t("Required volume", "Volume richiesto"), "<b>{}</b>".format(r.n(required, 1, "m³"))),
         ]
         done = sizing.get(name)
         if done:
@@ -913,7 +936,7 @@ def build_storage(record, folder, lang="en"):
                                crit_d, r.t("{} · max stored volume vs storm duration",
                                            "{} · volume massimo invasato per durata").format(name), r), width_pct=92)
         if any(p[1] for p in pts("outlet_lps")):
-            limit = next((o["qmax_lps"] for o in orifices), None)
+            limit = sum(o["qmax_lps"] for o in orifices if outlet_of.get(o["link_id"], name) == name) or None
             r.image(_storage_chart(pts("outlet_lps"), r.t("Outlet max discharge [L/s]", "Portata uscente massima [L/s]"),
                                    limit, "Qlim" if limit else "", None,
                                    r.t("{} · outflow vs storm duration", "{} · portata uscente per durata").format(name), r),

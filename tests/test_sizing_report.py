@@ -118,3 +118,12 @@ def test_pump_report_has_level_and_flow_charts(tmp_path):
     assert "Sollevamento P1: pozzo N3" in text and "Livello nel pozzo N3" in text
     # Level and flow of the station, plus the search history.
     assert len(italian.images) == 3
+
+
+def test_pump_wet_well_is_verified_not_sized(tmp_path):
+    _kind, record = sr.load_record(_folder(tmp_path, "storage", "verification.json"))
+    name = next(iter(record["runs"][0]["storages"]))
+    record["pump_wet_wells"] = [name]
+    text = sr.build_storage(record, "x", "it").html(700)
+    assert "Pozzo di sollevamento {}".format(name) in text and "solo verificato" in text
+    assert "<td>Volume richiesto</td>" not in text

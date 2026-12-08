@@ -124,6 +124,10 @@ WARNINGS_IT = (
      "Condotte già al diametro più grande del catalogo ({} m): {}."),
     (r"Conduits not sized in the last pass: (.+)", "Condotte non dimensionate nell'ultima passata: {}"),
     (r"Weir (.+?): crest and length not converged\.", "Sfioro {}: soglia e lunghezza non arrivate a convergenza."),
+    (r"The initial report has a flow routing continuity error of (.+?) % \(limit (.+?) %\): the model is "
+     r"numerically unstable and cannot be optimised\.",
+     "La simulazione di partenza ha un errore di continuità di {} % (limite {} %): il modello è numericamente "
+     "instabile e non può essere ottimizzato."),
     (r"The sizes still changed in the last pass \((.*?)\): run again or allow more passes\.",
      "Le dimensioni sono cambiate ancora nell'ultima passata ({}): ripetere o ammettere più passate."),
 )
@@ -1108,7 +1112,7 @@ def bar_chart(labels, values, colors, y_label, hlines=(), legend=(), width=760, 
     base = 10 ** math.floor(math.log10(raw))
     step = next(base * f for f in (1, 2, 2.5, 5, 10) if base * f >= raw)
     y1 = step * math.ceil(top_value / step)
-    label_space = 8 + 7 * max(len(str(x)) for x in labels) if len(labels) <= 40 else 10
+    label_space = 16 + 8 * max(len(str(x)) for x in labels) if len(labels) <= 40 else 10
     entries = list(legend) + [(label, color) for label, color, _y in hlines]
     bottom = 30 + label_space + 16 * ((len(entries) + 1) // 2)
     left, right, top = 70, 20, 14
@@ -1615,8 +1619,9 @@ def _coordinated_pump(r, item, v, check, detail, station):
             r.esc(check.get("wet_well") or station.get("wet_well") or "-"), r.n(station.get("area_factor"), 2))),
         (r.t("Start-ups per hour (final check)", "Avviamenti orari (verifica finale)"),
          str(check.get("starts_per_hour", "-"))),
-        (r.t("Not sized in the last pass", "Non dimensionato nell'ultima passata"),
-         "<span class='warn'>{}</span>".format(r.esc(detail["error"]))) if detail.get("error") else None,
+        (r.t("Not sized in the last pass (size of the pass before kept)",
+             "Non dimensionato nell'ultima passata (resta la dimensione della passata prima)"),
+         "<span class='warn'>{}</span>".format(r.warning(detail["error"]))) if detail.get("error") else None,
     ])
     series = check.get("series")
     well = check.get("wet_well") or station.get("wet_well")

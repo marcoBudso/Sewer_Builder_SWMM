@@ -503,3 +503,16 @@ def test_unstable_run_is_repeated_with_a_short_routing_step(tmp_path):
     # Already stable: one run only.
     steps.clear()
     assert optimizer.run_stable(runner, str(inp), str(rpt), str(out)) is None and steps == ["00:00:05"]
+
+
+def test_pipe_backed_up_by_the_wet_well_makes_the_pump_critical(tmp_path):
+    """A pipe into the wet well above the filling limit is the pump's job,
+    not a reason to enlarge the pipe into storage."""
+    inp, _rpt = pump_model(tmp_path, "backed", 40.0, 1.0)
+    network = optimizer._Network(optimizer.InpDocument.read(inp), with_pumps=True,
+                                 settings=optimizer.OptimizerSettings())
+    inflow = network.inflow_links["P1"]
+    assert inflow and all(network.link_ends[link][1] == "N3" for link in inflow)
+    backed = {"flooded_nodes": [], "critical_links": sorted(inflow)}
+    assert optimizer.critical_pumps(network, backed) == ["P1"]
+    assert optimizer.critical_pumps(network, {"flooded_nodes": [], "critical_links": []}) == []

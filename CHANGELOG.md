@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Pump sizing (optimizer and coordinated sizing): a pipe into the wet well
+  above the filling limit makes the pump grow, like flooding upstream does,
+  and the pipes upstream wait while the pump can still grow; a pump is no
+  longer reduced while a pipe into its wet well becomes overloaded. Before,
+  the coordinated sizing could shrink the pump pass after pass while the
+  conduit sizing turned the pipe into the wet well into storage.
 - An unstable SWMM run (flow routing continuity error above 5 %, e.g. a large
   surcharged pipe into a small pump wet well) is repeated with a 5 s routing
   step instead of 30 s; the INP is rewritten with that step, so it matches

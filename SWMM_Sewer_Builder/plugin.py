@@ -11697,9 +11697,11 @@ class SewerSWMMBuilderDialog(QDialog):
             from swmm.toolkit import solver
         except Exception as error:
             raise Exception("swmm-toolkit is not installed in the QGIS Python environment: {}".format(error))
+        from .optimizer import run_stable
+
         runner = getattr(solver, "run", None) or getattr(solver, "swmm_run")
         try:
-            runner(inp_file, rpt_file, out_file)
+            run_stable(runner, inp_file, rpt_file, out_file, log=self.log_msg)
         except Exception as error:
             raise Exception("The SWMM simulation of {} returned an error: {}".format(inp_file, error))
 
@@ -13799,10 +13801,12 @@ class SewerSWMMBuilderDialog(QDialog):
             )
 
         try:
+            from .optimizer import run_stable
+
             if hasattr(solver, "run"):
-                solver.run(inp_file, rpt_file, out_file)
+                run_stable(solver.run, inp_file, rpt_file, out_file, log=self.log_msg)
             elif hasattr(solver, "swmm_run"):
-                solver.swmm_run(inp_file, rpt_file, out_file)
+                run_stable(solver.swmm_run, inp_file, rpt_file, out_file, log=self.log_msg)
             else:
                 raise AttributeError(
                     "The installed swmm-toolkit library contains neither solver.run nor solver.swmm_run."

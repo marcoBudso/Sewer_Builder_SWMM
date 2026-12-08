@@ -294,6 +294,40 @@ def routing_continuity_error(path):
     return float(match.group(1)) if match else None
 
 
+STABLE_ROUTING_STEP_S = 5
+
+
+def run_stable(runner, inp, rpt, out, limit_pct=5.0, step_s=STABLE_ROUTING_STEP_S, log=None):
+    """Run SWMM; when the flow routing continuity error is above ``limit_pct``
+    (an unstable run, e.g. a large surcharged pipe into a small wet well), run
+    it again with a routing step of ``step_s`` seconds.  The INP is rewritten
+    with that step, so it always matches its RPT/OUT.  Returns the routing
+    step used (s) when the run was repeated, else None."""
+    runner(inp, rpt, out)
+    error = routing_continuity_error(rpt) if os.path.isfile(rpt) else None
+    if error is None or abs(error) <= limit_pct:
+        return None
+    with open(inp, "r", encoding="utf-8", errors="ignore") as handle:
+        text = handle.read()
+    match = re.search(r"^(\s*ROUTING_STEP\s+)(\S+)", text, re.M | re.I)
+    if match:
+        parts = [float(x) for x in match.group(2).split(":")] if ":" in match.group(2) else [float(match.group(2))]
+        current = sum(v * 60 ** i for i, v in enumerate(reversed(parts)))
+        if current <= step_s + 1e-9:
+            return None
+        text = text[:match.start(2)] + "00:00:{:02d}".format(int(step_s)) + text[match.end(2):]
+    else:
+        return None
+    with open(inp, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    runner(inp, rpt, out)
+    if log:
+        after = routing_continuity_error(rpt)
+        log("Unstable SWMM run ({:+.2f} % continuity error) repeated with a {} s routing step: {}.".format(
+            error, step_s, "{:+.2f} %".format(after) if after is not None else "no continuity data"))
+    return step_s
+
+
 def apply_orifice_flow_limits(document, report_path, relative_tolerance=0.01, peaks=None):
     """Resize flow-limited circular orifices from their simulated peak flow.
 

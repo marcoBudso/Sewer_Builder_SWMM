@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- An unstable SWMM run (flow routing continuity error above 5 %, e.g. a large
+  surcharged pipe into a small pump wet well) is repeated with a 5 s routing
+  step instead of 30 s; the INP is rewritten with that step, so it matches
+  its results. Stable runs keep 30 s and their speed. Applies to every run of
+  the plugin, including the coordinated sizing and the optimizers.
 - Storage verification: a storage node that a pump draws from (the pump's wet
   well) is verified but no longer resized as a detention storage by the
   automatic sizing; it is sized with the pump station. The report marks it as

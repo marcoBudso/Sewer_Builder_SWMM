@@ -124,6 +124,10 @@ WARNINGS_IT = (
      "Condotte già al diametro più grande del catalogo ({} m): {}."),
     (r"Conduits not sized in the last pass: (.+)", "Condotte non dimensionate nell'ultima passata: {}"),
     (r"Weir (.+?): crest and length not converged\.", "Sfioro {}: soglia e lunghezza non arrivate a convergenza."),
+    (r"The initial report has a flow routing continuity error of (.+?) % \(limit (.+?) %\): the model is "
+     r"numerically unstable and cannot be optimised\.",
+     "La simulazione di partenza ha un errore di continuità di {} % (limite {} %): il modello è numericamente "
+     "instabile e non può essere ottimizzato."),
     (r"The sizes still changed in the last pass \((.*?)\): run again or allow more passes\.",
      "Le dimensioni sono cambiate ancora nell'ultima passata ({}): ripetere o ammettere più passate."),
 )
@@ -790,7 +794,11 @@ def build_storage(record, folder, lang="en"):
         required, _run = required_volume(runs, name, count_overflow)
         capacity = values.get("capacity_m3")
         done = sizing.get(name)
-        if done and not done.get("overflow_independent"):
+        if name in (record.get("pump_wet_wells") or []):
+            text = r.t("pump wet well <b>{}</b>: verified only, sized with the pump station (max stored {})",
+                       "pozzo di sollevamento <b>{}</b>: solo verificato, si dimensiona con la stazione di pompaggio "
+                       "(massimo invasato {})").format(r.esc(name), r.n(values.get("max_volume_m3"), 1, "m³"))
+        elif done and not done.get("overflow_independent"):
             text = r.t("storage <b>{}</b>: volume to guarantee <b>{}</b> (automatic sizing in {} verifications)",
                        "invaso <b>{}</b>: volume da garantire <b>{}</b> (dimensionamento automatico in {} verifiche)"
                        ).format(r.esc(name), r.n(done["volume_m3"], 1, "m³"), len(done.get("rounds") or []))
@@ -836,8 +844,27 @@ def build_storage(record, folder, lang="en"):
                       len(runs), r.dur_label(runs[0]["duration_min"]), r.dur_label(runs[-1]["duration_min"]))
                   if runs else None)
 
+    # Node each flow-limited orifice starts from: its Qlim belongs to that storage only.
+    outlet_of = {}
+    if run_folder and first.get("inp"):
+        try:
+            from .optimizer import InpDocument
+
+            outlet_of = {t[0]: t[1] for _i, t, _c in InpDocument.read(str(Path(run_folder) / first["inp"])).rows("ORIFICES")
+                         if len(t) > 1}
+        except OSError:
+            outlet_of = {}
     for name in storages:
-        r.h2(r.t("Storage {}", "Invaso {}").format(name))
+        wet_well = name in (record.get("pump_wet_wells") or [])
+        r.h2(r.t("Pump wet well {}", "Pozzo di sollevamento {}").format(name) if wet_well
+             else r.t("Storage {}", "Invaso {}").format(name))
+        if wet_well:
+            r.p(r.t("A pump draws from this node: its volume is part of the pump station and is sized with it "
+                    "(Size pumps from results, or the coordinated sizing), not as a storage. The values below "
+                    "are the check with rectangular storms only.",
+                    "Da questo nodo aspira una pompa: il suo volume fa parte della stazione di pompaggio e si "
+                    "dimensiona con essa (dimensionamento delle pompe o coordinato), non come invaso. I valori "
+                    "sotto sono solo la verifica con le piogge rettangolari."), "small")
         crit = critical.get(name)
         values = (crit or {}).get("storages", {}).get(name) or {}
         required, _run = required_volume(runs, name, count_overflow)
@@ -848,7 +875,7 @@ def build_storage(record, folder, lang="en"):
             (r.t("Max stored volume · max depth", "Volume massimo invasato · tirante massimo"),
              "{} · {}".format(r.n(values.get("max_volume_m3"), 1, "m³"), r.n(values.get("max_depth_m"), 2, "m"))),
             (r.t("Storage volume in the model", "Volume dell'invaso nel modello"), r.n(values.get("capacity_m3"), 1, "m³")),
-            (r.t("Required volume", "Volume richiesto"), "<b>{}</b>".format(r.n(required, 1, "m³"))),
+            None if wet_well else (r.t("Required volume", "Volume richiesto"), "<b>{}</b>".format(r.n(required, 1, "m³"))),
         ]
         done = sizing.get(name)
         if done:
@@ -909,7 +936,7 @@ def build_storage(record, folder, lang="en"):
                                crit_d, r.t("{} · max stored volume vs storm duration",
                                            "{} · volume massimo invasato per durata").format(name), r), width_pct=92)
         if any(p[1] for p in pts("outlet_lps")):
-            limit = next((o["qmax_lps"] for o in orifices), None)
+            limit = sum(o["qmax_lps"] for o in orifices if outlet_of.get(o["link_id"], name) == name) or None
             r.image(_storage_chart(pts("outlet_lps"), r.t("Outlet max discharge [L/s]", "Portata uscente massima [L/s]"),
                                    limit, "Qlim" if limit else "", None,
                                    r.t("{} · outflow vs storm duration", "{} · portata uscente per durata").format(name), r),
@@ -1061,6 +1088,7 @@ def build_optimization(record, folder, lang="en"):
                     levels.append(r.t("{}: start / stop above the wet-well invert [m]: ",
                                       "{}: avvio / arresto sul fondo del pozzo [m]: ").format(r.esc(pump)) + "; ".join(parts))
         r.bullets(levels)
+        _optimization_pump_charts(r, record, pumps)
         if record.get("skipped_pumps"):
             r.p(r.t("Not optimized (ideal pump or unreadable curve): {}.",
                     "Non ottimizzate (pompa ideale o curva non leggibile): {}.").format(
@@ -1069,14 +1097,7 @@ def build_optimization(record, folder, lang="en"):
     if trials:
         r.h2(r.t("Search history", "Storia della ricerca"))
         accepted = [t for t in trials if t.get("accepted")]
-        image = line_chart(
-            [(r.t("Flooding [m³]", "Esondazione [m³]"), RED, [(t["run"], t["flood_m3"]) for t in trials], False),
-             (r.t("Summed excess filling [%]", "Riempimento eccedente [%]"), BLUE,
-              [(t["run"], t["overload_pct"]) for t in trials], False),
-             (r.t("Accepted changes (excess filling)", "Modifiche accettate (riempimento eccedente)"), GREEN,
-              [(t["run"], t["overload_pct"]) for t in accepted], True)],
-            r.t("Simulation", "Simulazione"), r.t("Flooding [m³] · excess filling [%]", "Esondazione [m³] · riempimento [%]"))
-        r.image(image, r.t("Every simulation of the search; the accepted changes are the path to the selected model.",
+        r.image(search_chart(r, trials), r.t("Every simulation of the search; the accepted changes are the path to the selected model.",
                            "Ogni simulazione della ricerca; le modifiche accettate sono il percorso verso il modello scelto."),
                 width_pct=92)
         rows = [[str(t["run"]), r.trial_text(t["action"]), r.n(t["flood_m3"], 1), r.n(t["overload_pct"], 1),
@@ -1090,6 +1111,237 @@ def build_optimization(record, folder, lang="en"):
     files_section(r, folder, [(r.t("Sized model", "Modello dimensionato"), record.get("best_inp")),
                               (r.t("Starting model", "Modello di partenza"), source)])
     return r
+
+
+# --------------------------------------------------- charts of a structure --
+
+def bar_chart(labels, values, colors, y_label, hlines=(), legend=(), width=760, height=330, scale=2):
+    """Vertical bars. colors: one QColor per bar; hlines: [(label, QColor, y)];
+    legend: [(label, QColor)] for the bar colours."""
+    image = QImage(width * scale, height * scale, QImage.Format_ARGB32)
+    image.setDevicePixelRatio(scale)
+    image.fill(QColor(255, 255, 255))
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.Antialiasing)
+    font = QFont("DejaVu Sans")
+    font.setPixelSize(12)
+    painter.setFont(font)
+    if not values:
+        painter.drawText(QRectF(0, 0, width, height), Qt.AlignCenter, "-")
+        painter.end()
+        return image
+    top_value = max(list(values) + [y for _l, _c, y in hlines] + [1e-9]) * 1.08
+    raw = top_value / 5
+    base = 10 ** math.floor(math.log10(raw))
+    step = next(base * f for f in (1, 2, 2.5, 5, 10) if base * f >= raw)
+    y1 = step * math.ceil(top_value / step)
+    label_space = 16 + 8 * max(len(str(x)) for x in labels) if len(labels) <= 40 else 10
+    entries = list(legend) + [(label, color) for label, color, _y in hlines]
+    bottom = 30 + label_space + 16 * ((len(entries) + 1) // 2)
+    left, right, top = 70, 20, 14
+    plot = QRectF(left, top, width - left - right, height - top - bottom)
+    ink, grid = QColor(40, 46, 54), QColor(225, 229, 234)
+
+    def y_pos(value):
+        return plot.bottom() - value / y1 * plot.height()
+
+    tick = 0.0
+    while tick <= y1 + 1e-9:
+        painter.setPen(grid)
+        painter.drawLine(QPointF(plot.left(), y_pos(tick)), QPointF(plot.right(), y_pos(tick)))
+        painter.setPen(ink)
+        painter.drawText(QRectF(0, y_pos(tick) - 8, left - 8, 16), Qt.AlignRight | Qt.AlignVCenter, "{:g}".format(tick))
+        tick = round(tick + step, 10)
+    slot = plot.width() / len(values)
+    for index, (label, value, color) in enumerate(zip(labels, values, colors)):
+        x = plot.left() + index * slot
+        painter.fillRect(QRectF(x + slot * 0.15, y_pos(value), slot * 0.7, plot.bottom() - y_pos(value)), color)
+        if len(labels) <= 40:
+            painter.save()
+            painter.setPen(ink)
+            painter.translate(x + slot / 2 + 4, plot.bottom() + 4)
+            painter.rotate(-90)
+            painter.drawText(QRectF(-label_space, -8, label_space - 2, 16), Qt.AlignRight | Qt.AlignVCenter, str(label))
+            painter.restore()
+    for label, color, y in hlines:
+        painter.setPen(QPen(color, 1.6, Qt.DashLine))
+        painter.drawLine(QPointF(plot.left(), y_pos(y)), QPointF(plot.right(), y_pos(y)))
+    painter.setPen(QPen(ink, 1))
+    painter.setBrush(Qt.NoBrush)
+    painter.drawRect(plot)
+    painter.save()
+    painter.translate(14, plot.center().y())
+    painter.rotate(-90)
+    painter.drawText(QRectF(-plot.height() / 2, -8, plot.height(), 16), Qt.AlignCenter, y_label)
+    painter.restore()
+    for index, (label, color) in enumerate(entries):
+        col, row = index % 2, index // 2
+        x = plot.left() + col * plot.width() / 2
+        y = plot.bottom() + label_space + 22 + row * 16
+        if index < len(legend):
+            painter.fillRect(QRectF(x, y - 5, 22, 10), color)
+        else:
+            painter.setPen(QPen(color, 2.2, Qt.DashLine))
+            painter.drawLine(QPointF(x, y), QPointF(x + 22, y))
+        painter.setPen(ink)
+        painter.drawText(QRectF(x + 28, y - 8, plot.width() / 2 - 32, 16), Qt.AlignVCenter, label)
+    painter.end()
+    return image
+
+
+def _active_end(t_h, *series):
+    """Index of the last step worth drawing: the event plus a margin."""
+    peak = max((abs(v) for s in series for v in (s or [])), default=0.0)
+    if peak <= 0:
+        return len(t_h) - 1
+    last = max((i for s in series for i, v in enumerate(s or []) if abs(v) > 0.01 * peak), default=len(t_h) - 1)
+    return min(len(t_h) - 1, int(last * 1.15) + 2)
+
+
+def _time_chart(r, series, lines, y_label, hlines=(), title=""):
+    """Time series chart. lines: [(label, colour, values, dashed)]."""
+    t_h = (series or {}).get("t_h") or []
+    if len(t_h) < 2:
+        return None
+    end = _active_end(t_h, *[values for _l, _c, values, _d in lines]) + 1
+    return line_chart([(label, color, list(zip(t_h[:end], values[:end])), dashed)
+                       for label, color, values, dashed in lines if values],
+                      r.t("Time [h]", "Tempo [h]"), y_label, title, markers=False, hlines=hlines)
+
+
+def search_chart(r, trials):
+    """Flooding and excess filling of every simulation of an optimizer search.
+    trials: [{"run", "flood_m3", "overload_pct", "accepted"}]."""
+    accepted = [t for t in trials if t.get("accepted")]
+    return line_chart(
+        [(r.t("Flooding [m³]", "Esondazione [m³]"), RED, [(t["run"], t["flood_m3"]) for t in trials], False),
+         (r.t("Summed excess filling [%]", "Riempimento eccedente [%]"), BLUE,
+          [(t["run"], t["overload_pct"]) for t in trials], False),
+         (r.t("Accepted changes (excess filling)", "Modifiche accettate (riempimento eccedente)"), GREEN,
+          [(t["run"], t["overload_pct"]) for t in accepted], True)],
+        r.t("Simulation", "Simulazione"), r.t("Flooding [m³] · excess filling [%]", "Esondazione [m³] · riempimento [%]"))
+
+
+def _history_trials(history):
+    """Coordinated search history [[pass, run, flood, excess, accepted]] as
+    trials numbered across the passes."""
+    return [{"run": i, "pass": h[0], "flood_m3": h[2], "overload_pct": h[3], "accepted": h[4],
+             "action": h[5] if len(h) > 5 else ""} for i, h in enumerate(history or [], 1)]
+
+
+def pump_charts(r, station, series, levels=(), well_depth=None, before=None):
+    """(level chart, flow chart) of a pump station.
+
+    series / before: read_series() of the run with the station as sized and
+    of the starting run; station: {"wet_well", "pump_ids", "before_ids"};
+    levels: [(start, stop)] above the wet-well invert per pump."""
+    well, ids = station["wet_well"], station["pump_ids"]
+    node = ((series or {}).get("nodes") or {}).get(well)
+    if not node:
+        return None, None
+    old = ((before or {}).get("nodes") or {}).get(well)
+    lines = [(r.t("Level in the wet well", "Livello nel pozzo") + (r.t(" (sized)", " (dimensionato)") if old else ""),
+              BLUE, node["depth_m"], False)]
+    hlines = []
+    starts = [lv for lv in levels if lv and lv[0] is not None]
+    if starts:
+        if len(starts) <= 4:
+            for pump, (start, _stop) in zip(ids, starts):
+                hlines.append((r.t("Start {}", "Avvio {}").format(pump), GREEN, start))
+        else:
+            hlines.append((r.t("Start, first pump", "Avvio prima pompa"), GREEN, min(s for s, _x in starts)))
+            hlines.append((r.t("Start, last pump", "Avvio ultima pompa"), GREEN, max(s for s, _x in starts)))
+        hlines.append((r.t("Stop (lowest)", "Arresto (più basso)"), GREY, min(x for _s, x in starts)))
+    if well_depth:
+        hlines.append((r.t("Wet-well depth (overflow)", "Profondità del pozzo (esondazione)"), RED, well_depth))
+    level_image = None
+    if old:
+        lines.append((r.t("Level in the wet well (starting model)", "Livello nel pozzo (modello di partenza)"),
+                      GREY, old["depth_m"], True))
+        level_image = _time_chart_pair(r, series, before, lines, r.t("Level above the invert [m]",
+                                                                     "Livello sul fondo [m]"), hlines)
+    else:
+        level_image = _time_chart(r, series, lines, r.t("Level above the invert [m]", "Livello sul fondo [m]"), hlines)
+    links = series.get("links") or {}
+    pumped = [sum(values) for values in zip(*[links[p] for p in ids if p in links])] if any(p in links for p in ids) else []
+    flows = [(r.t("Inflow to the wet well", "Portata in arrivo al pozzo"), GREY, node["inflow_lps"], False),
+             (r.t("Pumped flow (station)", "Portata sollevata (stazione)"), BLUE, pumped, False)]
+    if len([p for p in ids if p in links]) > 1:
+        colours = (PURPLE, GREEN, QColor("#b8860b"), QColor("#2a9d8f"))
+        flows += [(r.t("Pump {}", "Pompa {}").format(p), colours[i % 4], links[p], True)
+                  for i, p in enumerate(p for p in ids if p in links)][:6]
+    if old:
+        old_links = before.get("links") or {}
+        old_ids = [p for p in station.get("before_ids") or ids if p in old_links]
+        if old_ids:
+            flows.append((r.t("Pumped flow (starting model)", "Portata sollevata (modello di partenza)"), RED,
+                          [sum(v) for v in zip(*[old_links[p] for p in old_ids])], True))
+        flow_image = _time_chart_pair(r, series, before, flows, r.t("Flow [L/s]", "Portata [L/s]"))
+    else:
+        flow_image = _time_chart(r, series, flows, r.t("Flow [L/s]", "Portata [L/s]"))
+    return level_image, flow_image
+
+
+def _time_chart_pair(r, series, before, lines, y_label, hlines=()):
+    """Like _time_chart, with the series of two runs that may have different
+    report steps: the last len(lines) - k lines belong to ``before``."""
+    t_new, t_old = series.get("t_h") or [], before.get("t_h") or []
+    out = []
+    for label, color, values, dashed in lines:
+        times = t_new if len(values) == len(t_new) else t_old
+        out.append((label, color, list(zip(times, values)), dashed))
+    if len(t_new) < 2:
+        return None
+    end = t_new[_active_end(t_new, *[v for _l, _c, v, _d in lines if len(v) == len(t_new)])]
+    out = [(label, color, [(x, y) for x, y in pts if x <= end], dashed) for label, color, pts, dashed in out]
+    return line_chart(out, r.t("Time [h]", "Tempo [h]"), y_label, markers=False, hlines=hlines)
+
+
+def _optimization_pump_charts(r, record, pumps):
+    """Level in the wet well and pumped flow of every pump station, before
+    and after the optimization, read from the starting and the final run."""
+    from .coordinated import node_table
+    from .optimizer import InpDocument
+    from .out_series import read_series
+
+    best = record.get("best_inp")
+    source_rpt = record.get("source_rpt")
+    after_out = Path(best).with_suffix(".out") if best else None
+    before_out = Path(source_rpt).with_suffix(".out") if source_rpt else None
+    if not after_out or not after_out.is_file():
+        return
+    try:
+        doc = InpDocument.read(str(best))
+    except OSError:
+        return
+    nodes = node_table(doc)
+    pump_rows = {t[0]: t for _i, t, _c in doc.rows("PUMPS") if len(t) >= 3}
+    for pump, info in sorted(pumps.items()):
+        ids = [p for p in (info.get("pump_ids") or [pump]) if p in pump_rows] or ([pump] if pump in pump_rows else [])
+        if not ids:
+            continue
+        well = pump_rows[ids[0]][1]
+        series = read_series(after_out, nodes=[well], links=ids)
+        before = read_series(before_out, nodes=[well], links=[pump]) if before_out and before_out.is_file() else None
+        levels = [lv for lv in info.get("levels") or [] if lv]
+        if not levels:
+            row = pump_rows[ids[0]]
+            try:
+                levels = [(float(row[5]), float(row[6]))]
+            except (IndexError, ValueError):
+                levels = []
+        level, flow = pump_charts(r, {"wet_well": well, "pump_ids": ids, "before_ids": [pump]}, series, levels,
+                                  nodes.get(well, {}).get("depth"), before)
+        if level is None:
+            continue
+        r.h3(r.t("Pump station {}: wet well {}", "Sollevamento {}: pozzo {}").format(pump, well))
+        r.image(level, r.t("Level in the wet well {} with the sized station (solid) and in the starting model "
+                           "(dashed); start and stop levels of the pumps.",
+                           "Livello nel pozzo {} con la stazione dimensionata (continuo) e nel modello di partenza "
+                           "(tratteggio); livelli di avvio e arresto delle pompe.").format(r.esc(well)), width_pct=92)
+        r.image(flow, r.t("Flow reaching the wet well and flow pumped by the station, sized and starting model.",
+                          "Portata in arrivo al pozzo e portata sollevata dalla stazione, dimensionata e di partenza."),
+                width_pct=92)
 
 
 # ------------------------------------------------------ coordinated report --
@@ -1123,6 +1375,370 @@ def _size_text(r, kind, v, detail=None, area=True):
     if v.get("starts_per_hour") is not None:
         size += r.t(", {} start-ups/h", ", {} avviamenti/h").format(v["starts_per_hour"])
     return size
+
+
+def _archived_runs(record):
+    """{"chicago" or duration_min: (inp, rpt, out)} of the final runs archived
+    with a coordinated sizing (for manifests written before the series)."""
+    runs = {}
+    for item in record.get("simulations_archived") or []:
+        folder = Path(item.get("folder") or "")
+        out = folder / (item.get("out") or "")
+        if not out.is_file():
+            continue
+        paths = (folder / item["inp"], out.with_suffix(".rpt"), out)
+        if folder.name.endswith("-chicago") or str(item.get("label", "")).startswith("Chicago"):
+            runs["chicago"] = paths
+        else:
+            duration = simulation_settings(folder).get("spn_duration")
+            if duration:
+                runs[int(round(float(duration)))] = paths
+    return runs
+
+
+def _with_series(record, checks, details):
+    """Checks with the time series of the final runs: archived in the
+    manifest by the sizing, or read again from the archived simulations."""
+    from .out_series import read_series, thin_series
+
+    missing = [s for s in record.get("structures") or [] if s["kind"] != "conduits"
+               and (checks.get(s["key"]) or {}) and "series" not in checks[s["key"]]]
+    conduits = checks.get("conduits:network")
+    if not missing and (not conduits or "fills" in conduits):
+        return checks
+    runs = _archived_runs(record)
+    if not runs:
+        return checks
+    checks = {k: dict(v) for k, v in checks.items()}
+    links = None
+    chicago = runs.get("chicago")
+    for item in missing:
+        key, sid, check = item["key"], item["id"], checks[item["key"]]
+        try:
+            if item["kind"] == "weir" and chicago:
+                from .weir_sizing import simulated
+
+                down = (details.get(key) or {}).get("downstream")
+                crest = ((record.get("state") or {}).get("weirs") or {}).get(sid, {}).get("offset")
+                if down and crest is not None:
+                    check["series"] = thin_series(simulated(str(chicago[2]), item["node"], sid, down, crest)["series"])
+            elif item["kind"] == "orifice" and chicago:
+                check["series"] = read_series(chicago[2], nodes=[item["node"]], links=[sid])
+            elif item["kind"] == "pump" and chicago:
+                if links is None:
+                    from .coordinated import link_ends, node_table
+                    from .optimizer import InpDocument
+
+                    doc = InpDocument.read(str(chicago[0]))
+                    links, nodes = link_ends(doc), node_table(doc)
+                well = links.get(sid, (item["node"],))[0]
+                check.update(wet_well=well, wet_well_depth_m=nodes.get(well, {}).get("depth"),
+                             series=read_series(chicago[2], nodes=[well], links=check.get("pump_ids") or [sid]))
+            elif item["kind"] == "storage" and check.get("critical_duration_min") in runs:
+                from .coordinated import link_ends
+                from .optimizer import InpDocument
+
+                run = runs[check["critical_duration_min"]]
+                leaving = sorted(l for l, (a, _b, _s) in link_ends(InpDocument.read(str(run[0]))).items() if a == sid)
+                check["series"] = read_series(run[2], nodes=[sid], links=leaving)
+                if check["series"] is not None:
+                    check["series"]["duration_min"] = check["critical_duration_min"]
+        except (OSError, ValueError, KeyError, IndexError):
+            continue
+    if conduits is not None and "fills" not in conduits and chicago and chicago[1].is_file():
+        from .optimizer import parse_report
+
+        fills = parse_report(str(chicago[1]))[0]
+        checks["conduits:network"] = dict(conduits, fills={
+            c["id"]: ((fills.get(c["id"]) or {}).get("fill_ratio") or 0.0) * 100.0
+            for c in record.get("conduits") or []})
+    return checks
+
+
+def _coordinated_structures(r, record, structures, final_values, checks, details, params, name):
+    """One section per structure with its data, iterations and charts."""
+    checks = _with_series(record, checks, details)
+    stations = record.get("pump_stations") or {}
+    r.h2(r.t("The structures one by one", "Le opere una per una"))
+    r.p(r.t("For every structure: the size found, how it was reached and the behaviour with the final sizes "
+            "(Chicago storm for weirs, orifices, pump stations and conduits; critical rectangular storm for "
+            "storages).",
+            "Per ogni opera: la dimensione trovata, come ci si è arrivati e il comportamento con le dimensioni "
+            "finali (pioggia Chicago per sfiori, bocche tarate, sollevamenti e condotte; pioggia rettangolare "
+            "critica per gli invasi)."), "small")
+    for item in structures:
+        key, sid = item["key"], item["id"]
+        v, check, detail = final_values.get(key) or {}, checks.get(key) or {}, details.get(key) or {}
+        r.h2(name(item))
+        if item["kind"] == "weir":
+            _coordinated_weir(r, item, v, check, detail, params)
+        elif item["kind"] == "orifice":
+            _coordinated_orifice(r, item, v, check, detail)
+        elif item["kind"] == "storage":
+            _coordinated_storage(r, item, v, check, detail)
+        elif item["kind"] == "pump":
+            _coordinated_pump(r, item, v, check, detail, stations.get(sid) or {})
+        else:
+            _coordinated_conduits(r, record, check, detail, params)
+
+
+def _coordinated_weir(r, item, v, check, detail, params):
+    from .weir_view import WeirHydrograph
+
+    design = detail.get("design") or {}
+    w = (params.get("weirs") or {}).get(item["id"]) or {}
+    act = check.get("activation_lps")
+    r.kv([
+        (r.t("Crest", "Soglia"), "<b>{}</b>{} · {} {}".format(
+            r.n(v.get("crest_m"), 3, "m"), r.t(" above the invert", " dal fondo"), r.t("elevation", "quota"),
+            r.n(v.get("crest_elevation"), 2, "m"))),
+        (r.t("Crest length", "Lunghezza della soglia"), "<b>{}</b>".format(r.n(v.get("length_m"), 2, "m"))),
+        (r.t("Downstream conduit", "Condotta di valle"), r.esc(detail.get("downstream") or "-")),
+        (r.t("Activation flow: target · simulated", "Portata di attivazione: obiettivo · simulata"), "{} · {}".format(
+            r.n(check.get("q_att_lps") or w.get("q_att_lps"), 1, "L/s"),
+            r.t("never reached", "mai raggiunta") if act is None else r.n(act, 1, "L/s"))) if check else None,
+        (r.t("Head on the crest: design · simulated", "Carico sulla soglia: progetto · simulato"), "{} · {}".format(
+            r.n(design.get("head_m"), 3, "m"), r.n(check.get("max_head_m"), 3, "m"))) if check else None,
+        (r.t("Max inflow · max downstream · max spilled", "Portata max in arrivo · verso valle · sfiorata"),
+         "{} · {} · {}".format(r.n(check.get("max_inflow_lps"), 1, "L/s"), r.n(check.get("max_down_lps"), 1, "L/s"),
+                               r.n(check.get("max_weir_lps"), 1, "L/s"))) if check else None,
+        (r.t("Spilled volume", "Volume sfiorato"), r.n(check.get("spilled_m3"), 1, "m³")) if check else None,
+        (r.t("Backflow from downstream", "Riflusso da valle"), "<span class='warn'>{}</span>".format(
+            r.n(check["max_backflow_lps"], 1, "L/s"))) if (check.get("max_backflow_lps") or 0.0) > 1.0 else None,
+    ])
+    rounds = detail.get("rounds") or []
+    if rounds:
+        r.h3(r.t("SWMM iterations (all passes)", "Iterazioni SWMM (tutte le passate)"))
+        rows = [[str(x.get("pass", "-")), str(x["round"]), r.n(x["crest_m"], 3), r.n(x["length_m"], 2),
+                 r.n(x.get("activation_lps"), 1), r.n(x.get("max_head_m"), 3), r.n(x.get("spilled_m3"), 1),
+                 r.t("ok", "ok") if x.get("flow_ok") and x.get("head_ok") else r.t("corrected", "corretta")]
+                for x in rounds]
+        r.table([r.t("Pass", "Pass."), r.t("Round", "Iter."), r.t("Crest [m]", "Soglia [m]"),
+                 r.t("Length [m]", "Lungh. [m]"), r.t("Activation [L/s]", "Attivazione [L/s]"),
+                 r.t("Max head [m]", "Carico max [m]"), r.t("Spilled [m³]", "Sfiorato [m³]"), r.t("Result", "Esito")],
+                rows, numeric=range(7), highlight=[len(rows) - 1])
+    series = check.get("series")
+    if series and len(series.get("t_h") or []) > 1:
+        chart = WeirHydrograph(series, check.get("q_att_lps") or w.get("q_att_lps") or 0.0, {
+            "inflow_lps": r.t("Inflow to the node", "Portata in arrivo al nodo"),
+            "down_lps": r.t("Downstream", "Verso valle"), "weir_lps": r.t("Spilled by the weir", "Sfiorata"),
+            "flow": r.t("Flow [L/s]", "Portata [L/s]"), "time": r.t("Time [h]", "Tempo [h]")})
+        r.image(render_widget(chart, 760, 360), r.t(
+            "Chicago storm, final sizes: inflow to node {}, flow downstream and flow spilled; dashed: Qatt.",
+            "Pioggia Chicago, dimensioni finali: portata in arrivo al nodo {}, portata verso valle e portata "
+            "sfiorata; tratteggio: Qatt.").format(r.esc(item["node"])), width_pct=92)
+
+
+def _coordinated_orifice(r, item, v, check, detail):
+    r.kv([
+        (r.t("Diameter", "Diametro"), "<b>Ø {}</b>".format(r.n(v.get("diameter_m"), 3, "m"))),
+        (r.t("Flow limit Qlim", "Portata limite Qlim"), r.n(item.get("qmax_lps"), 1, "L/s")),
+        (r.t("Peak with the Chicago storm", "Picco con la pioggia Chicago"), r.n(check.get("peak_lps"), 1, "L/s")),
+    ])
+    series = check.get("series") or {}
+    flow = (series.get("links") or {}).get(item["id"])
+    if flow:
+        image = _time_chart(r, series, [(r.t("Flow through {}", "Portata nella bocca {}").format(item["id"]), BLUE,
+                                         flow, False)],
+                            r.t("Flow [L/s]", "Portata [L/s]"), [("Qlim", RED, item.get("qmax_lps") or 0.0)])
+        r.image(image, r.t("Chicago storm, final diameter: flow through the orifice and its limit.",
+                           "Pioggia Chicago, diametro finale: portata nella bocca tarata e suo limite."), width_pct=92)
+
+
+def _coordinated_storage(r, item, v, check, detail):
+    sid = item["id"]
+    curve = detail.get("curve") or []
+    rows = [
+        (r.t("Volume", "Volume"), "<b>{}</b>".format(_size_text(r, "storage", v, detail))),
+        (r.t("Useful depth", "Profondità utile"), "{}{}".format(
+            r.n(detail.get("useful_depth_m"), 2, "m"),
+            r.t(", below the crest of weir {}", ", sotto la soglia dello sfioro {}").format(r.esc(detail["limited_by_weir"]))
+            if detail.get("limited_by_weir") else "")) if detail.get("useful_depth_m") is not None else None,
+        (r.t("Critical duration · max stored volume", "Durata critica · volume massimo invasato"), "{} · {}".format(
+            r.dur_label(check["critical_duration_min"]) if check.get("critical_duration_min") else "-",
+            r.n(check.get("max_volume_m3"), 1, "m³"))) if check else None,
+        (r.t("Max water level · flooding", "Quota massima · esondazione"), "{} · {}".format(
+            r.n(check.get("max_level"), 2, "m"), r.n(check.get("flooding_m3"), 1, "m³"))) if check else None,
+    ]
+    for o, peak in (check.get("orifices") or {}).items():
+        rows.append((r.t("Outlet orifice {}", "Bocca tarata di uscita {}").format(r.esc(o)), "Ø {} · {} (Qlim {})".format(
+            r.n((v.get("orifices") or {}).get(o), 3, "m"), r.n(peak, 1, "L/s"), r.n((item.get("limits") or {}).get(o), 1))))
+    r.kv(rows)
+    rounds = detail.get("rounds") or []
+    if rounds:
+        r.h3(r.t("Volume iterations (last pass)", "Iterazioni sul volume (ultima passata)"))
+        r.table([r.t("Iteration", "Iterazione"), r.t("Storage volume [m³]", "Volume invaso [m³]"),
+                 r.t("Required [m³]", "Richiesto [m³]"), r.t("Difference [m³]", "Differenza [m³]")],
+                [[str(i), r.n(x["volume_m3"], 1), r.n(x["required_m3"], 1), r.n(x["required_m3"] - x["volume_m3"], 1)]
+                 for i, x in enumerate(rounds, 1)], numeric=(0, 1, 2, 3), highlight=[len(rounds) - 1])
+    series = check.get("durations") or []
+    if series:
+        r.h3(r.t("Verification with the final sizes", "Verifica con le dimensioni finali"))
+        rows = [[r.dur(s["duration_min"]), r.n(s.get("max_volume_m3"), 1), r.n(s.get("max_depth_m"), 2),
+                 r.n(s.get("outlet_lps"), 1), r.n(s.get("flooding_m3"), 1)] for s in series]
+        hl = [i for i, s in enumerate(series) if s["duration_min"] == check.get("critical_duration_min")]
+        r.table([r.t("D [h]", "D [h]"), r.t("Max volume [m³]", "Volume max [m³]"), r.t("Max depth [m]", "Tirante max [m]"),
+                 r.t("Outflow [L/s]", "Uscente [L/s]"), r.t("Flooding [m³]", "Esond. [m³]")], rows,
+                numeric=range(5), highlight=hl)
+    if len(series) > 1:
+        r.image(_storage_chart([(s["duration_min"], s.get("max_volume_m3")) for s in series],
+                               r.t("Max stored volume [m³]", "Volume massimo invasato [m³]"),
+                               v.get("useful_volume_m3") or v.get("volume_m3"),
+                               r.t("Storage volume", "Volume dell'invaso"), check.get("critical_duration_min"),
+                               r.t("{} · max stored volume vs storm duration",
+                                   "{} · volume massimo invasato per durata").format(sid), r), width_pct=92)
+        if any(s.get("outlet_lps") for s in series):
+            limit = sum((item.get("limits") or {}).values()) or None
+            r.image(_storage_chart([(s["duration_min"], s.get("outlet_lps")) for s in series],
+                                   r.t("Outlet max discharge [L/s]", "Portata uscente massima [L/s]"),
+                                   limit, "Qlim" if limit else "", check.get("critical_duration_min"),
+                                   r.t("{} · outflow vs storm duration", "{} · portata uscente per durata").format(sid), r),
+                    width_pct=92)
+    ts = check.get("series") or {}
+    node = (ts.get("nodes") or {}).get(sid)
+    if node:
+        duration = r.dur_label(ts.get("duration_min")) if ts.get("duration_min") else ""
+        top = max((d for d, _a in curve), default=None)
+        hlines = []
+        if detail.get("useful_depth_m") is not None and top and detail["useful_depth_m"] < top - 1e-3:
+            hlines.append((r.t("Useful depth (weir crest)", "Profondità utile (soglia sfioro)"), GREEN,
+                           detail["useful_depth_m"]))
+        if top:
+            hlines.append((r.t("Storage depth", "Profondità dell'invaso"), RED, top))
+        r.image(_time_chart(r, ts, [(r.t("Water depth in the storage", "Tirante nell'invaso"), BLUE,
+                                     node["depth_m"], False)], r.t("Depth [m]", "Tirante [m]"), hlines),
+                r.t("Critical rectangular storm ({}): water depth in storage {} over time.",
+                    "Pioggia rettangolare critica ({}): tirante nell'invaso {} nel tempo.").format(duration, r.esc(sid)),
+                width_pct=92)
+        links = ts.get("links") or {}
+        outflow = [sum(x) for x in zip(*links.values())] if links else []
+        limit = sum((item.get("limits") or {}).values())
+        r.image(_time_chart(r, ts, [(r.t("Inflow to the storage", "Portata in arrivo all'invaso"), GREY,
+                                     node["inflow_lps"], False),
+                                    (r.t("Outflow ({})", "Portata uscente ({})").format(", ".join(links)), BLUE,
+                                     outflow, False)],
+                            r.t("Flow [L/s]", "Portata [L/s]"), [("Qlim", RED, limit)] if limit else ()),
+                r.t("Critical rectangular storm ({}): flow reaching storage {} and flow leaving it.",
+                    "Pioggia rettangolare critica ({}): portata in arrivo all'invaso {} e portata uscente.").format(
+                    duration, r.esc(sid)), width_pct=92)
+
+
+def _coordinated_pump(r, item, v, check, detail, station):
+    sid = item["id"]
+    ids = check.get("pump_ids") or station.get("ids") or [sid]
+    levels = station.get("levels") or detail.get("levels") or []
+    r.kv([
+        (r.t("Duty pumps · flow per pump", "Pompe in servizio · portata per pompa"), "<b>{} × {}</b>{}".format(
+            v.get("duty_pumps", 1), r.n(v.get("flow_per_pump"), 1, "L/s"),
+            r.t(" + standby", " + riserva") if detail.get("standby_pumps") else "")),
+        (r.t("Station capacity", "Portata della stazione"), r.n(station.get("total_flow") or
+                                                               (v.get("flow_per_pump") or 0.0) * v.get("duty_pumps", 1),
+                                                               1, "L/s")),
+        (r.t("Pumps", "Pompe"), r.esc(", ".join(ids))),
+        (r.t("Start / stop above the wet-well invert", "Avvio / arresto sul fondo del pozzo"), "; ".join(
+            "{} {} / {} m".format(r.esc(p), r.n(lv[0], 2), r.n(lv[1], 2)) for p, lv in zip(ids, levels)
+            if lv and lv[0] is not None) or "-"),
+        (r.t("Wet well · area factor", "Pozzo · fattore sull'area"), "{} · ×{}".format(
+            r.esc(check.get("wet_well") or station.get("wet_well") or "-"), r.n(station.get("area_factor"), 2))),
+        (r.t("Start-ups per hour (final check)", "Avviamenti orari (verifica finale)"),
+         str(check.get("starts_per_hour", "-"))),
+        (r.t("Not sized in the last pass (size of the pass before kept)",
+             "Non dimensionato nell'ultima passata (resta la dimensione della passata prima)"),
+         "<span class='warn'>{}</span>".format(r.warning(detail["error"]))) if detail.get("error") else None,
+    ])
+    series = check.get("series")
+    well = check.get("wet_well") or station.get("wet_well")
+    if series and well:
+        level, flow = pump_charts(r, {"wet_well": well, "pump_ids": ids}, series, levels,
+                                  check.get("wet_well_depth_m"))
+        r.image(level, r.t("Chicago storm, final station: level in the wet well {} with the start and stop levels.",
+                           "Pioggia Chicago, stazione finale: livello nel pozzo {} con i livelli di avvio e "
+                           "arresto.").format(r.esc(well)), width_pct=92)
+        r.image(flow, r.t("Chicago storm, final station: flow reaching the wet well and flow pumped.",
+                          "Pioggia Chicago, stazione finale: portata in arrivo al pozzo e portata sollevata."),
+                width_pct=92)
+    trials = _history_trials(detail.get("history"))
+    accepted = [t for t in trials if t["accepted"] and t.get("action")]
+    if accepted:
+        r.h3(r.t("Changes accepted by the pump search ({} of {} simulations)",
+                 "Modifiche accettate dalla ricerca sulle pompe ({} su {} simulazioni)").format(len(accepted), len(trials)))
+        r.table([r.t("Pass", "Passata"), r.t("Change", "Modifica"), r.t("Flooding [m³]", "Esond. [m³]")],
+                [[str(t["pass"]), r.trial_text(t["action"]), r.n(t["flood_m3"], 1)] for t in accepted],
+                numeric=(0, 2), widths=[None, "75%", None])
+    if len(trials) > 2 and any(t["flood_m3"] or t["overload_pct"] for t in trials):
+        r.image(search_chart(r, trials), r.t(
+            "Every simulation of the pump search, all passes in a row ({}).",
+            "Ogni simulazione della ricerca sulle pompe, tutte le passate in fila ({}).").format(len(trials)),
+            width_pct=92)
+
+
+def _coordinated_conduits(r, record, check, detail, params):
+    conduits = record.get("conduits") or []
+    changed = [c for c in conduits if c.get("changed")]
+    r.kv([
+        (r.t("Circular conduits · enlarged", "Condotte circolari · ingrandite"), "{} · <b>{}</b>".format(
+            len(conduits) or check.get("count", "-"), len(changed))),
+        (r.t("Max filling (limit)", "Riempimento massimo (limite)"), "{} ({})".format(
+            r.n(check.get("max_fill_pct"), 0, "%"), r.n(check.get("fill_limit_pct"), 0, "%"))) if check else None,
+        (r.t("Above the limit · flooding", "Oltre il limite · esondazione"), "{} · {}".format(
+            r.esc(", ".join(check.get("critical_links") or []) or r.t("none", "nessuna")),
+            r.n(check.get("flood_m3"), 1, "m³"))) if check else None,
+    ])
+    r.h3(r.t("Conduit diameters", "Diametri delle condotte"))
+    if changed:
+        rows = [[r.esc(c["id"]), r.n(c.get("length_m"), 1), r.n(c["input_m"], 3), r.n(c["final_m"], 3)]
+                for c in changed]
+        r.table([r.t("Conduit", "Condotta"), r.t("Length [m]", "Lunghezza [m]"),
+                 r.t("Ø entered [m]", "Ø inserito [m]"), r.t("Ø sized [m]", "Ø dimensionato [m]")],
+                rows, numeric=(1, 2, 3))
+        r.p(r.t("{} of {} conduits changed; the others keep the diameter entered.",
+                "{} di {} condotte modificate; le altre mantengono il diametro inserito.").format(
+            len(changed), len(conduits)), "small")
+    else:
+        r.p(r.t("Every conduit keeps the diameter entered.", "Ogni condotta mantiene il diametro inserito."))
+    layer = record.get("conduit_layer") or {}
+    if layer.get("written"):
+        r.p(r.t("The sized diameters were written into the conduit layer {} (fields {}); the diameters "
+                "entered are kept in coordinated_diameters.csv.",
+                "I diametri dimensionati sono stati scritti nel layer delle condotte {} (campi {}); i diametri "
+                "inseriti restano in coordinated_diameters.csv.").format(
+            r.esc(layer.get("layer", "")), r.esc(", ".join(layer.get("fields") or []))), "small")
+    elif changed:
+        r.p(r.t("The sized diameters were not written into the conduit layer: they are in "
+                "coordinated_diameters.csv and in the archived models.",
+                "I diametri dimensionati non sono stati scritti nel layer delle condotte: sono in "
+                "coordinated_diameters.csv e nei modelli archiviati."), "small")
+    fills = check.get("fills") or {}
+    if fills:
+        changed_ids = {c["id"] for c in changed}
+        ordered = sorted(fills.items(), key=lambda kv: -kv[1])
+        shown = ordered[:40]
+        limit = check.get("fill_limit_pct") or params.get("max_fill_pct", 80.0)
+        image = bar_chart([c for c, _f in shown], [f for _c, f in shown],
+                          [RED if f > limit + 1e-6 else (PURPLE if c in changed_ids else BLUE) for c, f in shown],
+                          r.t("Max filling [%]", "Riempimento massimo [%]"),
+                          [(r.t("Filling limit", "Riempimento limite"), RED, limit)],
+                          [(r.t("Diameter as entered", "Diametro come inserito"), BLUE),
+                           (r.t("Diameter changed", "Diametro modificato"), PURPLE)])
+        r.image(image, r.t("Chicago storm, final diameters: maximum filling of the conduits{}.",
+                           "Pioggia Chicago, diametri finali: riempimento massimo delle condotte{}.").format(
+            r.t(" (the {} fullest of {})", " (le {} più piene su {})").format(len(shown), len(ordered))
+            if len(ordered) > len(shown) else ""), width_pct=92)
+    rounds = detail.get("rounds") or []
+    if rounds:
+        r.h3(r.t("Conduit sizing in every pass", "Dimensionamento delle condotte in ogni passata"))
+        r.table([r.t("Pass", "Passata"), r.t("Simulations", "Simulazioni"), r.t("Changed", "Modificate"),
+                 r.t("Enlarged (total)", "Ingrandite (totale)"), r.t("Flooding [m³]", "Esond. [m³]"),
+                 r.t("Excess filling [%]", "Riemp. eccedente [%]"), r.t("Limits met", "Limiti rispettati")],
+                [[str(x["pass"]), str(x.get("trials", "-")), str(len(x.get("changed") or [])), str(x.get("enlarged", "-")),
+                  r.n(x.get("flood_m3"), 1), r.n(x.get("overload_pct"), 1),
+                  r.t("yes", "sì") if x.get("feasible") else r.t("no", "no")] for x in rounds], numeric=range(6))
+        trials = _history_trials([h for x in rounds for h in x.get("history") or []])
+        if len(trials) > 1:
+            r.image(search_chart(r, trials), r.t(
+                "Every simulation of the diameter search, all passes in a row ({} simulations).",
+                "Ogni simulazione della ricerca dei diametri, tutte le passate in fila ({} simulazioni).").format(
+                len(trials)), width_pct=92)
 
 
 def build_coordinated(record, folder, lang="en"):
@@ -1249,9 +1865,8 @@ def build_coordinated(record, folder, lang="en"):
     for item in structures:
         key, sid, v = item["key"], item["id"], final_values.get(item["key"]) or {}
         check = checks.get(key) or {}
-        size = _size_text(r, item["kind"], v, details.get(key))
-        if item["kind"] == "pump":
-            size = size.split(",")[0]
+        size = _size_text(r, item["kind"], dict(v, starts_per_hour=None) if item["kind"] == "pump" else v,
+                          details.get(key))
         if item["kind"] == "weir":
             act = check.get("activation_lps")
             result = r.t("activation {} (Qatt {}), head {}, spilled {}",
@@ -1291,55 +1906,7 @@ def build_coordinated(record, folder, lang="en"):
             p["pass"], p.get("simulations", "-")) for p in passes], rows)
         r.p(r.t("* = changed in that pass.", "* = cambiata in quella passata."), "small")
 
-    conduits = record.get("conduits") or []
-    if with_conduits:
-        changed = [c for c in conduits if c.get("changed")]
-        r.h2(r.t("Conduit diameters", "Diametri delle condotte"))
-        if changed:
-            rows = [[r.esc(c["id"]), r.n(c.get("length_m"), 1), r.n(c["input_m"], 3), r.n(c["final_m"], 3)]
-                    for c in changed]
-            r.table([r.t("Conduit", "Condotta"), r.t("Length [m]", "Lunghezza [m]"),
-                     r.t("Ø entered [m]", "Ø inserito [m]"), r.t("Ø sized [m]", "Ø dimensionato [m]")],
-                    rows, numeric=(1, 2, 3))
-            r.p(r.t("{} of {} conduits changed; the others keep the diameter entered.",
-                    "{} di {} condotte modificate; le altre mantengono il diametro inserito.").format(
-                len(changed), len(conduits)), "small")
-        else:
-            r.p(r.t("Every conduit keeps the diameter entered.", "Ogni condotta mantiene il diametro inserito."))
-        layer = record.get("conduit_layer") or {}
-        if layer.get("written"):
-            r.p(r.t("The sized diameters were written into the conduit layer {} (fields {}); the diameters "
-                    "entered are kept in coordinated_diameters.csv.",
-                    "I diametri dimensionati sono stati scritti nel layer delle condotte {} (campi {}); i diametri "
-                    "inseriti restano in coordinated_diameters.csv.").format(
-                r.esc(layer.get("layer", "")), r.esc(", ".join(layer.get("fields") or []))), "small")
-        elif changed:
-            r.p(r.t("The sized diameters were not written into the conduit layer: they are in "
-                    "coordinated_diameters.csv and in the archived models.",
-                    "I diametri dimensionati non sono stati scritti nel layer delle condotte: sono in "
-                    "coordinated_diameters.csv e nei modelli archiviati."), "small")
-
-    for item in structures:
-        if item["kind"] != "storage":
-            continue
-        check = checks.get(item["key"]) or {}
-        series = check.get("durations") or []
-        if len(series) < 2:
-            continue
-        v = final_values.get(item["key"]) or {}
-        r.h3(r.t("Storage {}: verification with the final sizes", "Invaso {}: verifica con le dimensioni finali").format(item["id"]))
-        rows = [[r.dur(s["duration_min"]), r.n(s.get("max_volume_m3"), 1), r.n(s.get("max_depth_m"), 2),
-                 r.n(s.get("outlet_lps"), 1), r.n(s.get("flooding_m3"), 1)] for s in series]
-        hl = [i for i, s in enumerate(series) if s["duration_min"] == check.get("critical_duration_min")]
-        r.table([r.t("D [h]", "D [h]"), r.t("Max volume [m³]", "Volume max [m³]"), r.t("Max depth [m]", "Tirante max [m]"),
-                 r.t("Outflow [L/s]", "Uscente [L/s]"), r.t("Flooding [m³]", "Esond. [m³]")], rows,
-                numeric=range(5), highlight=hl)
-        r.image(_storage_chart([(s["duration_min"], s.get("max_volume_m3")) for s in series],
-                               r.t("Max stored volume [m³]", "Volume massimo invasato [m³]"),
-                               v.get("useful_volume_m3") or v.get("volume_m3"),
-                               r.t("Storage volume", "Volume dell'invaso"), check.get("critical_duration_min"),
-                               r.t("{} · max stored volume vs storm duration",
-                                   "{} · volume massimo invasato per durata").format(item["id"]), r), width_pct=92)
+    _coordinated_structures(r, record, structures, final_values, checks, details, params, name)
 
     r.h2(r.t("Final checks", "Verifiche finali"))
     warnings = record.get("warnings") or []

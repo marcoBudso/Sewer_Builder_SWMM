@@ -2,6 +2,7 @@
 
 import copy
 import os
+import re
 
 import pytest
 from swmm.toolkit import solver
@@ -478,3 +479,40 @@ def test_search_can_start_above_the_base_diameters(tmp_path, flooded_model):
     final = optimizer.read_circular_diameters(result.best_inp)
     assert all(0.4 - 1e-9 <= final[link] < 1.5 for link in links)
     assert result.trials and all(t.action.startswith("Reduce") for t in result.trials)
+
+
+def test_unstable_run_is_repeated_with_a_short_routing_step(tmp_path):
+    """A run with a large continuity error is repeated with a 5 s routing
+    step, written into the INP; a stable run is left alone."""
+    inp, rpt, out = tmp_path / "m.inp", tmp_path / "m.rpt", tmp_path / "m.out"
+    inp.write_text("[OPTIONS]\nFLOW_ROUTING           DYNWAVE\nROUTING_STEP           00:00:30\n\n[JUNCTIONS]\n")
+    steps = []
+
+    def runner(i, r, o):
+        step = re.search(r"ROUTING_STEP\s+(\S+)", open(i).read()).group(1)
+        steps.append(step)
+        error = -18.48 if step == "00:00:30" else -0.21
+        open(r, "w").write("  Flow Routing Continuity\n  Continuity Error (%) .....   {:.3f}\n".format(error))
+
+    logs = []
+    assert optimizer.run_stable(runner, str(inp), str(rpt), str(out), log=logs.append) == 5
+    assert steps == ["00:00:30", "00:00:05"]
+    assert "ROUTING_STEP           00:00:05" in inp.read_text()
+    assert optimizer.routing_continuity_error(str(rpt)) == pytest.approx(-0.21)
+    assert "-18.48" in logs[0]
+    # Already stable: one run only.
+    steps.clear()
+    assert optimizer.run_stable(runner, str(inp), str(rpt), str(out)) is None and steps == ["00:00:05"]
+
+
+def test_pipe_backed_up_by_the_wet_well_makes_the_pump_critical(tmp_path):
+    """A pipe into the wet well above the filling limit is the pump's job,
+    not a reason to enlarge the pipe into storage."""
+    inp, _rpt = pump_model(tmp_path, "backed", 40.0, 1.0)
+    network = optimizer._Network(optimizer.InpDocument.read(inp), with_pumps=True,
+                                 settings=optimizer.OptimizerSettings())
+    inflow = network.inflow_links["P1"]
+    assert inflow and all(network.link_ends[link][1] == "N3" for link in inflow)
+    backed = {"flooded_nodes": [], "critical_links": sorted(inflow)}
+    assert optimizer.critical_pumps(network, backed) == ["P1"]
+    assert optimizer.critical_pumps(network, {"flooded_nodes": [], "critical_links": []}) == []

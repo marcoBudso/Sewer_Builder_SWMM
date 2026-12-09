@@ -54,6 +54,7 @@ import shutil
 from . import pump_station as stations
 from . import storage_verification as sv
 from . import weir_sizing as ws
+from .out_series import read_series, thin_series
 from .optimizer import InpDocument, OptimizerSettings, _Network, hydraulic_metrics, optimize, parse_report
 
 CHICAGO = "chicago"
@@ -718,7 +719,9 @@ class Coordinator:
         design = {k: v for k, v in result.design.items() if k == pump or k.startswith(pump + "#")}
         self.state["pumps"][pump] = design
         info = result.pumps.get(pump, {})
-        self.details[item["key"]] = dict(info, feasible=result.feasible, trials=result.simulations)
+        history = (self.details.get(item["key"]) or {}).get("history") or []
+        self.details[item["key"]] = dict(info, feasible=result.feasible, trials=result.simulations,
+                                         history=history + _trial_history(result.trials, pass_no))
         if info:
             self.log("Pass {} - pump station {}: {} duty pump(s) of {:.1f}, total x{:.2f}, start-ups {}/h{}.".format(
                 pass_no, pump, info.get("duty_pumps", 1), info.get("flow_per_pump") or 0.0,
@@ -807,7 +810,8 @@ class Coordinator:
                       catalogue_m=sorted(float(d) for d in self.settings.diameters_m))
         record["rounds"].append({"pass": pass_no, "trials": result.simulations, "changed": changed,
                                  "enlarged": len(enlarged), "feasible": result.feasible,
-                                 "flood_m3": final["flood_m3"], "overload_pct": final["overload_pct"]})
+                                 "flood_m3": final["flood_m3"], "overload_pct": final["overload_pct"],
+                                 "history": _trial_history(result.trials, pass_no)})
         self.log("Pass {} - conduits: {} of {} enlarged above the input diameter, {} changed in this pass, "
                  "{} trial runs{}.".format(pass_no, len(enlarged), len(self.input_diameters), len(changed),
                                           result.simulations, "" if result.feasible else " - limits NOT met"))
@@ -939,21 +943,26 @@ class Coordinator:
                                                        "max_down_lps", "max_weir_lps", "spilled_m3",
                                                        "max_backflow_lps")}
                     checks[key]["q_att_lps"] = q_att
+                    checks[key]["series"] = thin_series(res.get("series"))
                     if res["activation_lps"] is not None and q_att and \
                             abs(res["activation_lps"] - q_att) > ws.FLOW_TOLERANCE * q_att:
                         warnings.append("Weir {}: activation {:.1f} L/s instead of Qatt {:.1f} L/s with the "
                                         "Chicago storm.".format(sid, res["activation_lps"], q_att))
             elif item["kind"] == "orifice":
                 peak = peaks.get(sid.casefold(), 0.0)
-                checks[key] = {"peak_lps": peak, "qmax_lps": item["qmax_lps"]}
+                checks[key] = {"peak_lps": peak, "qmax_lps": item["qmax_lps"],
+                               "series": read_series(out, nodes=[item["node"]], links=[sid])}
                 if peak > item["qmax_lps"] * (1 + sv.ORIFICE_TOLERANCE):
                     warnings.append("Orifice {}: {:.1f} L/s above its limit {:g} L/s.".format(
                         sid, peak, item["qmax_lps"]))
             elif item["kind"] == "pump":
                 ids = [p for p in self._pump_ids(chicago_doc, sid)]
                 starts = stations.startups_per_hour(rpt, out, ids)
+                wet_well = self.links[sid][0]
                 checks[key] = {"starts_per_hour": max((starts.get(i, 0) for i in ids), default=0),
-                               "pump_ids": ids}
+                               "pump_ids": ids, "wet_well": wet_well,
+                               "wet_well_depth_m": self.nodes.get(wet_well, {}).get("depth"),
+                               "series": read_series(out, nodes=[wet_well], links=ids)}
                 limit = self.settings.max_starts_per_hour
                 if limit and checks[key]["starts_per_hour"] > limit:
                     warnings.append("Pump station {}: {} start-ups per hour (limit {:g}).".format(
@@ -967,7 +976,8 @@ class Coordinator:
                 "max_fill_pct": max(((fills.get(c) or {}).get("fill_ratio") or 0.0) * 100.0 for c in circular),
                 "fill_limit_pct": self.settings.max_fill_pct, "critical_links": metrics["critical_links"],
                 "flooded_nodes": metrics["flooded_nodes"], "flood_m3": metrics["flood_m3"],
-                "feasible": metrics["feasible"], **conduit_values(self.input_diameters, circular)}
+                "feasible": metrics["feasible"], **conduit_values(self.input_diameters, circular),
+                "fills": {c: round(((fills.get(c) or {}).get("fill_ratio") or 0.0) * 100.0, 2) for c in circular}}
             if metrics["critical_links"]:
                 warnings.append("Conduits above the {:g} % filling limit with the Chicago storm: {}.".format(
                     self.settings.max_fill_pct, ", ".join(metrics["critical_links"])))
@@ -1008,6 +1018,13 @@ class Coordinator:
                                                                   default=0.0),
                            "orifices": {o: max(r["peaks"].get(o.casefold(), 0.0) for r in rect_runs)
                                         for o in item["outlets"]}}
+            # Level and outflow in time with the critical duration.
+            run = next((f for f in files["rectangular"] if f["duration_min"] == critical.get("duration_min")), None)
+            if run is not None:
+                leaving = sorted(set(item["outlets"]) | {link for link, (a, _b, _s) in self.links.items() if a == sid})
+                checks[key]["series"] = read_series(run["out"], nodes=[sid], links=leaving)
+                if checks[key]["series"] is not None:
+                    checks[key]["series"]["duration_min"] = run["duration_min"]
             for o, peak in checks[key]["orifices"].items():
                 if peak > item["limits"][o] * (1 + sv.ORIFICE_TOLERANCE):
                     warnings.append("Orifice {} at storage {}: {:.1f} L/s above its limit {:g} L/s.".format(
@@ -1085,6 +1102,13 @@ class Coordinator:
     def _pump_ids(doc, pump):
         return [t[0] for _i, t, _c in doc.rows("PUMPS")
                 if t and (t[0] == pump or re.fullmatch(re.escape(pump) + r"_\d+", t[0]))]
+
+
+def _trial_history(trials, pass_no):
+    """[[pass, run, flooding m³, excess filling %, accepted, change]] of an
+    optimizer search; the change is kept for the accepted runs only."""
+    return [[pass_no, t.run, round(t.flood_m3, 3), round(t.overload_pct, 3), bool(t.accepted),
+             t.action if t.accepted else ""] for t in trials]
 
 
 def next_volume(history):

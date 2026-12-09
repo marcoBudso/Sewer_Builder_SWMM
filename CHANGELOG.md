@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- Pump sizing (optimizer and coordinated sizing): a pipe into the wet well
+  above the filling limit makes the pump grow, like flooding upstream does,
+  and the pipes upstream wait while the pump can still grow; a pump is no
+  longer reduced while a pipe into its wet well becomes overloaded. Before,
+  the coordinated sizing could shrink the pump pass after pass while the
+  conduit sizing turned the pipe into the wet well into storage.
+- An unstable SWMM run (flow routing continuity error above 5 %, e.g. a large
+  surcharged pipe into a small pump wet well) is repeated with a 5 s routing
+  step instead of 30 s; the INP is rewritten with that step, so it matches
+  its results. Stable runs keep 30 s and their speed. Applies to every run of
+  the plugin, including the coordinated sizing and the optimizers.
+- Storage verification: a storage node that a pump draws from (the pump's wet
+  well) is verified but no longer resized as a detention storage by the
+  automatic sizing; it is sized with the pump station. The report marks it as
+  a pump wet well, and the Qlim line of an outlet orifice is drawn only for
+  the storage it belongs to.
+- The coordinated sizing PDF report has a section for every structure with
+  its charts: weir hydrograph with Qatt and its SWMM iterations; storage volume
+  iterations, maximum volume and outflow against the storm duration, water
+  depth and inflow/outflow in time with the critical storm; orifice flow with
+  Qlim; pump station level in the wet well with the start/stop levels, inflow
+  and pumped flow (each pump), and the changes accepted by the search;
+  conduit filling per pipe against the limit and the diameter search of every
+  pass. The series of the final runs are kept in coordinated_sizing.json;
+  reports of earlier coordinated sizings read them from the archived runs.
+- The pump station report ("Size pumps from results…") has the level in the
+  wet well and the pumped flow, sized station against the starting model.
+- Coordinated report: the pump size in "Final sizes" was cut at the decimal
+  comma in Italian (3 × 83 instead of 3 × 83,3 L/s).
+
 - The coordinated sizing now sizes the conduit diameters too ("Conduit
   diameters of the whole network" row, ticked by default): at the end of every
   pass the circular conduits are chosen from the catalogue with the Chicago

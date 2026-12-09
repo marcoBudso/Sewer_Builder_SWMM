@@ -294,6 +294,40 @@ def routing_continuity_error(path):
     return float(match.group(1)) if match else None
 
 
+STABLE_ROUTING_STEP_S = 5
+
+
+def run_stable(runner, inp, rpt, out, limit_pct=5.0, step_s=STABLE_ROUTING_STEP_S, log=None):
+    """Run SWMM; when the flow routing continuity error is above ``limit_pct``
+    (an unstable run, e.g. a large surcharged pipe into a small wet well), run
+    it again with a routing step of ``step_s`` seconds.  The INP is rewritten
+    with that step, so it always matches its RPT/OUT.  Returns the routing
+    step used (s) when the run was repeated, else None."""
+    runner(inp, rpt, out)
+    error = routing_continuity_error(rpt) if os.path.isfile(rpt) else None
+    if error is None or abs(error) <= limit_pct:
+        return None
+    with open(inp, "r", encoding="utf-8", errors="ignore") as handle:
+        text = handle.read()
+    match = re.search(r"^(\s*ROUTING_STEP\s+)(\S+)", text, re.M | re.I)
+    if match:
+        parts = [float(x) for x in match.group(2).split(":")] if ":" in match.group(2) else [float(match.group(2))]
+        current = sum(v * 60 ** i for i, v in enumerate(reversed(parts)))
+        if current <= step_s + 1e-9:
+            return None
+        text = text[:match.start(2)] + "00:00:{:02d}".format(int(step_s)) + text[match.end(2):]
+    else:
+        return None
+    with open(inp, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    runner(inp, rpt, out)
+    if log:
+        after = routing_continuity_error(rpt)
+        log("Unstable SWMM run ({:+.2f} % continuity error) repeated with a {} s routing step: {}.".format(
+            error, step_s, "{:+.2f} %".format(after) if after is not None else "no continuity data"))
+    return step_s
+
+
 def apply_orifice_flow_limits(document, report_path, relative_tolerance=0.01, peaks=None):
     """Resize flow-limited circular orifices from their simulated peak flow.
 
@@ -487,6 +521,10 @@ class _Network:
         self.min_factor = {p: max(1.0, minimum.get(p, 0.0) / info["max_flow"]) for p, info in self.pumps.items()}
         self.upstream_nodes = {p: self._walk(info["from"], upstream=True) | {info["from"]}
                                for p, info in self.pumps.items()}
+        # Pipes that discharge into each wet well: above the filling limit
+        # they are backed up by a pump that is too small.
+        self.inflow_links = {p: {link for link, (_a, b, _s) in self.link_ends.items() if b == info["from"]}
+                             for p, info in self.pumps.items()}
         self.downstream = {}
         for p, info in self.pumps.items():
             nodes = self._walk(info["to"], upstream=False) | {info["to"]}
@@ -715,13 +753,20 @@ def critical_conduits(network, metrics):
     return sorted(link for link in links if link in network.original)
 
 
+def pump_short(network, metrics, pump):
+    """True when the pump looks too small: a node at or upstream of its wet
+    well floods, or a pipe into the wet well is above the filling limit
+    (backed up by the wet well)."""
+    return bool(set(metrics["flooded_nodes"]) & network.upstream_nodes[pump] or
+                set(metrics["critical_links"]) & network.inflow_links.get(pump, set()))
+
+
 def critical_pumps(network, metrics):
-    """Pumps to strengthen: a node at or upstream of their wet well floods,
-    and the network below them is within the limits (so more pumped flow
-    is not pushed into a network that already fails)."""
-    flooded = set(metrics["flooded_nodes"])
+    """Pumps to strengthen: they look too small (see pump_short), and the
+    network below them is within the limits (so more pumped flow is not
+    pushed into a network that already fails)."""
     return sorted(pump for pump in network.pumps
-                  if flooded & network.upstream_nodes[pump] and network.downstream_ok(metrics, pump))
+                  if pump_short(network, metrics, pump) and network.downstream_ok(metrics, pump))
 
 
 def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=None):
@@ -833,14 +878,14 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
         pumps = [p for p in critical_pumps(network, current["metrics"])
                  if design[p] < capped.get(p, float("inf")) - 1e-9 and _next_size(factors, design[p]) is not None]
         # While a pump can still grow, its upstream conduits wait: flooding
-        # above a pump that is too small is cured by pumping, not by
-        # turning the pipes into storage. A pump held back by the network
-        # below it may grow once that network is fixed, so they wait for
-        # that too, but only while there is something else to do.
-        flooded = set(current["metrics"]["flooded_nodes"])
+        # above a pump that is too small, or a pipe backed up by its wet
+        # well, is cured by pumping, not by turning the pipes into storage.
+        # A pump held back by the network below it may grow once that
+        # network is fixed, so they wait for that too, but only while there
+        # is something else to do.
         waiting = set()
         for p in network.pumps:
-            if (flooded & network.upstream_nodes[p] and design[p] < capped.get(p, float("inf")) - 1e-9
+            if (pump_short(network, current["metrics"], p) and design[p] < capped.get(p, float("inf")) - 1e-9
                     and _next_size(factors, design[p]) is not None):
                 waiting |= network.upstream_nodes[p]
         critical = critical_conduits(network, current["metrics"])

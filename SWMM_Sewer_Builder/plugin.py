@@ -10890,6 +10890,12 @@ class SewerSWMMBuilderDialog(QDialog):
         storage_sizing = {}
         history = {}
         original_curves = {str(d["node_id"]): [tuple(p) for p in d["curve"]] for d in model[5]}
+        # A storage node that a pump draws from is the pump's wet well: its
+        # volume belongs to the pump station sizing, never to this one.
+        wet_wells = sorted({str(p.get("from_node")) for p in model[7]} & set(original_curves))
+        if auto_size and wet_wells:
+            self.log_msg("Pump wet well(s) {} verified but not sized as storage: size them with the pump station "
+                         "(Size pumps from results or the coordinated sizing).".format(", ".join(wet_wells)))
         frozen = {}
         try:
             for storage_round in range(1, (MAX_STORAGE_ROUNDS if auto_size else 1) + 1):
@@ -10902,6 +10908,8 @@ class SewerSWMMBuilderDialog(QDialog):
                 done = True
                 for definition in model[5]:
                     storage_id = str(definition["node_id"])
+                    if storage_id in wet_wells:
+                        continue
                     required, governing = required_volume(maxima_runs, storage_id, count_overflow)
                     if required is None:
                         continue
@@ -11019,6 +11027,7 @@ class SewerSWMMBuilderDialog(QDialog):
             "completed_at": datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"),
             "crs": crs_wkt, "runs": runs, "orifices": orifice_results, "sizing_rounds": sizing,
             "storage_sizing": storage_sizing, "count_upstream_overflow": count_overflow,
+            "pump_wet_wells": wet_wells,
         })
         critical = critical_runs(runs)
         for storage_id, run in critical.items():
@@ -11688,9 +11697,11 @@ class SewerSWMMBuilderDialog(QDialog):
             from swmm.toolkit import solver
         except Exception as error:
             raise Exception("swmm-toolkit is not installed in the QGIS Python environment: {}".format(error))
+        from .optimizer import run_stable
+
         runner = getattr(solver, "run", None) or getattr(solver, "swmm_run")
         try:
-            runner(inp_file, rpt_file, out_file)
+            run_stable(runner, inp_file, rpt_file, out_file, log=self.log_msg)
         except Exception as error:
             raise Exception("The SWMM simulation of {} returned an error: {}".format(inp_file, error))
 
@@ -13790,10 +13801,12 @@ class SewerSWMMBuilderDialog(QDialog):
             )
 
         try:
+            from .optimizer import run_stable
+
             if hasattr(solver, "run"):
-                solver.run(inp_file, rpt_file, out_file)
+                run_stable(solver.run, inp_file, rpt_file, out_file, log=self.log_msg)
             elif hasattr(solver, "swmm_run"):
-                solver.swmm_run(inp_file, rpt_file, out_file)
+                run_stable(solver.swmm_run, inp_file, rpt_file, out_file, log=self.log_msg)
             else:
                 raise AttributeError(
                     "The installed swmm-toolkit library contains neither solver.run nor solver.swmm_run."

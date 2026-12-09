@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Coordinated sizing: new role "Storage emptied by pumps" for a storage with
+  pumps leaving it. The storage is sized like a detention storage with the
+  rectangular storms; its pumps are its outlet and their curves are scaled
+  together so that all of them running deliver the Qlim entered in the row
+  (0 = pumps kept as entered). Number of pumps and start/stop levels stay as
+  entered. The final check reports the largest pumped flow against Qlim, the
+  start-ups per hour with the rectangular storms, pumps that never start, and
+  a Qlim below the flow passed on by an overflow weir upstream. The scaled
+  curves are written back to the pumps. The role chosen for each storage is
+  now remembered by the coordinated sizing window.
 - Pump sizing (optimizer and coordinated sizing): a pipe into the wet well
   above the filling limit makes the pump grow, like flooding upstream does,
   and the pipes upstream wait while the pump can still grow; a pump is no

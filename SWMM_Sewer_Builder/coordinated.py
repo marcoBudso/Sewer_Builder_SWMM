@@ -20,7 +20,12 @@ This module sizes them together:
        the Chicago hyetograph (peak flows);
      - storages (and the QMAX orifices at their outlet) with the rectangular
        storms of several durations, one single size for every duration
-       (volumes, critical duration).
+       (volumes, critical duration).  A storage emptied by pumps (role
+       "pumped_storage") is sized the same way: its pumps are the outlet,
+       their curves are scaled together so that the flow of all of them
+       running (the sum of the largest flows of their curves) is the entered
+       limit Qlim, like a QMAX orifice; the number of pumps and their
+       start/stop levels stay as entered.
 3. A storage downstream of an overflow weir may not fill above the weir crest:
    it would push water back to the weir and spill it.  Optionally the storage
    volume is sized below the crest elevation (its useful depth is limited to
@@ -196,9 +201,12 @@ def storage_curves(doc):
 def find_structures(doc, storage_roles=None, include=None):
     """Structures that the coordinated sizing can size, upstream first.
 
-    storage_roles: {storage: "storage" | "wet_well"}.  By default a storage
-    with a pump leaving it is the wet well of a pump station (sized with the
-    pump), any other storage is a detention storage (sized on volume).
+    storage_roles: {storage: "storage" | "wet_well" | "pumped_storage"}.  By
+    default a storage with a pump leaving it is the wet well of a pump
+    station (sized with the pump), any other storage is a detention storage
+    (sized on volume).  A "pumped_storage" is a detention storage emptied by
+    the pumps leaving it: the storage item lists them under "pumps" and they
+    are sized with it (see Coordinator.size_storage), not as a station.
     include: optional set of structure keys ("weir:W1", ...) to keep.
     Every structure is a dict with kind, id, node, rain and key.
     """
@@ -210,16 +218,21 @@ def find_structures(doc, storage_roles=None, include=None):
     for link, (start, _end, section) in links.items():
         if section == "PUMPS":
             pumps_from.setdefault(start, []).append(link)
+    curve_names = {t[0] for _i, t, _c in doc.rows("CURVES") if t}
+    # Pumps with a curve: the only ones whose capacity can be sized.
+    curve_pumps = {t[0] for _i, t, _c in doc.rows("PUMPS") if len(t) >= 4 and t[3] != "*" and t[3] in curve_names}
     structures = []
     detention = set()
     for storage in curves:
         role = storage_roles.get(storage) or ("wet_well" if storage in pumps_from else "storage")
-        if role != "storage":
+        if role not in ("storage", "pumped_storage"):
             continue
         detention.add(storage)
         outlets = sorted(o for o in limits if links.get(o, ("",))[0] == storage)
+        pumps = sorted(p for p in pumps_from.get(storage, []) if p in curve_pumps) \
+            if role == "pumped_storage" else []
         structures.append({"kind": "storage", "id": storage, "node": storage, "rain": RECTANGULAR,
-                           "outlets": outlets, "limits": {o: limits[o] for o in outlets}})
+                           "outlets": outlets, "limits": {o: limits[o] for o in outlets}, "pumps": pumps})
     for _i, t, _c in doc.rows("WEIRS"):
         if len(t) >= 3:
             structures.append({"kind": "weir", "id": t[0], "node": t[1], "rain": CHICAGO})
@@ -228,7 +241,6 @@ def find_structures(doc, storage_roles=None, include=None):
         if orifice not in sized_outlets:
             structures.append({"kind": "orifice", "id": orifice, "node": links[orifice][0],
                                "rain": CHICAGO, "qmax_lps": qlim})
-    curve_names = {t[0] for _i, t, _c in doc.rows("CURVES") if t}
     for _i, t, _c in doc.rows("PUMPS"):
         # A pump draining a detention storage is its fixed outlet; ideal
         # pumps have nothing to size.
@@ -274,10 +286,11 @@ def circular_conduits(doc):
 def compose(base, state, storm=None, settings=None, skip_pump=None):
     """INP document of ``base`` with every structure at its size in ``state``."""
     doc = base.clone()
+    plain = set(state.get("plain_pumps") or ())
     for pump, design in state["pumps"].items():
         if pump == skip_pump or not design:
             continue
-        network = _Network(doc, with_pumps=True, settings=_pump_settings(settings, pump))
+        network = _Network(doc, with_pumps=True, settings=_pump_settings(settings, pump, pump in plain))
         if pump in network.pumps:
             doc = network.document(design)
     for index, t, comment in list(doc.rows("WEIRS")):
@@ -321,12 +334,33 @@ def compose(base, state, storm=None, settings=None, skip_pump=None):
     return doc
 
 
-def _pump_settings(settings, pump):
+def _pump_settings(settings, pump, plain=False):
+    """Settings of the optimizer for one pump.  ``plain``: only the flows of
+    the pump curve are scaled (pumps of a storage emptied by pumps): the
+    number of pumps and the start/stop levels stay as entered."""
     settings = copy.copy(settings or OptimizerSettings())
     settings.optimize_conduits = False
     settings.optimize_pumps = True
-    settings.pump_ids = (pump,)
+    settings.pump_ids = (pump,) if pump is not None else ()
+    if plain:
+        settings.max_starts_per_hour = 0.0
     return settings
+
+
+def pumped_peak(out, pumps, each=False):
+    """Peak of the total flow [L/s] of ``pumps`` (summed at every time step);
+    with ``each`` also {pump: its own peak}."""
+    series = read_series(out, links=list(pumps), max_points=10 ** 9)
+    if series and series.get("links"):
+        total = max((sum(values) for values in zip(*series["links"].values())), default=0.0)
+        peaks = {p: max(series["links"].get(p) or [0.0]) for p in pumps}
+    else:
+        from .flow_direction import peak_forward_flows
+
+        found = peak_forward_flows(out)
+        peaks = {p: found.get(p.casefold(), 0.0) for p in pumps}
+        total = sum(peaks.values())
+    return (total, peaks) if each else total
 
 
 def curve_volume(points, depth):
@@ -364,6 +398,25 @@ class Coordinator:
         self.log = log or (lambda text: None)
         self.structures = find_structures(self.base, self.params.get("storage_roles"), include)
         self.state = initial_state(self.base)
+        # Storages emptied by pumps: the pumps are scaled to the entered Qlim
+        # (0 = pumps kept as entered, only the volume is sized).
+        qlims = self.params.get("pump_qlim") or {}
+        network = _Network(self.base, with_pumps=True, settings=_pump_settings(self.settings, None, True))
+        self.pump_capacity = {p: info["max_flow"] * network.flow_to_cms * 1000.0
+                              for p, info in network.pumps.items()}
+        for item in self.structures:
+            if item["kind"] == "storage" and item.get("pumps"):
+                item["pump_qlim_lps"] = float(qlims.get(item["id"]) or 0.0)
+                if item["pump_qlim_lps"] > 0:
+                    # Every pump running (a cascade at its highest level)
+                    # delivers Qlim: one factor for all, so the pumps keep
+                    # their proportions.
+                    total = sum(self.pump_capacity.get(p, 0.0) for p in item["pumps"])
+                    factor = round(item["pump_qlim_lps"] / total, 4) if total > 0 else 1.0
+                    for pump in item["pumps"]:
+                        self.state["pumps"][pump] = {pump: factor}
+        self.state["plain_pumps"] = sorted(p for s in self.structures if s.get("pump_qlim_lps")
+                                           for p in s["pumps"])
         self.input_diameters = dict(self.state["conduits"])
         # Smallest diameters allowed by the structures (the pipe that carries
         # Qatt on from a weir), on top of the ones entered by the user.
@@ -614,23 +667,33 @@ class Coordinator:
         if depth_limit is not None:
             self.log("Pass {} - storage {}: useful depth limited to {:.2f} m of {:.2f} m, below the crest of "
                      "weir {} upstream.".format(pass_no, storage, depth_limit, top, weir))
-        history, record, runs, orifice_rounds = [], None, [], []
+        pumps, pump_qlim = item.get("pumps") or [], float(item.get("pump_qlim_lps") or 0.0)
+        weir_flow = self.pump_limit_check(item, pass_no) if pumps and pump_qlim > 0 else None
+        history, record, runs, orifice_rounds, pump_rounds = [], None, [], [], []
         rounds = STORAGE_ROUNDS
         for storage_round in range(1, rounds + 1):
             # One single orifice for every duration: sized on the duration
             # with the largest discharge (highest level in the storage).
+            # The pumps of a storage emptied by pumps are its outlet too:
+            # they are already scaled to Qlim (see __init__), only their
+            # largest pumped flow is recorded.
             for orifice_round in range(1, sv.MAX_SIZING_ROUNDS + 1):
                 runs = self.run_durations(
                     os.path.join(folder, "s{}_o{}".format(storage_round, orifice_round)),
                     "Pass {} · storage {} round {}".format(pass_no, storage, storage_round))
+                pumped = self.pumped_flow(pumps, runs) if pumps else None
+                if pumped:
+                    pump_rounds.append({"factor": self.pump_factor(pumps), "peak_lps": pumped[1],
+                                        "governing_duration_min": pumped[0]["duration_min"]})
                 if not limits:
                     break
-                governing = sv.governing_runs(runs, limits)
+                governing = sv.governing_runs(runs, limits) if limits else {}
                 off = {o: (run, peak) for o, (run, peak) in governing.items()
                        if peak > 0 and abs(peak - limits[o]) / limits[o] > sv.ORIFICE_TOLERANCE}
-                orifice_rounds.append({o: {"diameter_m": self.state["orifices"][o], "peak_lps": peak,
-                                           "governing_duration_min": run["duration_min"]}
-                                       for o, (run, peak) in governing.items()})
+                if limits:
+                    orifice_rounds.append({o: {"diameter_m": self.state["orifices"][o], "peak_lps": peak,
+                                               "governing_duration_min": run["duration_min"]}
+                                           for o, (run, peak) in governing.items()})
                 if not off or orifice_round == sv.MAX_SIZING_ROUNDS:
                     break
                 for o, (run, peak) in off.items():
@@ -659,6 +722,14 @@ class Coordinator:
                       "orifices": {o: {"diameter_m": self.state["orifices"][o], "qmax_lps": q}
                                    for o, q in limits.items()},
                       "orifice_rounds": orifice_rounds}
+            if pumps:
+                last = pump_rounds[-1] if pump_rounds else {}
+                factor = self.pump_factor(pumps)
+                record["pumps"] = {"ids": list(pumps), "qlim_lps": pump_qlim or None, "factor": factor,
+                                   "flow_lps": {p: self.pump_capacity.get(p, 0.0) * factor for p in pumps},
+                                   "peak_lps": last.get("peak_lps"),
+                                   "governing_duration_min": last.get("governing_duration_min"),
+                                   "weir_flow_lps": weir_flow, "rounds": pump_rounds}
             self.log("Pass {} - storage {} round {}: volume {:.1f} m³ (to {:.2f} m), required {:.1f} m³ at D {}{}."
                      .format(pass_no, storage, storage_round, capacity, useful, required,
                              sv.hours_label(governing["duration_min"]), " - converged" if ok else ""))
@@ -675,6 +746,34 @@ class Coordinator:
             record["curve"] = [list(p) for p in self.state["storages"][storage]]
             self.details[item["key"]] = record
         shutil.rmtree(folder, ignore_errors=True)
+
+    def pumped_flow(self, pumps, runs):
+        """(run, peak [L/s]) of the duration with the largest total flow of
+        ``pumps``, or None when no run could be read."""
+        best = None
+        for run in runs:
+            peak = pumped_peak(run["out"], pumps)
+            if best is None or peak > best[1]:
+                best = (run, peak)
+        return best
+
+    def pump_factor(self, pumps):
+        """Factor applied to the curve flows of the pumps of a storage (one
+        for all of them, so they keep their proportions)."""
+        pump = pumps[0]
+        return float((self.state["pumps"].get(pump) or {}).get(pump, 1.0))
+
+    def pump_limit_check(self, item, pass_no):
+        """The flow passed on by the overflow weirs upstream (L/s), logged
+        when the pumps' Qlim is below it: the storage then fills up to the
+        weir crest and the weir spills before Qatt.  Qlim is not changed."""
+        minimum, weirs = self.passed_on_flow(item)
+        qlim = float(item.get("pump_qlim_lps") or 0.0)
+        if minimum > 0 and qlim < minimum * (1 - sv.ORIFICE_TOLERANCE):
+            self.log("Pass {} - storage {}: the pumps' Qlim {:g} L/s is below the {:.1f} L/s passed on by "
+                     "weir(s) {}: the storage backs water up to the weir.".format(
+                         pass_no, item["id"], qlim, minimum, ", ".join(weirs)))
+        return minimum or None
 
     def _size_on_storm(self, orifice, qlim, duration, peak, folder):
         """Resize one orifice on its governing rectangular storm."""
@@ -847,9 +946,13 @@ class Coordinator:
             elif item["kind"] == "storage":
                 old = curve_volume(before["storages"][sid], max(d for d, _a in before["storages"][sid]))
                 new = curve_volume(self.state["storages"][sid], max(d for d, _a in self.state["storages"][sid]))
+                pumps = item.get("pumps") or []
                 if _relative(old, new) > VOLUME_TOLERANCE or any(
                         _relative(before["orifices"][o], self.state["orifices"][o]) > DIAMETER_TOLERANCE
-                        for o in item["outlets"]):
+                        for o in item["outlets"]) or any(
+                        _relative((before["pumps"].get(p) or {}).get(p, 1.0),
+                                  (self.state["pumps"].get(p) or {}).get(p, 1.0)) > DIAMETER_TOLERANCE
+                        for p in pumps):
                     changed.append(key)
             elif item["kind"] == "pump":
                 if _pump_design(before["pumps"].get(sid), sid) != _pump_design(self.state["pumps"].get(sid), sid):
@@ -878,6 +981,11 @@ class Coordinator:
                 if detail.get("useful_depth_m") is not None:
                     values[item["key"]]["useful_volume_m3"] = detail["volume_m3"]
                     values[item["key"]]["useful_depth_m"] = detail["useful_depth_m"]
+                if item.get("pumps"):
+                    factor = self.pump_factor(item["pumps"])
+                    values[item["key"]]["pumps"] = {
+                        "factor": factor, "qlim_lps": item.get("pump_qlim_lps") or None,
+                        "flow_lps": sum(self.pump_capacity.get(p, 0.0) for p in item["pumps"]) * factor}
             elif item["kind"] == "pump":
                 d = self.details.get(item["key"]) or {}
                 values[item["key"]] = {"factor": d.get("factor", 1.0), "duty_pumps": d.get("duty_pumps", 1),
@@ -1029,6 +1137,8 @@ class Coordinator:
                 if peak > item["limits"][o] * (1 + sv.ORIFICE_TOLERANCE):
                     warnings.append("Orifice {} at storage {}: {:.1f} L/s above its limit {:g} L/s.".format(
                         o, sid, peak, item["limits"][o]))
+            if item.get("pumps"):
+                checks[key]["pumps"] = self.verify_pumps(item, files["rectangular"], warnings)
             if checks[key]["flooding_m3"] > 0.01:
                 warnings.append("Storage {} floods {:.1f} m³.".format(sid, checks[key]["flooding_m3"]))
             # Consistency with the weirs upstream: the storage level must stay
@@ -1073,14 +1183,55 @@ class Coordinator:
             "conduits": self.conduit_table() if conduit_item is not None else [],
         }
 
+    def verify_pumps(self, item, runs, warnings):
+        """Pumps of a storage emptied by pumps with the final sizes and every
+        rectangular storm: largest total pumped flow against Qlim, start-ups
+        per hour, and Qlim against the flow passed on by the weirs upstream."""
+        sid, pumps = item["id"], item["pumps"]
+        qlim = float(item.get("pump_qlim_lps") or 0.0)
+        per_run, idle = [], set(pumps)
+        for run in runs:
+            starts = stations.startups_per_hour(run["rpt"], run["out"], pumps)
+            total, each = pumped_peak(run["out"], pumps, each=True)
+            idle -= {p for p, q in each.items() if q > 1e-3}
+            per_run.append({"duration_min": run["duration_min"], "peak_lps": total,
+                            "starts_per_hour": max((starts.get(p, 0) for p in pumps), default=0)})
+        peak = max((r["peak_lps"] for r in per_run), default=0.0)
+        busiest = max(per_run, key=lambda r: r["starts_per_hour"], default={})
+        factor = self.pump_factor(pumps)
+        check = {"ids": list(pumps), "qlim_lps": qlim or None, "peak_lps": peak, "factor": factor,
+                 "flow_lps": {p: self.pump_capacity.get(p, 0.0) * factor for p in pumps},
+                 "starts_per_hour": busiest.get("starts_per_hour", 0),
+                 "starts_duration_min": busiest.get("duration_min"), "durations": per_run}
+        if qlim and peak > qlim * (1 + sv.ORIFICE_TOLERANCE):
+            warnings.append("Pumps {} of storage {}: {:.1f} L/s above the limit {:g} L/s.".format(
+                ", ".join(pumps), sid, peak, qlim))
+        if idle and runs:
+            check["idle"] = sorted(idle)
+            warnings.append("Storage {}: pump(s) {} never start with the rectangular storms (start level above the "
+                            "highest water level): the storage is emptied by fewer pumps than Qlim assumes.".format(
+                                sid, ", ".join(sorted(idle))))
+        limit = self.settings.max_starts_per_hour
+        if limit and check["starts_per_hour"] > limit:
+            warnings.append("Pumps of storage {}: {} start-ups per hour (limit {:g}) with the {} rectangular "
+                            "storm.".format(sid, check["starts_per_hour"], limit,
+                                            sv.hours_label(busiest["duration_min"])))
+        minimum, weirs = self.passed_on_flow(item)
+        if qlim and minimum > 0 and qlim < minimum * (1 - sv.ORIFICE_TOLERANCE):
+            check["weir_flow_lps"] = minimum
+            warnings.append("Storage {}: the pumps' Qlim {:g} L/s is below the {:.1f} L/s passed on by weir(s) {}: "
+                            "the storage backs water up to the weir.".format(sid, qlim, minimum, ", ".join(weirs)))
+        return check
+
     def pump_stations(self):
         """{pump: how the station is built}: duty pumps and their ids, the
         factor applied to the flows of each pump's curve, start/stop levels
         and the wet-well area factor, to write the station back to the plugin."""
         stations_out = {}
+        plain = set(self.state.get("plain_pumps") or ())
         for pump, design in self.state["pumps"].items():
             doc = compose(self.base, self.state, None, self.settings, skip_pump=pump)
-            network = _Network(doc, with_pumps=True, settings=_pump_settings(self.settings, pump))
+            network = _Network(doc, with_pumps=True, settings=_pump_settings(self.settings, pump, pump in plain))
             if pump not in network.pumps:
                 continue
             station = network.station(design, pump)
@@ -1091,7 +1242,10 @@ class Coordinator:
                                       "flow_per_pump": info["max_flow"], "wet_well": info["from"]}
                 continue
             stations_out[pump] = {
-                "changed": True, "ids": network.station_pumps(design, pump), "scale": station["scale"],
+                # plain: a pump of a storage emptied by pumps, only its curve
+                # is scaled (the other pumps of the storage are kept).
+                "changed": True, "plain": pump in plain,
+                "ids": network.station_pumps(design, pump), "scale": station["scale"],
                 "levels": [list(pair) for pair in station["levels"]] if station["levels"]
                 else [[info["startup"], info["shutoff"]]],
                 "area_factor": station["a"], "flow_per_pump": station["q_pump"], "wet_well": info["from"],
@@ -1197,6 +1351,8 @@ def _structure_values(kind, values):
             text = "{:.0f} m³".format(values["volume_m3"])
         for orifice, diameter in (values.get("orifices") or {}).items():
             text += ", {} Ø {:.3f} m".format(orifice, diameter)
+        if values.get("pumps"):
+            text += ", pumps {:.1f} L/s (x{:.2f})".format(values["pumps"]["flow_lps"], values["pumps"]["factor"])
         return text
     if kind == "pump":
         return "{} x {:.1f} L/s, {} start-ups/h".format(
@@ -1224,6 +1380,12 @@ def _check_text(kind, check):
             check.get("max_level") or 0.0)
         for orifice, peak in (check.get("orifices") or {}).items():
             text += ", {} {:.1f} L/s".format(orifice, peak)
+        pumps = check.get("pumps")
+        if pumps:
+            text += ", pumped {:.1f} L/s{}, {} start-ups/h".format(
+                pumps.get("peak_lps") or 0.0,
+                " (Qlim {:g})".format(pumps["qlim_lps"]) if pumps.get("qlim_lps") else "",
+                pumps.get("starts_per_hour"))
         return text
     if kind == "pump":
         return "{} start-ups/h".format(check.get("starts_per_hour"))

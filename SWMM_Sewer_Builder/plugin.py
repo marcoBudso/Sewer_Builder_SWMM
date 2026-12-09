@@ -11492,7 +11492,9 @@ class SewerSWMMBuilderDialog(QDialog):
             "the structures above it let through, and checked against the ones below it. Overflow weirs "
             "(activation flow Qatt), flow-limited orifices and pump stations are sized with the Chicago "
             "storm; storages and the orifice at their outlet with the rectangular storms of several "
-            "durations. When 'Conduit diameters' is ticked, at the end of every pass the circular conduits "
+            "durations. A storage emptied by pumps can be sized as a storage too (role 'Storage emptied by "
+            "pumps'): its volume with the rectangular storms, its pumps scaled together so that all of them "
+            "running deliver the Qlim entered in its row. When 'Conduit diameters' is ticked, at the end of every pass the circular conduits "
             "are sized too (Chicago storm, filling limit and catalogue below), on the network with every "
             "structure at its current size, so network and structures converge together. The single-element "
             "tools (conduits, weir sizing, storage verification, pumps) stay available to size one element "
@@ -11501,7 +11503,7 @@ class SewerSWMMBuilderDialog(QDialog):
         note.setWordWrap(True)
         layout.addWidget(note)
         table = self.tbl_coordinated = QTableWidget(len(rows), 7)
-        table.setHorizontalHeaderLabels(["Size", "Structure", "Sized with", "Qatt [L/s]", "Head [m]",
+        table.setHorizontalHeaderLabels(["Size", "Structure", "Sized with", "Qatt / pumps Qlim [L/s]", "Head [m]",
                                          "Max down [L/s]", "Weir"])
         table.verticalHeader().setVisible(False)
         table.horizontalHeader().setStretchLastSection(True)
@@ -11531,14 +11533,31 @@ class SewerSWMMBuilderDialog(QDialog):
                 role.addItem("Detention storage · rectangular storms", "storage")
                 role.addItem("Pump wet well · sized with the pump (Chicago)", "wet_well")
                 pumped = any(str(p.get("from_node")) == ident for p in self.pump_definitions)
-                default = memory.get("roles", {}).get(ident, "wet_well" if pumped else "storage")
+                if pumped:
+                    role.addItem("Storage emptied by pumps · rectangular storms, pumps to Qlim", "pumped_storage")
+                    role.setItemData(2, "Detention storage whose outlet is its pumps: the volume is sized with "
+                                        "the rectangular storms and the pump curves are scaled so that the "
+                                        "largest pumped flow is the Qlim entered in this row (number of pumps "
+                                        "and start/stop levels as entered). Qlim 0: pumps kept as entered.",
+                                     Qt.ToolTipRole)
+                default = (memory.get("storage_roles") or memory.get("roles") or {}).get(
+                    ident, "wet_well" if pumped else "storage")
                 role.setCurrentIndex(max(0, role.findData(default)))
                 table.setCellWidget(row, 2, role)
             else:
                 text = QTableWidgetItem("Chicago storm")
                 text.setFlags(Qt.ItemIsEnabled)
                 table.setItem(row, 2, text)
-            if kind == "weir":
+            if kind == "storage" and table.cellWidget(row, 2).count() > 2:
+                qlim = spin(float(memory.get("pump_qlim", {}).get(ident, 0.0)), 1, 100000.0, 5.0, "as entered")
+                qlim.setToolTip("Storage emptied by pumps: largest pumped flow allowed [L/s] (Qlim of the pumps). "
+                                "Used only with the 'Storage emptied by pumps' role.")
+                table.setCellWidget(row, 3, qlim)
+                for col in range(4, 7):
+                    empty = QTableWidgetItem("")
+                    empty.setFlags(Qt.NoItemFlags)
+                    table.setItem(row, col, empty)
+            elif kind == "weir":
                 values = memory.get("weirs", {}).get(ident, {})
                 table.setCellWidget(row, 3, spin(values.get("q_att_lps", 50.0), 1, 100000.0, 5.0))
                 table.setCellWidget(row, 4, spin(values.get("max_head_m", 0.30), 3, 10.0, 0.05))
@@ -11554,7 +11573,7 @@ class SewerSWMMBuilderDialog(QDialog):
                     empty.setFlags(Qt.NoItemFlags)
                     table.setItem(row, col, empty)
         table.resizeColumnsToContents()
-        for col, width in ((2, 330), (3, 90), (4, 80), (5, 110)):
+        for col, width in ((2, 360), (3, 150), (4, 80), (5, 110)):
             table.setColumnWidth(col, width)
         layout.addWidget(table, 1)
         tip = QLabel(
@@ -11639,11 +11658,13 @@ class SewerSWMMBuilderDialog(QDialog):
         from .storage_verification import parse_durations
 
         table = self.tbl_coordinated
-        include, roles, weirs = {}, {}, {}
+        include, roles, weirs, pump_qlim = {}, {}, {}, {}
         for row, (key, kind, ident) in enumerate(self._coordinated_keys):
             include[key] = table.item(row, 0).checkState() == Qt.Checked
             if kind == "storage":
                 roles[ident] = table.cellWidget(row, 2).currentData()
+                if isinstance(table.cellWidget(row, 3), QDoubleSpinBox):
+                    pump_qlim[ident] = float(table.cellWidget(row, 3).value())
             if kind == "weir":
                 kind_value = table.cellWidget(row, 6).currentData()
                 weirs[ident] = {
@@ -11653,7 +11674,7 @@ class SewerSWMMBuilderDialog(QDialog):
                     "kind": kind_value, "cd": self._coordinated_default_cd[kind_value],
                 }
         params = {
-            "include": include, "storage_roles": roles, "weirs": weirs,
+            "include": include, "storage_roles": roles, "weirs": weirs, "pump_qlim": pump_qlim,
             "chicago_min": int(self.spn_co_chicago.value()),
             "durations": self.txt_co_durations.text(),
             "duration_list": parse_durations(self.txt_co_durations.text()),
@@ -11847,8 +11868,11 @@ class SewerSWMMBuilderDialog(QDialog):
             if main is None:
                 continue
             # Duty pumps of an earlier sizing are replaced by the new station.
-            self.pump_definitions = [p for p in self.pump_definitions
-                                     if not re.fullmatch(re.escape(pump) + r"_\d+", str(p.get("pump_id")))]
+            # A pump of a storage emptied by pumps only has its curve scaled:
+            # the other pumps of that storage stay as entered.
+            if not station.get("plain"):
+                self.pump_definitions = [p for p in self.pump_definitions
+                                         if not re.fullmatch(re.escape(pump) + r"_\d+", str(p.get("pump_id")))]
             scale = float(station["scale"])
             if abs(scale - 1.0) > 1e-9:
                 shared = any(p is not main and str(p.get("curve")) == str(main.get("curve"))
@@ -11872,8 +11896,9 @@ class SewerSWMMBuilderDialog(QDialog):
                     if str(storage.get("node_id")) == str(station["wet_well"]):
                         storage["curve"] = [(float(d), round(float(a) * station["area_factor"], 3))
                                             for d, a in storage["curve"]]
-            changed.append("pump station {}: {} x {:.1f} L/s".format(
-                pump, len(station["ids"]), station["flow_per_pump"]))
+            changed.append("pump {} of storage {}: {:.1f} L/s".format(pump, station["wet_well"], station["flow_per_pump"])
+                           if station.get("plain") else "pump station {}: {} x {:.1f} L/s".format(
+                               pump, len(station["ids"]), station["flow_per_pump"]))
         if not changed:
             return changed
         self._refresh_storage_definitions_table()

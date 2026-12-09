@@ -100,6 +100,18 @@ WARNINGS_IT = (
      "Sfioro {}: attivazione a {} L/s invece di Qatt {} L/s con la pioggia Chicago."),
     (r"Orifice (.+?) at storage (.+?): (.+?) L/s above its limit (.+?) L/s\.",
      "Bocca tarata {} dell'invaso {}: {} L/s oltre il limite di {} L/s."),
+    (r"Pumps (.+?) of storage (.+?): (.+?) L/s above the limit (.+?) L/s\.",
+     "Pompe {} dell'invaso {}: {} L/s oltre il limite di {} L/s."),
+    (r"Storage (.+?): pump\(s\) (.+?) never start with the rectangular storms \(start level above the highest "
+     r"water level\): the storage is emptied by fewer pumps than Qlim assumes\.",
+     "Invaso {}: la pompa {} non si avvia mai con le piogge rettangolari (livello di avvio sopra il livello massimo "
+     "raggiunto): l'invaso è svuotato da meno pompe di quelle previste dalla Qlim."),
+    (r"Pumps of storage (.+?): (.+?) start-ups per hour \(limit (.+?)\) with the (.+?) rectangular storm\.",
+     "Pompe dell'invaso {}: {} avviamenti orari (limite {}) con la pioggia rettangolare di {}."),
+    (r"Storage (.+?): the pumps' Qlim (.+?) L/s is below the (.+?) L/s passed on by weir\(s\) (.+?): the storage "
+     r"backs water up to the weir\.",
+     "Invaso {}: la Qlim delle pompe ({} L/s) è inferiore ai {} L/s che lo sfioro {} passa a valle: l'invaso "
+     "rigurgita verso lo sfioro."),
     (r"Orifice (.+?): (.+?) L/s above its limit (.+?) L/s\.",
      "Bocca tarata {}: {} L/s oltre il limite di {} L/s."),
     (r"Pump station (.+?): (.+?) start-ups per hour \(limit (.+?)\)\.",
@@ -1369,6 +1381,8 @@ def _size_text(r, kind, v, detail=None, area=True):
             size += ", area {}".format(r.n(max(a for _d, a in curve), 0, "m²"))
         for o, d in (v.get("orifices") or {}).items():
             size += ", {} Ø {}".format(r.esc(o), r.n(d, 3, "m"))
+        if v.get("pumps"):
+            size += r.t(", pumps {}", ", pompe {}").format(r.n(v["pumps"].get("flow_lps"), 1, "L/s"))
         return size
     size = "{} × {}{}".format(v.get("duty_pumps", 1), r.n(v.get("flow_per_pump"), 1, "L/s"),
                               r.t(" + standby", " + riserva") if (detail or {}).get("standby_pumps") else "")
@@ -1563,6 +1577,18 @@ def _coordinated_storage(r, item, v, check, detail):
     for o, peak in (check.get("orifices") or {}).items():
         rows.append((r.t("Outlet orifice {}", "Bocca tarata di uscita {}").format(r.esc(o)), "Ø {} · {} (Qlim {})".format(
             r.n((v.get("orifices") or {}).get(o), 3, "m"), r.n(peak, 1, "L/s"), r.n((item.get("limits") or {}).get(o), 1))))
+    pumps = (check or {}).get("pumps") or (detail.get("pumps") if detail else None)
+    if pumps:
+        flows = pumps.get("flow_lps") or {}
+        rows.append((r.t("Emptying pumps (curve × {})", "Pompe di svuotamento (curva × {})").format(
+            r.n(pumps.get("factor"), 2)), ", ".join("{} {}".format(r.esc(p), r.n(q, 1, "L/s")) for p, q in flows.items())))
+        rows.append((r.t("Largest pumped flow · Qlim", "Portata sollevata massima · Qlim"), "{} · {}".format(
+            r.n(pumps.get("peak_lps"), 1, "L/s"),
+            r.n(pumps.get("qlim_lps"), 1, "L/s") if pumps.get("qlim_lps") else r.t("pumps as entered", "pompe come inserite"))))
+        if pumps.get("starts_per_hour") is not None:
+            rows.append((r.t("Start-ups per hour (worst storm)", "Avviamenti orari (pioggia peggiore)"), "{}{}".format(
+                pumps["starts_per_hour"], " · D " + r.dur_label(pumps["starts_duration_min"])
+                if pumps.get("starts_duration_min") else "")))
     r.kv(rows)
     rounds = detail.get("rounds") or []
     if rounds:
@@ -1588,7 +1614,7 @@ def _coordinated_storage(r, item, v, check, detail):
                                r.t("{} · max stored volume vs storm duration",
                                    "{} · volume massimo invasato per durata").format(sid), r), width_pct=92)
         if any(s.get("outlet_lps") for s in series):
-            limit = sum((item.get("limits") or {}).values()) or None
+            limit = (sum((item.get("limits") or {}).values()) + float(item.get("pump_qlim_lps") or 0.0)) or None
             r.image(_storage_chart([(s["duration_min"], s.get("outlet_lps")) for s in series],
                                    r.t("Outlet max discharge [L/s]", "Portata uscente massima [L/s]"),
                                    limit, "Qlim" if limit else "", check.get("critical_duration_min"),
@@ -1612,7 +1638,7 @@ def _coordinated_storage(r, item, v, check, detail):
                 width_pct=92)
         links = ts.get("links") or {}
         outflow = [sum(x) for x in zip(*links.values())] if links else []
-        limit = sum((item.get("limits") or {}).values())
+        limit = sum((item.get("limits") or {}).values()) + float(item.get("pump_qlim_lps") or 0.0)
         r.image(_time_chart(r, ts, [(r.t("Inflow to the storage", "Portata in arrivo all'invaso"), GREY,
                                      node["inflow_lps"], False),
                                     (r.t("Outflow ({})", "Portata uscente ({})").format(", ".join(links)), BLUE,

@@ -16,7 +16,7 @@ def _run(inp, rpt, out):
     solver.swmm_run(inp, rpt, out)
 
 
-def network(pump=False, pump_lps=15.0):
+def network(pump=False, pump_lps=15.0, emptying_pumps=None):
     """N1-N2 (weir W1 to outfall OW) - N3 - N4 storage, orifice OR1 (Qlim 30 L/s) - N5.
 
     With ``pump`` the conduit N3-N4 is a pump station: wet well N3 (6 m²)
@@ -43,7 +43,19 @@ def network(pump=False, pump_lps=15.0):
         pumps = [dict(pump_id="P1", from_node="N3", to_node="N4", curve="PC1", curve_type="PUMP4",
                       curve_points=[(0.0, 0.0), (0.5, pump_lps), (5.0, pump_lps)], startup=1.0, shutoff=0.3,
                       status="ON", replace_link="C3", rules=[])]
+    if emptying_pumps:
+        # Storage N4 emptied by two pumps in cascade instead of the orifice
+        # (the second one to its own outfall OP: an outfall takes one inlet).
+        orifices = []
+        nodes["OP"] = dict(nodes["N5"], node_id="OP", x=nodes["N5"]["x"] + 20)
+        pumps = [dict(pump_id=pid, from_node="N4", to_node=to, curve="PC_" + pid, curve_type="PUMP4",
+                      curve_points=[(0.0, 0.0), (0.3, q), (5.0, q)], startup=start, shutoff=stop, status="ON",
+                      replace_link="C4" if i == 0 else "", rules=[])
+                 for i, (pid, to, q, start, stop) in enumerate(zip(("PS1", "PS2"), ("N5", "OP"), emptying_pumps,
+                                                                  (0.4, 0.8), (0.15, 0.4)))]
     outfalls = [{"node_id": "OW", "stage": None, "gated": "NO"}]
+    if emptying_pumps:
+        outfalls.append({"node_id": "OP", "stage": None, "gated": "NO"})
     return nodes, conduits, subs, basin, "N5", storages, orifices, pumps, [weir], outfalls
 
 
@@ -234,3 +246,80 @@ def test_conduits_alone_and_left_out(tmp_path):
     # Only the conduits ticked: one item, as with include from the plugin.
     only = co.Coordinator(doc, str(tmp_path / "b"), chicago, rect, {}, _run, include={co.CONDUITS_KEY})
     assert [s["key"] for s in only.structures] == [co.CONDUITS_KEY]
+
+
+def test_storage_emptied_by_pumps_roles():
+    doc, _chicago, _rect = storms(network(emptying_pumps=(10.0, 10.0)), durations=(60,))
+    # By default a storage with pumps leaving it is a pump wet well.
+    assert [s["key"] for s in co.find_structures(doc)] == ["weir:W1", "pump:PS1", "pump:PS2"]
+    item = next(s for s in co.find_structures(doc, {"N4": "pumped_storage"}) if s["kind"] == "storage")
+    assert item["pumps"] == ["PS1", "PS2"] and item["outlets"] == []
+    keys = [s["key"] for s in co.find_structures(doc, {"N4": "pumped_storage"})]
+    assert keys == ["weir:W1", "storage:N4"]
+    # As a plain detention storage the pumps are a fixed outlet, not listed.
+    assert next(s for s in co.find_structures(doc, {"N4": "storage"}) if s["kind"] == "storage")["pumps"] == []
+
+
+def test_storage_emptied_by_pumps_is_sized_with_pumps_to_qlim(tmp_path):
+    """Two pumps of 10 L/s in cascade empty storage N4; Qlim 40 L/s: the
+    curves are scaled together so that both running deliver 40 L/s, the
+    second pump and the start/stop levels stay as entered, and the volume is
+    sized with the rectangular storms on those pumps."""
+    doc, chicago, rect = storms(network(emptying_pumps=(10.0, 10.0)), durations=(60, 240, 720))
+    params = {"storage_roles": {"N4": "pumped_storage"}, "pump_qlim": {"N4": 40.0}, "max_passes": 4}
+    settings = optimizer.OptimizerSettings(max_starts_per_hour=10)
+    coordinator = co.Coordinator(doc, str(tmp_path / "work"), chicago, rect, params, _run, settings=settings,
+                                 include={"storage:N4"})
+    result = coordinator.run()
+    assert result["converged"], result["warnings"]
+    check = result["checks"]["storage:N4"]
+    pumps = check["pumps"]
+    assert pumps["factor"] == pytest.approx(2.0)
+    assert sum(pumps["flow_lps"].values()) == pytest.approx(40.0)
+    # Both pumps run with the critical storm: the pumped flow reaches Qlim.
+    assert pumps["peak_lps"] == pytest.approx(40.0, rel=0.03)
+    assert pumps["starts_per_hour"] >= 1 and len(pumps["durations"]) == 3
+    assert check["flooding_m3"] < 0.01
+    detail = result["details"]["storage:N4"]
+    assert detail["converged"] and detail["pumps"]["qlim_lps"] == 40.0
+    # Only the curves change: both pumps, same levels, written back plainly.
+    for pid, (start, stop) in (("PS1", (0.4, 0.15)), ("PS2", (0.8, 0.4))):
+        station = result["pump_stations"][pid]
+        assert station["plain"] and station["ids"] == [pid]
+        assert station["levels"][0] == [pytest.approx(start), pytest.approx(stop)]
+        assert station["flow_per_pump"] == pytest.approx(10.0 * pumps["factor"], rel=1e-3)
+    final = co.compose(doc, coordinator.state, rect[0], settings)
+    assert {t[0] for _i, t, _c in final.rows("PUMPS")} == {"PS1", "PS2"}
+    headers, rows = co.summary_rows(result)
+    assert "pumped" in rows[0][2] and "pumps" in rows[0][3]
+    from SWMM_Sewer_Builder import sizing_report as sr
+
+    record = co._jsonable(dict({k: v for k, v in result.items() if k != "files"}, name="test", params=params))
+    html = sr.build_coordinated(record, str(tmp_path), "it").html(700)
+    assert "Pompe di svuotamento" in html and "Portata sollevata massima" in html
+    assert not [w for w in result["warnings"] if "never start" in w]
+    # A second pump that starts above the highest level reached is reported.
+    model = network(emptying_pumps=(10.0, 10.0))
+    model[7][1].update(startup=1.6, shutoff=1.0)
+    doc, chicago, rect = storms(model, durations=(60, 240, 720))
+    late = co.Coordinator(doc, str(tmp_path / "late"), chicago, rect, params, _run, settings=settings,
+                          include={"storage:N4"}).run()
+    assert late["checks"]["storage:N4"]["pumps"]["idle"] == ["PS2"]
+    assert any("PS2 never start" in w for w in late["warnings"])
+
+
+def test_pumps_qlim_below_the_weir_flow_is_reported(tmp_path):
+    doc, chicago, rect = storms(network(emptying_pumps=(10.0, 10.0)), durations=(60,))
+    params = {"storage_roles": {"N4": "pumped_storage"}, "pump_qlim": {"N4": 40.0}}
+    lines = []
+    coordinator = co.Coordinator(doc, str(tmp_path / "work"), chicago, rect, params, _run, log=lines.append)
+    item = next(s for s in coordinator.structures if s["kind"] == "storage")
+    assert item["pump_qlim_lps"] == 40.0 and coordinator.state["plain_pumps"] == ["PS1", "PS2"]
+    coordinator.details["weir:W1"] = {"design": {"q_down_design_lps": 75.0}}
+    assert coordinator.pump_limit_check(item, 1) == 75.0
+    assert "below the 75.0 L/s passed on by weir(s) W1" in lines[-1]
+    from SWMM_Sewer_Builder import sizing_report as sr
+
+    text = ("Storage N4: the pumps' Qlim 40 L/s is below the 75.0 L/s passed on by weir(s) W1: "
+            "the storage backs water up to the weir.")
+    assert any(__import__("re").fullmatch(p, text) for p, _t in sr.WARNINGS_IT)

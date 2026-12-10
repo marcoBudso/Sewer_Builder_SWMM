@@ -386,13 +386,16 @@ class Coordinator:
     """
 
     def __init__(self, base_inp, workdir, chicago, rectangular, params, run_solver,
-                 settings=None, progress=None, log=None, include=None):
+                 settings=None, progress=None, log=None, include=None, run_many=None):
         self.base = InpDocument.read(base_inp) if isinstance(base_inp, str) else base_inp
         self.workdir = str(workdir)
         self.chicago = chicago
         self.rectangular = sorted(rectangular or [], key=lambda s: s.duration_min)
         self.params = dict(params or {})
         self.run_solver = run_solver
+        # run_many([(inp, rpt, out), ...]) runs independent simulations at
+        # once (parallel_runs.SwmmPool); without it they run one by one.
+        self.run_many = run_many
         self.settings = settings or OptimizerSettings()
         self.progress = progress or (lambda text: None)
         self.log = log or (lambda text: None)
@@ -446,6 +449,23 @@ class Coordinator:
         self.run_solver(inp, rpt, out)
         self.simulations += 1
         return inp, rpt, out
+
+    def simulate_many(self, items, name="modello_swmm"):
+        """Write and run independent models [(doc, folder)] together (in
+        parallel with ``run_many``); return their (inp, rpt, out) in order."""
+        paths = []
+        for doc, folder in items:
+            os.makedirs(folder, exist_ok=True)
+            inp = os.path.join(folder, name + ".inp")
+            doc.write(inp)
+            paths.append((inp, inp[:-4] + ".rpt", inp[:-4] + ".out"))
+        if self.run_many is not None and len(paths) > 1:
+            self.run_many(paths)
+        else:
+            for inp, rpt, out in paths:
+                self.run_solver(inp, rpt, out)
+        self.simulations += len(paths)
+        return paths
 
     def _folder(self, *parts):
         return os.path.join(self.workdir, *[str(p) for p in parts])
@@ -647,10 +667,11 @@ class Coordinator:
         from .flow_direction import peak_forward_flows
 
         runs = []
-        for storm in self.rectangular:
-            self.progress("{} · {}".format(label, storm.label))
-            inp, rpt, out = self.simulate(compose(self.base, self.state, storm, self.settings),
-                                          os.path.join(folder, "D{}".format(storm.duration_min)))
+        self.progress("{} · {} rectangular storms".format(label, len(self.rectangular)))
+        paths = self.simulate_many([(compose(self.base, self.state, storm, self.settings),
+                                     os.path.join(folder, "D{}".format(storm.duration_min)))
+                                    for storm in self.rectangular])
+        for storm, (inp, rpt, out) in zip(self.rectangular, paths):
             runs.append({"duration_min": storm.duration_min, "inp": inp, "rpt": rpt, "out": out,
                          "peaks": peak_forward_flows(out), "storages": sv.storage_maxima(inp, out)})
         return runs
@@ -1033,9 +1054,17 @@ class Coordinator:
 
         final = self._folder("final")
         shutil.rmtree(final, ignore_errors=True)
-        self.progress("Final verification · {}".format(self.chicago.label))
+        storages = [s for s in self.structures if s["kind"] == "storage"]
+        rectangular = self.rectangular if storages else []
+        self.progress("Final verification · {}{}".format(
+            self.chicago.label, " + {} rectangular storms".format(len(rectangular)) if rectangular else ""))
         chicago_doc = compose(self.base, self.state, self.chicago, self.settings)
-        inp, rpt, out = self.simulate(chicago_doc, os.path.join(final, "chicago"))
+        # The Chicago storm and the rectangular storms are independent runs.
+        paths = self.simulate_many(
+            [(chicago_doc, os.path.join(final, "chicago"))]
+            + [(compose(self.base, self.state, storm, self.settings),
+                os.path.join(final, "D{}".format(storm.duration_min))) for storm in rectangular])
+        inp, rpt, out = paths[0]
         metrics = hydraulic_metrics(rpt, self.settings, {t[0] for _i, t, _c in self.base.rows("CONDUITS")})
         peaks = peak_forward_flows(out)
         checks, warnings = {}, []
@@ -1100,13 +1129,9 @@ class Coordinator:
             warnings.append("Chicago storm: flooding {:.1f} m³ at {}.".format(
                 metrics["flood_m3"], ", ".join(metrics["flooded_nodes"])))
         files = {"chicago": {"inp": inp, "rpt": rpt, "out": out}, "rectangular": []}
-        storages = [s for s in self.structures if s["kind"] == "storage"]
         rect_runs = []
         if storages:
-            for storm in self.rectangular:
-                self.progress("Final verification · {}".format(storm.label))
-                r_inp, r_rpt, r_out = self.simulate(compose(self.base, self.state, storm, self.settings),
-                                                    os.path.join(final, "D{}".format(storm.duration_min)))
+            for storm, (r_inp, r_rpt, r_out) in zip(rectangular, paths[1:]):
                 maxima = sv.storage_maxima(r_inp, r_out)
                 rect_peaks = peak_forward_flows(r_out)
                 rect_runs.append({"duration_min": storm.duration_min, "depth_mm": storm.depth_mm,

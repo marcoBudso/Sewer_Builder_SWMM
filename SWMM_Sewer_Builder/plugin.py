@@ -10303,6 +10303,7 @@ class SewerSWMMBuilderDialog(QDialog):
             progress.setWindowTitle("SWMM network optimization")
             progress.setWindowModality(Qt.WindowModal)
             progress.setMinimumDuration(0)
+            self._start_swmm_pool(progress, "Optimization cancelled by the user.")
 
             def update_progress(run, action, metrics):
                 progress.setLabelText(
@@ -10435,6 +10436,8 @@ class SewerSWMMBuilderDialog(QDialog):
             self.log_msg("Optimization error: {}".format(error))
             self._show_run_error()
             QMessageBox.critical(self, "SWMM optimization error", str(error))
+        finally:
+            self._stop_swmm_pool()
 
     def _write_optimization_manifest(self, output_dir, mode, inp_path, rpt_path, result, settings, initial,
                                      final_rpt, conduit_ids):
@@ -10796,6 +10799,7 @@ class SewerSWMMBuilderDialog(QDialog):
         progress.setWindowTitle("Storage verification")
         progress.setWindowModality(Qt.WindowModal)
         progress.setMinimumDuration(0)
+        self._start_swmm_pool(progress, "Storage verification cancelled by the user.")
 
         def step(text):
             progress.setLabelText(text)
@@ -10807,12 +10811,15 @@ class SewerSWMMBuilderDialog(QDialog):
 
         def run_round(round_no):
             runs = []
+            jobs = []
             diameters = ", ".join(f"{o['link_id']} Ø {float(o['height']):.3f} m"
                                   for o in orifices if str(o["link_id"]) in limits)
+            # Every duration is written first, then they all run together
+            # (in parallel when the SWMM workers are running).
+            step("Round {}{}\n{} storms: {} h".format(
+                round_no, f" · {diameters}" if diameters else "", len(durations),
+                ", ".join(hours(d) for d in durations)))
             for index, duration in enumerate(durations):
-                step("Round {}{}\nStorm {}/{}: {}".format(
-                    round_no, f" · {diameters}" if diameters else "", index + 1, len(durations),
-                    hours_label(duration)))
                 folder = sizing_root / f"{round_prefix[0]}round_{round_no}" / f"D{hours(duration)}h"
                 folder.mkdir(parents=True, exist_ok=True)
                 inp_file = str(folder / "modello_swmm.inp")
@@ -10826,7 +10833,9 @@ class SewerSWMMBuilderDialog(QDialog):
                 with open(inp_file, "w", encoding="utf-8") as handle:
                     handle.write(inp_text)
                 rpt_file, out_file = inp_file[:-4] + ".rpt", inp_file[:-4] + ".out"
-                self.run_swmm_qgis_python(inp_file, rpt_file, out_file)
+                jobs.append((inp_file, rpt_file, out_file))
+            self._run_swmm_batch(jobs)
+            for duration, (inp_file, rpt_file, out_file) in zip(durations, jobs):
                 peaks = peak_forward_flows(out_file)
                 runs.append({"duration_min": duration, "inp": inp_file, "rpt": rpt_file, "out": out_file,
                              "peaks": peaks})
@@ -11018,6 +11027,7 @@ class SewerSWMMBuilderDialog(QDialog):
                 })
         finally:
             progress.close()
+            self._stop_swmm_pool()
             shutil.rmtree(sizing_root, ignore_errors=True)
 
         runs = archived
@@ -11268,6 +11278,7 @@ class SewerSWMMBuilderDialog(QDialog):
         progress.setWindowTitle("Overflow weir sizing")
         progress.setWindowModality(Qt.WindowModal)
         progress.setMinimumDuration(0)
+        self._start_swmm_pool(progress, "Weir sizing cancelled by the user.")
 
         def step(text):
             progress.setLabelText(text)
@@ -11392,6 +11403,7 @@ class SewerSWMMBuilderDialog(QDialog):
                     self.log_msg("WARNING: " + warning)
         finally:
             progress.close()
+            self._stop_swmm_pool()
             shutil.rmtree(work, ignore_errors=True)
 
         record = {
@@ -11712,8 +11724,71 @@ class SewerSWMMBuilderDialog(QDialog):
         self.coordinated_dialog.close()
         self.generate_model(run_simulation=True, coordinated=params)
 
+    def _start_swmm_pool(self, progress, cancel_message):
+        """Start the SWMM worker processes (parallel_runs.py) for one sizing:
+        every simulation then runs outside QGIS, which keeps redrawing, and
+        Cancel stops it at once; independent storms run in parallel.  Without
+        a usable interpreter the simulations run inside QGIS as before."""
+        from .parallel_runs import SwmmError, SwmmPool, default_workers
+
+        self._stop_swmm_pool()
+        if default_workers() <= 0:
+            return None
+
+        def tick():
+            QApplication.processEvents()
+            if progress.wasCanceled():
+                raise InterruptedError(cancel_message)
+
+        try:
+            pool = SwmmPool(poll=tick, log=self.log_msg)
+        except SwmmError as error:
+            self.log_msg("SWMM runs inside QGIS (no parallel workers: {}).".format(error))
+            return None
+        self.log_msg("SWMM runs in {} parallel worker process(es) ({}); QGIS stays responsive.".format(
+            pool.size, pool.python))
+        self._swmm_pool = pool
+        return pool
+
+    def _stop_swmm_pool(self):
+        pool = getattr(self, "_swmm_pool", None)
+        self._swmm_pool = None
+        if pool is not None:
+            pool.close(kill=True)
+
+    def _pool_run(self, pool, inp_file, rpt_file, out_file):
+        from .parallel_runs import SwmmError
+
+        try:
+            pool.run(inp_file, rpt_file, out_file)
+        except SwmmError as error:
+            raise Exception("The SWMM simulation of {} returned an error: {}".format(inp_file, error))
+
+    def _run_swmm_batch(self, jobs, quiet=False):
+        """Run independent simulations [(inp, rpt, out)]: in parallel when
+        the workers are running, else one by one inside QGIS."""
+        from .parallel_runs import SwmmError
+
+        pool = getattr(self, "_swmm_pool", None)
+        if pool is None:
+            for inp_file, rpt_file, out_file in jobs:
+                (self._quiet_swmm if quiet else self.run_swmm_qgis_python)(inp_file, rpt_file, out_file)
+            return
+        if not quiet:
+            self.log_msg("Running {} SWMM simulations in parallel:".format(len(jobs)))
+            for inp_file, _rpt_file, _out_file in jobs:
+                self.log_msg(f"INP: {inp_file}")
+        try:
+            pool.run_many(jobs)
+        except SwmmError as error:
+            raise Exception("The SWMM simulation returned an error. Check the log and the .rpt file. "
+                            "Original error: {}".format(error))
+
     def _quiet_swmm(self, inp_file, rpt_file, out_file):
         """Run SWMM without the log lines of run_swmm_qgis_python (hundreds of runs)."""
+        pool = getattr(self, "_swmm_pool", None)
+        if pool is not None:
+            return self._pool_run(pool, inp_file, rpt_file, out_file)
         try:
             from swmm.toolkit import solver
         except Exception as error:
@@ -11759,6 +11834,7 @@ class SewerSWMMBuilderDialog(QDialog):
         progress.setWindowTitle("Coordinated sizing")
         progress.setWindowModality(Qt.WindowModal)
         progress.setMinimumDuration(0)
+        pool = self._start_swmm_pool(progress, "Coordinated sizing cancelled by the user.")
 
         def step(text):
             progress.setLabelText(text)
@@ -11770,7 +11846,8 @@ class SewerSWMMBuilderDialog(QDialog):
         try:
             coordinator = co.Coordinator(
                 InpDocument(chicago_text), str(work), chicago, rectangular, params, self._quiet_swmm,
-                settings=optimizer_settings, progress=step, log=self.log_msg, include=include)
+                settings=optimizer_settings, progress=step, log=self.log_msg, include=include,
+                run_many=(lambda jobs: self._run_swmm_batch(jobs, quiet=True)) if pool is not None else None)
             result = coordinator.run()
             step("Writing the sized structures into the model...")
             conduit_layer = None
@@ -11812,6 +11889,7 @@ class SewerSWMMBuilderDialog(QDialog):
                                  "inp": Path(paths["inp"]).name, "out": Path(paths["out"]).name})
         finally:
             progress.close()
+            self._stop_swmm_pool()
             shutil.rmtree(work, ignore_errors=True)
         record = {k: v for k, v in result.items() if k != "files"}
         if conduit_layer:
@@ -13815,6 +13893,12 @@ class SewerSWMMBuilderDialog(QDialog):
         self.log_msg(f"INP: {inp_file}")
         self.log_msg(f"RPT: {rpt_file}")
         self.log_msg(f"OUT: {out_file}")
+
+        pool = getattr(self, "_swmm_pool", None)
+        if pool is not None:
+            self._pool_run(pool, inp_file, rpt_file, out_file)
+            self.log_msg('SWMM simulation completed in a worker process.')
+            return
 
         try:
             from swmm.toolkit import solver

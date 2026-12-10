@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Faster sizing, QGIS no longer frozen while SWMM runs: during the optimizer,
+  weir sizing, storage verification and coordinated sizing every simulation
+  runs in separate SWMM worker processes (swmm_worker.py, started with the
+  Python of QGIS). The rectangular storms of a storage and the final
+  verification runs are simulated in parallel, one per processor (at most 8),
+  longest first. QGIS keeps redrawing and Cancel stops the running
+  simulations at once. The results are the same files as before. When no
+  Python interpreter with swmm-toolkit can be started the simulations run
+  inside QGIS as before. Environment variables: SWMM_SEWER_BUILDER_WORKERS
+  (number of workers, 0 = old in-process run) and SWMM_SEWER_BUILDER_PYTHON
+  (interpreter to use).
+- Peak forward flows are read from the SWMM output in one block (numpy)
+  instead of one value per file seek, about 6 times faster, with the same
+  values (checked against the swmm-toolkit API).
+
 - Coordinated sizing: new role "Storage emptied by pumps" for a storage with
   pumps leaving it. The storage is sized like a detention storage with the
   rectangular storms; its pumps are its outlet and their curves are scaled

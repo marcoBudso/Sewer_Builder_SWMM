@@ -155,6 +155,14 @@ def test_weir_and_storage_are_sized_consistently(tmp_path):
     assert storage["max_level"] <= crest + 0.02
     assert storage["orifices"]["OR1"] <= 30.0 * (1 + sv.ORIFICE_TOLERANCE)
     assert storage["flooding_m3"] < 0.01
+    # The final runs go on 60 h after the rain to check the emptying (48 h limit by default).  This
+    # storage is wide and shallow (below the weir crest) with a small orifice: it is still not empty.
+    emptying = storage["emptying"]
+    assert emptying["limit_h"] == 48.0 and emptying["after_rain_h"] == pytest.approx(60.0, abs=0.05)
+    assert all("emptied" in d for d in storage["durations"])
+    assert not emptying["emptied"]
+    assert "Storage N4: not empty 60.0 h after the end of the rain (D {}), emptying limit 48 h.".format(
+        sv.hours_label(emptying["duration_min"])) in result["warnings"]
     detail = result["details"]["storage:N4"]
     assert detail["limited_by_weir"] == "W1" and detail["converged"]
     # The useful volume below the crest holds the critical storm.
@@ -323,3 +331,25 @@ def test_pumps_qlim_below_the_weir_flow_is_reported(tmp_path):
     text = ("Storage N4: the pumps' Qlim 40 L/s is below the 75.0 L/s passed on by weir(s) W1: "
             "the storage backs water up to the weir.")
     assert any(__import__("re").fullmatch(p, text) for p, _t in sr.WARNINGS_IT)
+
+
+def test_storage_that_needs_no_volume_becomes_a_manhole(tmp_path):
+    """Qlim above what reaches storage N4: no volume is needed.  The storage
+    is not shrunk to a near-zero area (SWMM then oscillates) but kept as a
+    manhole of 1 m², with a warning, translated in the Italian report."""
+    model = network()
+    model[6][0]["qmax_lps"] = 400.0
+    doc, chicago, rect = storms(model, durations=(60, 240))
+    params = {"max_passes": 3}
+    result = co.Coordinator(doc, str(tmp_path / "work"), chicago, rect, params, _run,
+                            include={"storage:N4"}).run()
+    detail = result["details"]["storage:N4"]
+    assert detail["converged"] and detail["not_needed"]
+    assert detail["curve"] == [[0.0, sv.MIN_STORAGE_AREA_M2], [2.7, sv.MIN_STORAGE_AREA_M2]]
+    assert any("no storage volume is needed" in w for w in result["warnings"])
+    assert not any("not converged" in w for w in result["warnings"])
+    from SWMM_Sewer_Builder import sizing_report as sr
+
+    record = co._jsonable(dict({k: v for k, v in result.items() if k != "files"}, name="test", params=params))
+    html = sr.build_coordinated(record, str(tmp_path), "it").html(700)
+    assert "non serve volume di invaso" in html

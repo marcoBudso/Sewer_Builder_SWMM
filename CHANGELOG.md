@@ -17,6 +17,49 @@
   instead of one value per file seek, about 6 times faster, with the same
   values (checked against the swmm-toolkit API).
 
+- Two-segment IDF (LSPP) curve: tab 3 can take separate a, n for storms
+  shorter than 1 h (a, n above apply from 1 h on). Every design storm uses it:
+  rectangular storms take the depth of their own segment, the Chicago
+  hyetograph is built from the whole curve (its central part follows the
+  short-duration segment). A warning shows when the two segments are more
+  than 5 % apart at 1 h. Scenarios, archived settings and reports keep both
+  segments; older scenarios open with one segment.
+- Storage emptying time: the storage verification and the coordinated sizing
+  check that every storage is empty (back within 5 % of the stored volume)
+  within a maximum time from the end of the rain, 48 h by default (0 = no
+  check). The runs go on after the rain for that time plus a margin (60 h for
+  48 h); the coordinated sizing extends only its final rectangular runs. The
+  slowest duration, a volume left below the outlets that never drains, and
+  warnings are shown in the verification window, the coordinated summary,
+  the CSV and the PDF reports (English and Italian).
+- Conduit velocity check: minimum self-cleaning velocity (default 0.5 m/s)
+  and maximum velocity (default 4 m/s), on the maximum velocity SWMM computes
+  in every conduit. The limits are shared by the profile editor (which used a
+  fixed 0.5-5 m/s range), every SWMM run, the conduit/pump optimizer and the
+  coordinated sizing, and are remembered between sessions (0 = not checked).
+  Conduits outside the limits are listed as warnings in the log, at the end
+  of a simulation, in the optimizer and coordinated summary windows and in
+  the PDF reports (new "Conduit velocities" section with chart and table, EN
+  and IT); the results layer gets a v_check field (ok / low / high) and
+  coordinated_diameters.csv the maximum velocity of each conduit. The check
+  only warns: the diameter sizing (filling, flooding) is unchanged, since the
+  velocity depends mostly on the slope.
+- Results in QGIS: every layer loaded for a simulation (maximum conduit and
+  node results, additional link flows, temporal map layers, subcatchments and
+  added elements of the run) goes into a layer-tree group named like the
+  simulation, so the whole run can be shown or hidden at once. Loading the
+  same simulation again reuses its group and replaces its layers; two runs
+  with the same name get the date and time in the group name.
+- Storage sizing (single tool and coordinated): a storage that needs no
+  volume (the outlet orifice alone keeps Qlim) is no longer shrunk to a
+  near-zero area (e.g. 0.002 m²) but kept as a manhole of 1 m²
+  (`MIN_STORAGE_AREA_M2`), with the warning "no storage volume is needed"
+  (translated in the Italian report). No area below 1 m² is ever written.
+- Unstable SWMM runs: besides a routing continuity error above 5 %, a run is
+  now repeated when a conduit has a flow instability index of 15 % or more
+  (a flat pipe backed up into a small storage sloshes while the global
+  balance is fine). Such a run is repeated with a 5 s step and
+  `INERTIAL_DAMPING FULL`: a shorter step alone makes the oscillation worse.
 - Coordinated sizing: new role "Storage emptied by pumps" for a storage with
   pumps leaving it. The storage is sized like a detention storage with the
   rectangular storms; its pumps are its outlet and their curves are scaled

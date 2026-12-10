@@ -58,7 +58,7 @@ class Value:
 
 
 BORROWED = [
-    "_format_swmm_time", "_storm_type", "_storm_duration_min", "_rain_timeseries", "_rain_gage_interval_min", "_rain_blocks_to_series",
+    "_format_swmm_time", "_idf", "_storm_type", "_storm_duration_min", "_rain_timeseries", "_rain_gage_interval_min", "_rain_blocks_to_series",
     "build_inp", "parse_swmm_rpt_results", "attr", "attr_float", "read_conduits",
     "first_polyline", "nearest_node_id", "CONDUIT_SNAP_TOLERANCE_M", "_refresh_weir_table",
     "_add_weir_definition",

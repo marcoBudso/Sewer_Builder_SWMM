@@ -505,6 +505,58 @@ def test_unstable_run_is_repeated_with_a_short_routing_step(tmp_path):
     assert optimizer.run_stable(runner, str(inp), str(rpt), str(out)) is None and steps == ["00:00:05"]
 
 
+INSTABILITY_RPT = """  Flow Routing Continuity
+  Continuity Error (%) .....   {error:.3f}
+
+  ********************************
+  Highest Flow Instability Indexes
+  ********************************
+{links}
+
+  *********************************
+  Most Frequent Nonconverging Nodes
+  *********************************
+"""
+
+
+def test_sloshing_run_is_repeated_with_full_inertial_damping(tmp_path):
+    """Good global continuity but a conduit whose flow keeps turning (a flat
+    pipe backed up into a near-empty storage): repeated once with a 5 s step
+    and INERTIAL_DAMPING FULL.  Pumps cycling are not instability."""
+    inp, rpt, out = tmp_path / "m.inp", tmp_path / "m.rpt", tmp_path / "m.out"
+    inp.write_text("[OPTIONS]\nFLOW_ROUTING           DYNWAVE\nROUTING_STEP           00:00:30\n"
+                   "INERTIAL_DAMPING       PARTIAL\n\n[CONDUITS]\nC_11 13 14 73 0.013 0 0 0 0\n\n"
+                   "[PUMPS]\nP1 14 5 PC ON 0 0\n")
+    runs = []
+
+    def runner(i, r, o):
+        text = open(i).read()
+        damping = re.search(r"INERTIAL_DAMPING\s+(\S+)", text).group(1)
+        runs.append((re.search(r"ROUTING_STEP\s+(\S+)", text).group(1), damping))
+        links = "  Link C_11 (27)\n  Link P1 (40)" if damping == "PARTIAL" else "  Link C_11 (4)"
+        open(r, "w").write(INSTABILITY_RPT.format(error=-0.07, links=links))
+
+    assert optimizer.flow_instability(str(inp)) == {}
+    runner(str(inp), str(rpt), str(out))
+    assert optimizer.flow_instability(str(rpt)) == {"C_11": 27.0, "P1": 40.0}
+    assert optimizer.flow_instability(str(rpt), {"c_11"}) == {"C_11": 27.0}
+    runs.clear()
+    logs = []
+    assert optimizer.run_stable(runner, str(inp), str(rpt), str(out), log=logs.append) == 5
+    assert runs == [("00:00:30", "PARTIAL"), ("00:00:05", "FULL")]
+    assert "C_11 27 %" in logs[0] and "P1" not in logs[0] and "full inertial damping" in logs[0]
+    # A pump cycling alone is not a reason to repeat the run.
+    inp.write_text(inp.read_text().replace("FULL", "PARTIAL").replace("00:00:05", "00:00:30"))
+    runs.clear()
+
+    def pump_only(i, r, o):
+        runs.append(1)
+        open(r, "w").write(INSTABILITY_RPT.format(error=0.1, links="  Link P1 (40)\n  Link C_11 (3)"))
+
+    assert optimizer.run_stable(pump_only, str(inp), str(rpt), str(out)) is None and runs == [1]
+    assert optimizer.flow_instability(str(rpt)) == {"P1": 40.0, "C_11": 3.0}
+
+
 def test_pipe_backed_up_by_the_wet_well_makes_the_pump_critical(tmp_path):
     """A pipe into the wet well above the filling limit is the pump's job,
     not a reason to enlarge the pipe into storage."""

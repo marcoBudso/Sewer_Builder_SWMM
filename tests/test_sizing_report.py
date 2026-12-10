@@ -127,3 +127,39 @@ def test_pump_wet_well_is_verified_not_sized(tmp_path):
     text = sr.build_storage(record, "x", "it").html(700)
     assert "Pozzo di sollevamento {}".format(name) in text and "solo verificato" in text
     assert "<td>Volume richiesto</td>" not in text
+
+
+def test_two_segment_idf_and_emptying_in_the_storage_report(tmp_path):
+    import json
+
+    from SWMM_Sewer_Builder.idf import Idf
+
+    record = json.loads((DATA / "verification.json").read_text())
+    record["idf"] = Idf(45.0, 0.35, 42.0, 0.55, True).as_dict()
+    record["emptying_limit_h"] = 48.0
+    storage = next(iter(record["runs"][0]["storages"]))
+    for run in record["runs"]:
+        run["storages"][storage].update(emptied=True, emptying_h=run["duration_min"] / 30.0, residual_m3=0.0,
+                                        after_rain_h=60.0)
+    record["runs"][-1]["storages"][storage].update(emptied=False, emptying_h=None)
+    record["emptying"] = {storage: {"duration_min": record["runs"][-1]["duration_min"], "emptying_h": None,
+                                    "emptied": False, "residual_m3": 0.0, "after_rain_h": 60.0}}
+    italian = sr.build_storage(record, "x", "it").html(700)
+    assert "per D &lt; 1 h" in italian and "D<sup>0,550</sup>" in italian
+    assert "Tempo di svuotamento" in italian and "non vuoto 60 h dopo la fine della pioggia" in italian
+    assert "Svuot. [h]" in italian and "&gt; 60" in italian
+    english = sr.build_storage(record, "x", "en").html(700)
+    assert "Emptying time" in english and "for D &lt; 1 h" in english
+    # Records written before the two-segment curve still read a and n.
+    del record["idf"]
+    assert "h = 45.00·D<sup>0.350</sup>" in sr.build_storage(record, "x", "en").html(700)
+
+
+def test_emptying_warnings_are_translated():
+    report = sr.Report("it")
+    assert report.warning("Storage N4: emptying time 52.5 h after the end of the rain (D 2 h), above the limit "
+                          "of 48 h.").startswith("Invaso N4: tempo di svuotamento 52,5 h dopo la fine della pioggia")
+    assert report.warning("Storage N4: not empty 60.0 h after the end of the rain (D 6 h), emptying limit 48 h."
+                          ).startswith("Invaso N4: non ancora vuoto 60,0 h")
+    assert "non si svuotano mai" in report.warning(
+        "Storage N4: 75.0 m³ stay in the storage below its outlets and never drain.")

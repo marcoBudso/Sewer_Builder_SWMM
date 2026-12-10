@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Conduit velocity check: minimum self-cleaning velocity (default 0.5 m/s)
+  and maximum velocity (default 4 m/s), on the maximum velocity SWMM computes
+  in every conduit. The limits are shared by the profile editor (which used a
+  fixed 0.5-5 m/s range), every SWMM run, the conduit/pump optimizer and the
+  coordinated sizing, and are remembered between sessions (0 = not checked).
+  Conduits outside the limits are listed as warnings in the log, at the end
+  of a simulation, in the optimizer and coordinated summary windows and in
+  the PDF reports (new "Conduit velocities" section with chart and table, EN
+  and IT); the results layer gets a v_check field (ok / low / high) and
+  coordinated_diameters.csv the maximum velocity of each conduit. The check
+  only warns: the diameter sizing (filling, flooding) is unchanged, since the
+  velocity depends mostly on the slope.
 - Results in QGIS: every layer loaded for a simulation (maximum conduit and
   node results, additional link flows, temporal map layers, subcatchments and
   added elements of the run) goes into a layer-tree group named like the

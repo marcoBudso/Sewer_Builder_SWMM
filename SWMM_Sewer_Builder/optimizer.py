@@ -43,6 +43,7 @@ import shutil
 from dataclasses import dataclass, field
 
 from . import pump_station as stations
+from . import velocity_checks
 
 
 _NUMBER = re.compile(r"^[+-]?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?$")
@@ -54,6 +55,11 @@ class OptimizerSettings:
     max_flood_m3: float = 0.0
     diameters_m: tuple = (0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 2.5)
     max_continuity_error_pct: float = 5.0
+    # Conduit velocity limits [m/s] (0 = not checked). They are reported
+    # (velocity_checks.py), not used to choose the diameters: the velocity
+    # depends mostly on the slope.
+    min_velocity_ms: float = 0.5
+    max_velocity_ms: float = 4.0
     max_simulations: int = 150
     # Phase 1 stops after this many consecutive steps without improvement.
     max_grow_stall: int = 3
@@ -475,6 +481,9 @@ def hydraulic_metrics(report_path, settings, conduit_ids=None):
     flood_sum = sum(flooding.values())
     score = flood_sum * 1_000_000.0 + overload_sum * 10_000.0
     continuity_error = routing_continuity_error(report_path)
+    velocity = velocity_checks.check_report(
+        report_path, getattr(settings, "min_velocity_ms", velocity_checks.MIN_VELOCITY_MS),
+        getattr(settings, "max_velocity_ms", velocity_checks.MAX_VELOCITY_MS), conduit_ids)
     reliable = (continuity_error is None or
                 abs(continuity_error) <= settings.max_continuity_error_pct)
     return {
@@ -488,6 +497,10 @@ def hydraulic_metrics(report_path, settings, conduit_ids=None):
         "flooded_nodes": sorted(key for key, value in flooding.items() if value > 1e-9),
         "flood_by_node": flooding,
         "feasible": reliable and flood_sum <= 1e-9 and overload_sum <= 1e-9,
+        # Reported only: not part of the score or of the feasibility.
+        "slow_links": sorted(velocity["slow"]),
+        "fast_links": sorted(velocity["fast"]),
+        "velocity": velocity,
     }
 
 

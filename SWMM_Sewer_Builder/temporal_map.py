@@ -904,13 +904,19 @@ class TemporalMapDock(QDockWidget):
             self.slider.setValue(-max(candidates)[1])
 
     def add_layers(self):
+        """Load the temporal layers into the layer group named like the simulation."""
+        from .result_groups import TEMPORAL_PREFIX, add_result_layer
+
         project = QgsProject.instance()
         project.aboutToBeCleared.connect(self.close)
-        group = project.layerTreeRoot().insertGroup(0, "SWMM temporal results")
-        self.layer_group = group
+        folder = Path(self.out_path).resolve().parent
+        name = self.active_name or None
+        self.layer_ids = []
+        # Each layer goes on top of the previous one: nodes above links, as before.
         for layer in self.layers:
-            project.addMapLayer(layer, False)
-            group.insertLayer(0, layer)
+            title = layer.name().rsplit("·", 1)[-1].strip().casefold().replace(" ", "_")
+            add_result_layer(folder, layer, TEMPORAL_PREFIX + title, name, project)
+            self.layer_ids.append(layer.id())
 
     def _cleanup(self):
         self.timer.stop()
@@ -927,14 +933,11 @@ class TemporalMapDock(QDockWidget):
         picker, self.picker = self.picker, None
         if picker is not None and not sip.isdeleted(picker):
             picker.deleteLater()
-        group = getattr(self, "layer_group", None)
-        self.layer_group = None
+        layer_ids, self.layer_ids = getattr(self, "layer_ids", []), []
         project = QgsProject.instance()
-        if group is not None and not sip.isdeleted(group) and project is not None and not sip.isdeleted(project):
-            project.removeMapLayers([layer.layerId() for layer in group.findLayers()])
-            parent = group.parent()
-            if parent is not None:
-                parent.removeChildNode(group)
+        if layer_ids and project is not None and not sip.isdeleted(project):
+            from .result_groups import remove_result_layers
+            remove_result_layers(layer_ids, project)
         handle, self.handle = self.handle, None
         if handle is not None:
             self.api.close(handle)

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Results in QGIS: every layer loaded for a simulation (maximum conduit and
+  node results, additional link flows, temporal map layers, subcatchments and
+  added elements of the run) goes into a layer-tree group named like the
+  simulation, so the whole run can be shown or hidden at once. Loading the
+  same simulation again reuses its group and replaces its layers; two runs
+  with the same name get the date and time in the group name.
 - Coordinated sizing: new role "Storage emptied by pumps" for a storage with
   pumps leaving it. The storage is sized like a detention storage with the
   rectangular storms; its pumps are its outlet and their curves are scaled

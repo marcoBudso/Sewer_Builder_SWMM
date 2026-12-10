@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Faster sizing, QGIS no longer frozen while SWMM runs: during the optimizer,
+  weir sizing, storage verification and coordinated sizing every simulation
+  runs in separate SWMM worker processes (swmm_worker.py, started with the
+  Python of QGIS). The rectangular storms of a storage and the final
+  verification runs are simulated in parallel, one per processor (at most 8),
+  longest first. QGIS keeps redrawing and Cancel stops the running
+  simulations at once. The results are the same files as before. When no
+  Python interpreter with swmm-toolkit can be started the simulations run
+  inside QGIS as before. Environment variables: SWMM_SEWER_BUILDER_WORKERS
+  (number of workers, 0 = old in-process run) and SWMM_SEWER_BUILDER_PYTHON
+  (interpreter to use).
+- Peak forward flows are read from the SWMM output in one block (numpy)
+  instead of one value per file seek, about 6 times faster, with the same
+  values (checked against the swmm-toolkit API).
+
 - Two-segment IDF (LSPP) curve: tab 3 can take separate a, n for storms
   shorter than 1 h (a, n above apply from 1 h on). Every design storm uses it:
   rectangular storms take the depth of their own segment, the Chicago

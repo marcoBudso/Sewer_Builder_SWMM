@@ -1,5 +1,6 @@
 """Flow directions derived from signed SWMM link discharges."""
 import math
+import os
 
 from qgis.core import QgsMarkerLineSymbolLayer, QgsMarkerSymbol, QgsProperty, QgsSymbolLayer
 
@@ -39,6 +40,54 @@ def peak_link_flows(path):
         output.close(handle)
 
 
+OUT_MAGIC = 516114522
+
+
+def _link_flow_block(path, handle, output, shared_enum, count):
+    """Flow rate of every link at every report step, read in one go from the
+    binary output (numpy), as a (periods, links) float32 array; None when
+    the layout is not the expected one (the caller then reads link by link).
+
+    The swmm-toolkit API reads one value per file seek, which makes a large
+    model take most of the time of a sizing; the values are the same float32
+    numbers, checked against the API on a few samples."""
+    try:
+        import numpy as np
+        import struct
+
+        size = os.path.getsize(path)
+        with open(path, "rb") as handle_file:
+            head = struct.unpack("<7i", handle_file.read(28))
+            handle_file.seek(size - 24)
+            tail = struct.unpack("<6i", handle_file.read(24))
+        magic, _version, _units, n_sub, n_node, n_link, n_poll = head
+        start, periods = tail[2], tail[3]
+        if magic != OUT_MAGIC or tail[5] != OUT_MAGIC or periods != count or periods <= 0 or n_link <= 0:
+            return None
+        period_bytes = (size - 24 - start) // periods
+        if period_bytes * periods != size - 24 - start:
+            return None
+        link_vars = 5 + n_poll
+        link_start = 8 + 4 * (n_sub * (8 + n_poll) + n_node * (6 + n_poll))
+        if link_start + 4 * n_link * link_vars > period_bytes:
+            return None
+        data = np.memmap(path, dtype="<f4", mode="r", offset=start, shape=(periods, period_bytes // 4))
+        if period_bytes % 4:
+            return None
+        first = link_start // 4
+        block = np.array(data[:, first:first + n_link * link_vars:link_vars])
+        del data
+        # Same numbers as the API on the first, middle and last link.
+        for index in sorted({0, n_link // 2, n_link - 1}):
+            check = output.get_link_series(handle, index, shared_enum.LinkAttribute.FLOW_RATE, 0, count - 1)
+            if len(check) != periods or not np.array_equal(
+                    np.asarray(check, dtype=np.float32), block[:, index], equal_nan=True):
+                return None
+        return block
+    except Exception:
+        return None
+
+
 def peak_forward_flows(path):
     """{link (casefolded): largest flow [L/s] in the link's own direction}.
 
@@ -55,8 +104,17 @@ def peak_forward_flows(path):
             return {}
         factor = FLOW_TO_LPS[output.get_units(handle)[1]]
         links = {}
-        for index in range(output.get_proj_size(handle)[shared_enum.ElementType.LINK.value]):
+        n_link = output.get_proj_size(handle)[shared_enum.ElementType.LINK.value]
+        block = _link_flow_block(str(path), handle, output, shared_enum, count)
+        for index in range(n_link):
             name = output.get_elem_name(handle, shared_enum.ElementType.LINK, index)
+            if block is not None:
+                # value * factor in double precision, as below: same result.
+                column = block[:, index].astype("float64") * factor
+                column = column[column == column]
+                column = column[abs(column) != float("inf")]
+                links[name.casefold()] = max(0.0, float(column.max())) if column.size else 0.0
+                continue
             samples = output.get_link_series(handle, index, shared_enum.LinkAttribute.FLOW_RATE, 0, count - 1)
             valid = [value * factor for value in samples if math.isfinite(value)]
             links[name.casefold()] = max([0.0] + valid)

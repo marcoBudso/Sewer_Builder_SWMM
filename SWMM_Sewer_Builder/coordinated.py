@@ -1076,11 +1076,15 @@ class Coordinator:
         self.progress("Final verification · {}{}".format(
             self.chicago.label, " + {} rectangular storms".format(len(rectangular)) if rectangular else ""))
         chicago_doc = compose(self.base, self.state, self.chicago, self.settings)
+        emptying_limit = float(self.params.get("emptying_limit_h", sv.DEFAULT_EMPTYING_LIMIT_H) or 0.0)
+        rect_docs = []
+        for storm in rectangular:
+            # Run on after the rain long enough to see the storages empty.
+            doc = compose(self.base, self.state, storm, self.settings)
+            sv.extend_after_rain(doc, sv.emptying_window_hours(emptying_limit))
+            rect_docs.append((doc, os.path.join(final, "D{}".format(storm.duration_min))))
         # The Chicago storm and the rectangular storms are independent runs.
-        paths = self.simulate_many(
-            [(chicago_doc, os.path.join(final, "chicago"))]
-            + [(compose(self.base, self.state, storm, self.settings),
-                os.path.join(final, "D{}".format(storm.duration_min))) for storm in rectangular])
+        paths = self.simulate_many([(chicago_doc, os.path.join(final, "chicago"))] + rect_docs)
         inp, rpt, out = paths[0]
         metrics = hydraulic_metrics(rpt, self.settings, {t[0] for _i, t, _c in self.base.rows("CONDUITS")})
         peaks = peak_forward_flows(out)
@@ -1152,18 +1156,8 @@ class Coordinator:
         warnings.extend(velocity_warnings(velocity, "the Chicago storm"))
         files = {"chicago": {"inp": inp, "rpt": rpt, "out": out}, "rectangular": []}
         rect_runs = []
-        # The final runs go on after the rain long enough to see the storages empty.
-        emptying_limit = float(self.params.get("emptying_limit_h", sv.DEFAULT_EMPTYING_LIMIT_H) or 0.0)
         if storages:
-<<<<<<< HEAD
             for storm, (r_inp, r_rpt, r_out) in zip(rectangular, paths[1:]):
-=======
-            for storm in self.rectangular:
-                self.progress("Final verification · {}".format(storm.label))
-                doc = compose(self.base, self.state, storm, self.settings)
-                sv.extend_after_rain(doc, sv.emptying_window_hours(emptying_limit))
-                r_inp, r_rpt, r_out = self.simulate(doc, os.path.join(final, "D{}".format(storm.duration_min)))
->>>>>>> origin/main
                 maxima = sv.storage_maxima(r_inp, r_out)
                 rect_peaks = peak_forward_flows(r_out)
                 rect_runs.append({"duration_min": storm.duration_min, "depth_mm": storm.depth_mm,

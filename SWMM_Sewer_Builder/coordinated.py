@@ -368,7 +368,8 @@ def curve_volume(points, depth):
 
 
 def _scaled(points, factor):
-    return [(float(d), round(float(a) * factor, 3)) for d, a in points]
+    """Areas scaled by ``factor``, never below a manhole's (no near-zero area)."""
+    return sv.floored_curve([(float(d), float(a) * factor) for d, a in points])
 
 
 # ------------------------------------------------------------- coordinator --
@@ -713,11 +714,17 @@ class Coordinator:
                 # Above the useful depth the storage does not flood, it fills
                 # towards the weir: the volume must also not be exceeded.
                 ok = ok and required <= 1.005 * capacity
+            # No volume needed (the outlet alone keeps Qlim): the storage
+            # becomes a manhole instead of shrinking towards a zero area.
+            current = self.state["storages"][storage]
+            not_needed = sv.storage_not_needed(current, useful, required, lost)
+            manhole = not_needed and sv.is_manhole(current)
+            ok = ok or manhole
             record = {"volume_m3": capacity, "full_volume_m3": curve_volume(self.state["storages"][storage], top),
                       "required_m3": required, "flooding_m3": flooding, "max_depth_m": max_level,
                       "useful_depth_m": useful, "limited_by_weir": weir,
                       "critical_duration_min": governing["duration_min"], "converged": ok,
-                      "max_volume_m3": values["max_volume_m3"],
+                      "not_needed": manhole, "max_volume_m3": values["max_volume_m3"],
                       "rounds": [{"volume_m3": v, "required_m3": r} for v, r in history],
                       "orifices": {o: {"diameter_m": self.state["orifices"][o], "qmax_lps": q}
                                    for o, q in limits.items()},
@@ -735,6 +742,11 @@ class Coordinator:
                              sv.hours_label(governing["duration_min"]), " - converged" if ok else ""))
             if ok or storage_round == rounds:
                 break
+            if not_needed:
+                self.log("Pass {} - storage {}: no volume needed, kept as a manhole of {:g} m².".format(
+                    pass_no, storage, sv.MIN_STORAGE_AREA_M2))
+                self.state["storages"][storage] = sv.manhole_curve(current)
+                continue
             target = next_volume(history)
             self.state["storages"][storage] = _scaled(self.state["storages"][storage], target / capacity)
         if record is not None:
@@ -1153,6 +1165,8 @@ class Coordinator:
                         warnings.append(
                             "Storage {} reaches {:.2f} m, above the crest of weir {} ({:.2f} m): the storage "
                             "pushes water back to the weir.".format(sid, level, weir_id, crest))
+            if detail and detail.get("not_needed"):
+                warnings.append(sv.not_needed_warning(sid, detail.get("required_m3")))
             if detail and not detail.get("converged", True):
                 warnings.append("Storage {}: volume not converged.".format(sid))
             durations = [r["duration_min"] for r in rect_runs]

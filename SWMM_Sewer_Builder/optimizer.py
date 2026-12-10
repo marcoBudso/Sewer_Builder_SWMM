@@ -295,36 +295,111 @@ def routing_continuity_error(path):
 
 
 STABLE_ROUTING_STEP_S = 5
+# Flow instability index [%] of a conduit (SWMM "Highest Flow Instability
+# Indexes": share of the report steps where its flow turns) above which a run
+# is repeated even with a good global continuity: a large flat pipe backed up
+# into a small storage or wet well can slosh while the network balance is fine.
+STABLE_INSTABILITY_INDEX = 15
 
 
-def run_stable(runner, inp, rpt, out, limit_pct=5.0, step_s=STABLE_ROUTING_STEP_S, log=None):
-    """Run SWMM; when the flow routing continuity error is above ``limit_pct``
-    (an unstable run, e.g. a large surcharged pipe into a small wet well), run
-    it again with a routing step of ``step_s`` seconds.  The INP is rewritten
-    with that step, so it always matches its RPT/OUT.  Returns the routing
-    step used (s) when the run was repeated, else None."""
+def flow_instability(path, links=None):
+    """{link: index [%]} of the "Highest Flow Instability Indexes" table of a
+    SWMM report (only ``links`` when given; empty when all links are stable)."""
+    with open(path, "r", encoding="utf-8", errors="ignore") as handle:
+        text = handle.read()
+    section = re.search(r"Highest Flow Instability Indexes\s*\n\s*\*+\s*\n", text, re.IGNORECASE)
+    if not section:
+        return {}
+    found = {}
+    for line in text[section.end():].splitlines():
+        match = re.match(r"\s*Link\s+(\S+)\s+\((\d+(?:\.\d+)?)\)", line)
+        if not match:
+            if line.strip():
+                break
+            if found:
+                break
+            continue
+        if links is None or match.group(1).casefold() in links:
+            found[match.group(1)] = float(match.group(2))
+    return found
+
+
+def _set_option(text, key, value):
+    match = re.search(r"^(\s*{}\s+)(\S+)".format(key), text, re.M | re.I)
+    if match:
+        return text[:match.start(2)] + value + text[match.end(2):], match.group(2)
+    section = re.search(r"^\[OPTIONS\][^\n]*\n", text, re.M | re.I)
+    if not section:
+        return text, None
+    return text[:section.end()] + "{:<22} {}\n".format(key, value) + text[section.end():], None
+
+
+def _seconds(value):
+    parts = [float(x) for x in value.split(":")]
+    return sum(v * 60 ** i for i, v in enumerate(reversed(parts)))
+
+
+def run_stable(runner, inp, rpt, out, limit_pct=5.0, step_s=STABLE_ROUTING_STEP_S, log=None,
+               instability_pct=STABLE_INSTABILITY_INDEX):
+    """Run SWMM and repeat an unstable run once, with the INP rewritten so it
+    always matches its RPT/OUT.
+
+    * Flow routing continuity error above ``limit_pct`` (e.g. a large
+      surcharged pipe into a small wet well): repeated with a routing step of
+      ``step_s`` seconds.
+    * A conduit with a flow instability index of at least ``instability_pct``
+      while the global continuity is fine (a flat pipe backed up by a small
+      storage or orifice sloshes): a shorter step alone makes the oscillation
+      worse, so it is repeated with ``step_s`` and full inertial damping
+      (INERTIAL_DAMPING FULL), which removes it.
+
+    Returns the routing step used (s) when the run was repeated, else None."""
     runner(inp, rpt, out)
-    error = routing_continuity_error(rpt) if os.path.isfile(rpt) else None
-    if error is None or abs(error) <= limit_pct:
+    if not os.path.isfile(rpt):
         return None
+    error = routing_continuity_error(rpt)
     with open(inp, "r", encoding="utf-8", errors="ignore") as handle:
         text = handle.read()
-    match = re.search(r"^(\s*ROUTING_STEP\s+)(\S+)", text, re.M | re.I)
-    if match:
-        parts = [float(x) for x in match.group(2).split(":")] if ":" in match.group(2) else [float(match.group(2))]
-        current = sum(v * 60 ** i for i, v in enumerate(reversed(parts)))
-        if current <= step_s + 1e-9:
-            return None
-        text = text[:match.start(2)] + "00:00:{:02d}".format(int(step_s)) + text[match.end(2):]
-    else:
+    reasons = []
+    if error is not None and abs(error) > limit_pct:
+        reasons.append("{:+.2f} % continuity error".format(error))
+    damp = False
+    if instability_pct:
+        try:
+            conduits = {t[0].casefold() for _i, t, _c in InpDocument(text).rows("CONDUITS") if t}
+        except Exception:
+            conduits = None
+        unstable = {k: v for k, v in flow_instability(rpt, conduits).items() if v >= instability_pct}
+        if unstable:
+            damp = True
+            reasons.append("flow instability index " + ", ".join(
+                "{} {:g} %".format(k, v) for k, v in sorted(unstable.items(), key=lambda kv: -kv[1])))
+    if not reasons:
+        return None
+    changed = False
+    current = re.search(r"^\s*ROUTING_STEP\s+(\S+)", text, re.M | re.I)
+    if current is None and not damp:
+        return None
+    if current is not None and _seconds(current.group(1)) > step_s + 1e-9:
+        text, _old = _set_option(text, "ROUTING_STEP", "00:00:{:02d}".format(int(step_s)))
+        changed = True
+    if damp:
+        damping = re.search(r"^\s*INERTIAL_DAMPING\s+(\S+)", text, re.M | re.I)
+        if damping is None or damping.group(1).upper() != "FULL":
+            text, _old = _set_option(text, "INERTIAL_DAMPING", "FULL")
+            changed = True
+    if not changed:
         return None
     with open(inp, "w", encoding="utf-8") as handle:
         handle.write(text)
     runner(inp, rpt, out)
     if log:
         after = routing_continuity_error(rpt)
-        log("Unstable SWMM run ({:+.2f} % continuity error) repeated with a {} s routing step: {}.".format(
-            error, step_s, "{:+.2f} %".format(after) if after is not None else "no continuity data"))
+        left = flow_instability(rpt)
+        log("Unstable SWMM run ({}) repeated with a {} s routing step{}: {}{}.".format(
+            "; ".join(reasons), step_s, " and full inertial damping" if damp else "",
+            "{:+.2f} %".format(after) if after is not None else "no continuity data",
+            ", highest instability index {:g} %".format(max(left.values())) if left else ", all links stable"))
     return step_s
 
 

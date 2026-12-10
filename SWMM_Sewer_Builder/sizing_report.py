@@ -122,6 +122,10 @@ WARNINGS_IT = (
      r"the weir\.",
      "L'invaso {} arriva a quota {} m, sopra la soglia dello sfioro {} ({} m): l'invaso rigurgita verso lo sfioro."),
     (r"Storage (.+?): volume not converged\.", "Invaso {}: volume non arrivato a convergenza."),
+    (r"Storage (.+?): no storage volume is needed \(required (.+?) m³\): it is kept as a manhole of (.+?) m² "
+     r"and only its outlet limits the flow\.",
+     "Invaso {}: non serve volume di invaso (richiesti {} m³): resta un pozzetto di {} m² e la portata è limitata "
+     "solo dalla sua bocca di uscita."),
     (r"Storage (.+?): the critical duration is the longest one tested \((.+?)\): add longer durations to be sure "
      r"it is the real maximum\.",
      "Invaso {}: la durata critica è la più lunga provata ({}): aggiungere durate più lunghe per essere certi del "
@@ -818,6 +822,10 @@ def build_storage(record, folder, lang="en"):
             text = r.t("storage <b>{}</b>: required volume <b>{}</b>, volume in the model {}",
                        "invaso <b>{}</b>: volume richiesto <b>{}</b>, volume nel modello {}").format(
                 r.esc(name), r.n(required, 1, "m³"), r.n(capacity, 1, "m³"))
+        if done and done.get("not_needed"):
+            from .storage_verification import MIN_STORAGE_AREA_M2
+            text += r.t(" (no volume needed: kept as a manhole of {})",
+                        " (non serve volume: resta un pozzetto di {})").format(r.n(MIN_STORAGE_AREA_M2, 1, "m²"))
         if crit:
             text += r.t(", critical duration {}", ", durata critica {}").format(r.dur_label(crit["duration_min"]))
         lead.append(text)

@@ -60,6 +60,7 @@ from . import pump_station as stations
 from . import storage_verification as sv
 from . import weir_sizing as ws
 from .out_series import read_series, thin_series
+from .velocity_checks import velocity_warnings, status as velocity_status
 from .optimizer import InpDocument, OptimizerSettings, _Network, hydraulic_metrics, optimize, parse_report
 
 CHICAGO = "chicago"
@@ -368,7 +369,8 @@ def curve_volume(points, depth):
 
 
 def _scaled(points, factor):
-    return [(float(d), round(float(a) * factor, 3)) for d, a in points]
+    """Areas scaled by ``factor``, never below a manhole's (no near-zero area)."""
+    return sv.floored_curve([(float(d), float(a) * factor) for d, a in points])
 
 
 # ------------------------------------------------------------- coordinator --
@@ -713,11 +715,17 @@ class Coordinator:
                 # Above the useful depth the storage does not flood, it fills
                 # towards the weir: the volume must also not be exceeded.
                 ok = ok and required <= 1.005 * capacity
+            # No volume needed (the outlet alone keeps Qlim): the storage
+            # becomes a manhole instead of shrinking towards a zero area.
+            current = self.state["storages"][storage]
+            not_needed = sv.storage_not_needed(current, useful, required, lost)
+            manhole = not_needed and sv.is_manhole(current)
+            ok = ok or manhole
             record = {"volume_m3": capacity, "full_volume_m3": curve_volume(self.state["storages"][storage], top),
                       "required_m3": required, "flooding_m3": flooding, "max_depth_m": max_level,
                       "useful_depth_m": useful, "limited_by_weir": weir,
                       "critical_duration_min": governing["duration_min"], "converged": ok,
-                      "max_volume_m3": values["max_volume_m3"],
+                      "not_needed": manhole, "max_volume_m3": values["max_volume_m3"],
                       "rounds": [{"volume_m3": v, "required_m3": r} for v, r in history],
                       "orifices": {o: {"diameter_m": self.state["orifices"][o], "qmax_lps": q}
                                    for o, q in limits.items()},
@@ -735,6 +743,11 @@ class Coordinator:
                              sv.hours_label(governing["duration_min"]), " - converged" if ok else ""))
             if ok or storage_round == rounds:
                 break
+            if not_needed:
+                self.log("Pass {} - storage {}: no volume needed, kept as a manhole of {:g} m².".format(
+                    pass_no, storage, sv.MIN_STORAGE_AREA_M2))
+                self.state["storages"][storage] = sv.manhole_curve(current)
+                continue
             target = next_volume(history)
             self.state["storages"][storage] = _scaled(self.state["storages"][storage], target / capacity)
         if record is not None:
@@ -919,11 +932,15 @@ class Coordinator:
     def links_of(self, section):
         return [link for link, (_a, _b, s) in self.links.items() if s == section]
 
-    def conduit_table(self):
-        """[{id, length_m, input_m, final_m, changed}] of the circular conduits."""
+    def conduit_table(self, velocity=None):
+        """[{id, length_m, input_m, final_m, changed, v_max_ms}] of the circular
+        conduits (v_max_ms: Chicago storm, final sizes, when ``velocity`` is
+        given)."""
         lengths = {t[0]: _float(t[3], 0.0) for _i, t, _c in self.base.rows("CONDUITS") if len(t) >= 4}
+        speeds = (velocity or {}).get("velocities") or {}
         return [{"id": link, "length_m": lengths.get(link), "input_m": self.input_diameters[link],
-                 "final_m": d, "changed": abs(d - self.input_diameters[link]) > 1e-9}
+                 "final_m": d, "changed": abs(d - self.input_diameters[link]) > 1e-9,
+                 "v_max_ms": speeds.get(link)}
                 for link, d in self.state["conduits"].items()]
 
     # ------------------------------------------------------------ passes --
@@ -1085,7 +1102,8 @@ class Coordinator:
                 "fill_limit_pct": self.settings.max_fill_pct, "critical_links": metrics["critical_links"],
                 "flooded_nodes": metrics["flooded_nodes"], "flood_m3": metrics["flood_m3"],
                 "feasible": metrics["feasible"], **conduit_values(self.input_diameters, circular),
-                "fills": {c: round(((fills.get(c) or {}).get("fill_ratio") or 0.0) * 100.0, 2) for c in circular}}
+                "fills": {c: round(((fills.get(c) or {}).get("fill_ratio") or 0.0) * 100.0, 2) for c in circular},
+                "slow_links": metrics.get("slow_links") or [], "fast_links": metrics.get("fast_links") or []}
             if metrics["critical_links"]:
                 warnings.append("Conduits above the {:g} % filling limit with the Chicago storm: {}.".format(
                     self.settings.max_fill_pct, ", ".join(metrics["critical_links"])))
@@ -1099,6 +1117,10 @@ class Coordinator:
         if metrics["flooded_nodes"]:
             warnings.append("Chicago storm: flooding {:.1f} m³ at {}.".format(
                 metrics["flood_m3"], ", ".join(metrics["flooded_nodes"])))
+        # Conduit velocities with the Chicago storm (warnings only: they
+        # depend on the slope, not on the sizes chosen here).
+        velocity = metrics.get("velocity")
+        warnings.extend(velocity_warnings(velocity, "the Chicago storm"))
         files = {"chicago": {"inp": inp, "rpt": rpt, "out": out}, "rectangular": []}
         storages = [s for s in self.structures if s["kind"] == "storage"]
         rect_runs = []
@@ -1162,6 +1184,8 @@ class Coordinator:
                         warnings.append(
                             "Storage {} reaches {:.2f} m, above the crest of weir {} ({:.2f} m): the storage "
                             "pushes water back to the weir.".format(sid, level, weir_id, crest))
+            if detail and detail.get("not_needed"):
+                warnings.append(sv.not_needed_warning(sid, detail.get("required_m3")))
             if detail and not detail.get("converged", True):
                 warnings.append("Storage {}: volume not converged.".format(sid))
             durations = [r["duration_min"] for r in rect_runs]
@@ -1189,7 +1213,8 @@ class Coordinator:
             "warnings": warnings, "converged": self.converged, "simulations": self.simulations,
             "files": files, "chicago": {"duration_min": self.chicago.duration_min},
             "durations": [s.duration_min for s in self.rectangular],
-            "conduits": self.conduit_table() if conduit_item is not None else [],
+            "conduits": self.conduit_table(velocity) if conduit_item is not None else [],
+            "velocity": _jsonable(velocity),
         }
 
     def verify_pumps(self, item, runs, warnings):
@@ -1399,9 +1424,13 @@ def _check_text(kind, check):
     if kind == "pump":
         return "{} start-ups/h".format(check.get("starts_per_hour"))
     if kind == "conduits":
-        return "max filling {:.0f} % (limit {:g} %), {} above the limit, flooding {:.1f} m³".format(
+        text = "max filling {:.0f} % (limit {:g} %), {} above the limit, flooding {:.1f} m³".format(
             check.get("max_fill_pct") or 0.0, check.get("fill_limit_pct") or 0.0,
             len(check.get("critical_links") or []), check.get("flood_m3") or 0.0)
+        if check.get("slow_links") or check.get("fast_links"):
+            text += ", velocity: {} too slow, {} too fast".format(
+                len(check.get("slow_links") or []), len(check.get("fast_links") or []))
+        return text
     return ""
 
 
@@ -1445,8 +1474,13 @@ def write_conduits_csv(path, record):
 
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle, delimiter=";")
-        writer.writerow(["conduit", "length_m", "input_diameter_m", "sized_diameter_m", "changed"])
+        velocity = record.get("velocity") or {}
+        writer.writerow(["conduit", "length_m", "input_diameter_m", "sized_diameter_m", "changed",
+                         "v_max_m_s", "velocity_check"])
         for row in record.get("conduits") or []:
+            speed = row.get("v_max_ms")
             writer.writerow([row["id"], "{:.2f}".format(row.get("length_m") or 0.0), "{:.3f}".format(row["input_m"]),
-                             "{:.3f}".format(row["final_m"]), "YES" if row["changed"] else "NO"])
+                             "{:.3f}".format(row["final_m"]), "YES" if row["changed"] else "NO",
+                             "" if speed is None else "{:.2f}".format(speed),
+                             velocity_status(speed, velocity.get("min_ms"), velocity.get("max_ms")) or ""])
     return path

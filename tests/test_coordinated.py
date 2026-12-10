@@ -331,3 +331,25 @@ def test_pumps_qlim_below_the_weir_flow_is_reported(tmp_path):
     text = ("Storage N4: the pumps' Qlim 40 L/s is below the 75.0 L/s passed on by weir(s) W1: "
             "the storage backs water up to the weir.")
     assert any(__import__("re").fullmatch(p, text) for p, _t in sr.WARNINGS_IT)
+
+
+def test_storage_that_needs_no_volume_becomes_a_manhole(tmp_path):
+    """Qlim above what reaches storage N4: no volume is needed.  The storage
+    is not shrunk to a near-zero area (SWMM then oscillates) but kept as a
+    manhole of 1 m², with a warning, translated in the Italian report."""
+    model = network()
+    model[6][0]["qmax_lps"] = 400.0
+    doc, chicago, rect = storms(model, durations=(60, 240))
+    params = {"max_passes": 3}
+    result = co.Coordinator(doc, str(tmp_path / "work"), chicago, rect, params, _run,
+                            include={"storage:N4"}).run()
+    detail = result["details"]["storage:N4"]
+    assert detail["converged"] and detail["not_needed"]
+    assert detail["curve"] == [[0.0, sv.MIN_STORAGE_AREA_M2], [2.7, sv.MIN_STORAGE_AREA_M2]]
+    assert any("no storage volume is needed" in w for w in result["warnings"])
+    assert not any("not converged" in w for w in result["warnings"])
+    from SWMM_Sewer_Builder import sizing_report as sr
+
+    record = co._jsonable(dict({k: v for k, v in result.items() if k != "files"}, name="test", params=params))
+    html = sr.build_coordinated(record, str(tmp_path), "it").html(700)
+    assert "non serve volume di invaso" in html

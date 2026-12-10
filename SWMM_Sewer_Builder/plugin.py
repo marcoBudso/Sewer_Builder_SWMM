@@ -10,6 +10,7 @@ from .scenarios import new_archive, write_manifest, read_manifest, saved_archive
 from .storage_verification import DEFAULT_DURATIONS as DEFAULT_STORAGE_DURATIONS, parse_durations
 from .flow_direction import add_flow_arrow, flow_direction, peak_forward_flows, peak_link_flows
 from .rpt_checks import continuity_warning
+from . import velocity_checks
 from .inp_checks import validate_model_ids
 from .network_rules import MIN_CONDUIT_LENGTH_M, manhole_chainages, short_conduits
 
@@ -1217,6 +1218,58 @@ COSTO_CONDOTTA = {
 }
 
 
+_VELOCITY_KEYS = ("SWMMSewerBuilder/velocity_min_ms", "SWMMSewerBuilder/velocity_max_ms")
+
+
+def velocity_limits():
+    """(minimum self-cleaning, maximum) conduit velocity [m/s], shared by the
+    profile checks, the SWMM runs, the optimizer and the coordinated sizing
+    (remembered between sessions)."""
+    from qgis.PyQt.QtCore import QSettings
+
+    store = QSettings()
+    values = []
+    for key, default in zip(_VELOCITY_KEYS, (velocity_checks.MIN_VELOCITY_MS, velocity_checks.MAX_VELOCITY_MS)):
+        values.append(_to_float(store.value(key, default), default))
+    return values[0], values[1]
+
+
+def save_velocity_limits(min_ms, max_ms):
+    from qgis.PyQt.QtCore import QSettings
+
+    store = QSettings()
+    store.setValue(_VELOCITY_KEYS[0], float(min_ms))
+    store.setValue(_VELOCITY_KEYS[1], float(max_ms))
+
+
+def velocity_spinboxes(parent=None):
+    """Two spin boxes (minimum, maximum velocity) loaded with the shared limits."""
+    low, high = velocity_limits()
+    boxes = []
+    for value, tip in ((low, "Minimum (self-cleaning) velocity that every conduit must reach with the design "
+                             "storm. 0 = not checked."),
+                       (high, "Maximum velocity allowed in the conduits (wear of the pipe wall). 0 = not checked.")):
+        box = QDoubleSpinBox(parent)
+        box.setRange(0.0, 20.0)
+        box.setDecimals(2)
+        box.setSingleStep(0.1)
+        box.setSuffix(" m/s")
+        box.setSpecialValueText("no check")
+        box.setValue(value)
+        box.setToolTip(tip)
+        boxes.append(box)
+    return boxes
+
+
+def velocity_row(min_box, max_box):
+    row = QHBoxLayout()
+    row.addWidget(QLabel("min"))
+    row.addWidget(min_box)
+    row.addWidget(QLabel("max"))
+    row.addWidget(max_box)
+    return row
+
+
 def _to_float(v, default=None):
     try:
         if v is None or v == "":
@@ -1561,6 +1614,8 @@ class ProfileEditorDialog(QDialog):
         f1.addRow('Flow Q', self.spn_q); f1.addRow('Downstream invert Hi [m]', self.txt_hi_prof); f1.addRow('Slope [m/m]', self.spn_pendenza)
         f1.addRow('Excavation width [m]', self.spn_larghezza); f1.addRow('Material', self.cmb_materiale); f1.addRow('DN diameter [mm]', self.cmb_dn); f1.addRow('Excavation type', self.cmb_tipo_scavo)
         btn_calc = QPushButton('Compute / update profile'); btn_calc.clicked.connect(self.calculate_initial_profile); f1.addRow(btn_calc)
+        self.spn_v_min, self.spn_v_max = velocity_spinboxes(self)
+        f1.addRow('Velocity limits', velocity_row(self.spn_v_min, self.spn_v_max))
         btn_ver = QPushButton('Run 80% filling + velocity checks'); btn_ver.clicked.connect(self.run_checks); f1.addRow(btn_ver)
         self.btn_undo = QPushButton('↶ Undo last change'); self.btn_undo.clicked.connect(self.undo); f1.addRow(self.btn_undo)
         left_layout.addWidget(box1)
@@ -2139,6 +2194,10 @@ class ProfileEditorDialog(QDialog):
 
     def run_checks(self, silent=False):
         try:
+            v_min, v_max = velocity_limits()
+            if hasattr(self, "spn_v_min"):
+                v_min, v_max = self.spn_v_min.value(), self.spn_v_max.value()
+                save_velocity_limits(v_min, v_max)
             for r in self.rows:
                 D = _to_float(r.get("D"), 0.0) or 0.0; K = _to_float(r.get("K"), 0.0) or 0.0; J = _to_float(r.get("pendenza"), 0.0) or 0.0; Q = _to_float(r.get("Q"), 0.0) or 0.0
                 q80 = _portata_circolare(D, K, J, 0.8)
@@ -2149,7 +2208,7 @@ class ProfileEditorDialog(QDialog):
                 if ok and h_rel is not None:
                     A, P, R = _geom_circolare(D, h_rel)
                     v = Q / A if A > 0 else None
-                    r["h_rel_reale"] = h_rel; r["depth"] = h_rel * D; r["velocity"] = v; r["OK_velocity"] = bool(v is not None and 0.5 <= v <= 5.0)
+                    r["h_rel_reale"] = h_rel; r["depth"] = h_rel * D; r["velocity"] = v; r["OK_velocity"] = velocity_checks.status(v, v_min, v_max) == "ok"
                 else:
                     r["h_rel_reale"] = None; r["depth"] = None; r["velocity"] = None; r["OK_velocity"] = False
             if not silent:
@@ -2825,6 +2884,8 @@ class SWMMOptimizationDialog(QDialog):
         self.spn_flood.setDecimals(3)
         self.spn_flood.setSuffix(" m³/node")
         form.addRow("Allowable flooding:", self.spn_flood)
+        self.spn_v_min, self.spn_v_max = velocity_spinboxes(self)
+        form.addRow("Conduit velocity (check only):", velocity_row(self.spn_v_min, self.spn_v_max))
         self.txt_diameters = QLineEdit("0.20, 0.25, 0.30, 0.40, 0.50, 0.60, 0.80, 1.00, 1.20, 1.50, 2.00, 2.50")
         self.txt_diameters.setToolTip(
             "Enter available internal diameters in metres, separated by commas. The algorithm "
@@ -2947,6 +3008,9 @@ class SWMMOptimizationDialog(QDialog):
             max_flood_m3=self.spn_flood.value(), diameters_m=diameters,
         )
         values["max_simulations"] = int(self.spn_max_sims.value())
+        values["min_velocity_ms"] = float(self.spn_v_min.value())
+        values["max_velocity_ms"] = float(self.spn_v_max.value())
+        save_velocity_limits(values["min_velocity_ms"], values["max_velocity_ms"])
         values["optimize_pumps"] = self.chk_pumps.isChecked()
         values["optimize_conduits"] = self.mode != "pumps"
         if values["optimize_pumps"]:
@@ -5589,7 +5653,7 @@ class SewerSWMMBuilderDialog(QDialog):
 
         return outfall_defs
 
-    def export_manual_nodes_outfalls_to_gpkg(self, outdir, crs, nodi=None):
+    def export_manual_nodes_outfalls_to_gpkg(self, outdir, crs, nodi=None, simulation=None):
         """Save manually defined nodes and outfalls to a GeoPackage and load them into QGIS."""
         try:
             if not outdir:
@@ -5696,7 +5760,7 @@ class SewerSWMMBuilderDialog(QDialog):
 
             out_layer = QgsVectorLayer(gpkg_path, "nodi_outfall_manuali_swmm", "ogr")
             if out_layer.isValid():
-                QgsProject.instance().addMapLayer(out_layer)
+                self._add_result_layer(out_layer, "model:manual_nodes", *(simulation or (None,)))
                 self.log_msg(f"Manual node and outfall layer saved and added to the map: {gpkg_path}")
                 return out_layer
             else:
@@ -5772,7 +5836,7 @@ class SewerSWMMBuilderDialog(QDialog):
                 return None
         return None
 
-    def export_added_elements_to_gpkg(self, outdir, crs, nodi, storage_defs=None, orifice_defs=None, weir_defs=None, pump_defs=None, manual_conduits=None):
+    def export_added_elements_to_gpkg(self, outdir, crs, nodi, storage_defs=None, orifice_defs=None, weir_defs=None, pump_defs=None, manual_conduits=None, simulation=None):
         """Create a summary GeoPackage with all elements added or converted downstream of the model generation step."""
         try:
             if not outdir:
@@ -5958,7 +6022,7 @@ class SewerSWMMBuilderDialog(QDialog):
                 try:
                     lyr = QgsVectorLayer(f"{gpkg_path}|layername={layer_name}", layer_name, "ogr")
                     if lyr.isValid():
-                        QgsProject.instance().addMapLayer(lyr)
+                        self._add_result_layer(lyr, "model:" + layer_name, *(simulation or (None,)))
                 except Exception:
                     pass
             self.log_msg(f"GeoPackage of added elements saved: {gpkg_path}")
@@ -10387,10 +10451,12 @@ class SewerSWMMBuilderDialog(QDialog):
             optimization_record = self._write_optimization_manifest(
                 output_dir, dialog.mode, inp_path, rpt_path, result, settings, initial, final_rpt, conduit_ids)
             self._set_temporal_source(result.best_inp, final_out, self.get_layer(self.cmb_nodi))
+            result_group = (Path(output_dir), "Optimized model")
             if self.temporal_source is not None:
                 archive = self._archive_optimized_model(inp_path, result.best_inp, final_rpt, final_out,
                                                         self.temporal_source[2].toWkt(), output_dir)
                 if archive is not None:
+                    result_group = (archive, None)
                     self._set_temporal_source(str(archive / "modello_swmm_ottimizzato.inp"),
                                               str(archive / "modello_swmm_ottimizzato.out"),
                                               self.get_layer(self.cmb_nodi))
@@ -10417,6 +10483,7 @@ class SewerSWMMBuilderDialog(QDialog):
                         cond_layer, nodi_layer, final_rpt, output_dir, final_out,
                         orifice_defs=None, pump_defs=None, weir_defs=None,
                         inp_file=result.best_inp,
+                        simulation=result_group[0], simulation_name=result_group[1],
                     )
                     results_loaded = True
                     self.log_msg("Final results loaded into the QGIS project.")
@@ -10507,11 +10574,12 @@ class SewerSWMMBuilderDialog(QDialog):
                     lengths[tokens[0]] = float(tokens[3])
                 except (IndexError, ValueError):
                     pass
+            speeds = (final.get("velocity") or {}).get("velocities") or {}
             conduits = [{"id": link, "length_m": lengths.get(link), "old_m": before[link], "new_m": after[link],
-                         "changed": abs(after[link] - before[link]) > 1e-9}
+                         "changed": abs(after[link] - before[link]) > 1e-9, "v_max_ms": speeds.get(link)}
                         for link in sorted(set(before) & set(after) & set(lengths))]
             keys = ("flood_m3", "overload_pct", "flooded_nodes", "critical_links", "feasible",
-                    "continuity_error_pct")
+                    "continuity_error_pct", "slow_links", "fast_links", "velocity")
             record = {
                 "schema": 1, "mode": mode, "name": Path(inp_path).resolve().parent.name if mode else "",
                 "completed_at": datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"),
@@ -10526,6 +10594,9 @@ class SewerSWMMBuilderDialog(QDialog):
             source_manifest = Path(inp_path).resolve().parent / "simulation.json"
             if source_manifest.is_file():
                 record["name"] = read_manifest(source_manifest).get("name") or record["name"]
+            record["warnings"] = velocity_checks.velocity_warnings(final.get("velocity"))
+            for warning in record["warnings"]:
+                self.log_msg("WARNING: " + warning)
             record = _jsonable(record)
             write_manifest(output_dir, "optimization.json", record)
             return record
@@ -10624,7 +10695,7 @@ class SewerSWMMBuilderDialog(QDialog):
 
             nodi, nodi_features = self.read_nodes(nodi_layer, basin_geom)
             extra_outfall_defs = self.apply_manual_network_additions(nodi, nodi_features, nodi_layer)
-            self.export_manual_nodes_outfalls_to_gpkg(outdir, nodi_layer.crs(), nodi)
+            self.export_manual_nodes_outfalls_to_gpkg(outdir, nodi_layer.crs(), nodi, simulation=(archive, name))
             if len(nodi_features) < 2:
                 raise Exception('At least 2 nodes are required inside the catchment/model.')
             self.log_msg(f"Nodes in the model: {len(nodi_features)}")
@@ -10725,6 +10796,7 @@ class SewerSWMMBuilderDialog(QDialog):
                 weir_defs=weir_defs,
                 pump_defs=pump_defs,
                 manual_conduits=manual_condotte,
+                simulation=(archive, name),
             )
             # Definitive additional-element layers now replace the temporary
             # visual traces created while editing window 4.
@@ -10732,7 +10804,7 @@ class SewerSWMMBuilderDialog(QDialog):
 
             subcatchments, sub_layer = self.create_subcatchments(nodi_layer, nodi_features, basin_geom, outfall_ids)
             self.subcatch_layer = sub_layer
-            QgsProject.instance().addMapLayer(sub_layer)
+            self._add_result_layer(sub_layer, "model:subcatchments", archive, name)
             self.log_msg(f"Subcatchments generated: {len(subcatchments)}")
 
             if coordinated:
@@ -10784,11 +10856,20 @@ class SewerSWMMBuilderDialog(QDialog):
                 continuity_msg = continuity_warning(rpt_file)
                 if continuity_msg:
                     self.log_msg("WARNING: " + continuity_msg)
+                velocity_msgs = []
+                try:
+                    velocity_msgs = velocity_checks.velocity_warnings(
+                        velocity_checks.check_report(rpt_file, *velocity_limits()), "the simulated storm")
+                except OSError:
+                    pass
+                for warning in velocity_msgs:
+                    self.log_msg("WARNING: " + warning)
 
                 self.load_swmm_results_to_project(
                     cond_layer, nodi_layer, rpt_file, outdir, out_file,
                     orifice_defs, pump_defs, weir_defs, inp_file=inp_file,
                     add_to_project=self.chk_load_results.isChecked(),
+                    simulation=archive, simulation_name=name,
                 )
 
                 write_manifest(archive, "simulation.json", {
@@ -10805,6 +10886,9 @@ class SewerSWMMBuilderDialog(QDialog):
                 QMessageBox.warning(self, "SWMM Sewer Builder", continuity_msg)
             else:
                 message = "SWMM simulation completed." if run_simulation else f"INP exported to:\n{inp_file}"
+                if run_simulation and velocity_msgs:
+                    message += "\n\nVelocity check (limits in the profile editor and sizing windows):\n- " + \
+                        "\n- ".join(velocity_msgs)
                 QMessageBox.information(self, "SWMM Sewer Builder", message)
 
         except InterruptedError as e:
@@ -10829,7 +10913,8 @@ class SewerSWMMBuilderDialog(QDialog):
             MANIFEST, ORIFICE_TOLERANCE, MAX_SIZING_ROUNDS, MAX_STORAGE_ROUNDS, critical_runs,
             governing_runs, hours, hours_label, limited_orifices, next_storage_volume, rectangular_storm,
             lost_volume, required_volume, resized_curve, storage_converged, storage_maxima, stuck_overflow,
-            write_csv, emptying_window_hours, emptying_warnings, slowest_emptying, DEFAULT_EMPTYING_LIMIT_H)
+            write_csv, emptying_window_hours, emptying_warnings, slowest_emptying, DEFAULT_EMPTYING_LIMIT_H,
+            MIN_STORAGE_AREA_M2, is_manhole, manhole_curve, not_needed_warning, storage_not_needed)
 
         curve = self._idf()
         a, n = curve.a, curve.n
@@ -10996,10 +11081,16 @@ class SewerSWMMBuilderDialog(QDialog):
                                      for run in maxima_runs)
                     history.setdefault(storage_id, []).append((capacity, required))
                     ok = storage_converged(capacity, required, lost)
+                    # No volume needed: a manhole, not a near-zero area.
+                    not_needed = storage_not_needed(definition["curve"], values.get("storage_depth_m") or 0.0,
+                                                    required, lost)
+                    manhole = not_needed and is_manhole(definition["curve"])
+                    ok = ok or manhole
                     storage_sizing[storage_id] = {
                         "volume_m3": capacity, "required_m3": required, "flooding_m3": flooding,
                         "upstream_overflow_m3": spilled, "count_upstream_overflow": count_overflow,
                         "critical_duration_min": governing["duration_min"], "converged": ok,
+                        "not_needed": manhole,
                         "rounds": [{"volume_m3": v, "required_m3": r} for v, r in history[storage_id]],
                         "curve": [list(point) for point in definition["curve"]],
                     }
@@ -11025,7 +11116,14 @@ class SewerSWMMBuilderDialog(QDialog):
                         else:
                             storage_sizing[storage_id] = frozen[storage_id]
                         continue
-                    if not ok:
+                    if manhole:
+                        self.log_msg("Warning: " + not_needed_warning(storage_id, required))
+                    elif not_needed:
+                        done = False
+                        definition["curve"] = manhole_curve(definition["curve"])
+                        self.log_msg("Storage sizing {} - {}: no volume needed, tried as a manhole of {:g} m².".format(
+                            storage_round, storage_id, MIN_STORAGE_AREA_M2))
+                    elif not ok:
                         done = False
                         target = next_storage_volume(history[storage_id])
                         definition["curve"], _factor = resized_curve(definition["curve"], capacity, target, margin=0.0)
@@ -11713,6 +11811,8 @@ class SewerSWMMBuilderDialog(QDialog):
         self.spn_co_flood.setSuffix(" m³/node")
         self.spn_co_flood.setValue(float(memory.get("max_flood_m3", 0.0)))
         form.addRow("Conduits · allowable flooding:", self.spn_co_flood)
+        self.spn_co_v_min, self.spn_co_v_max = velocity_spinboxes()
+        form.addRow("Conduits · velocity (check only):", velocity_row(self.spn_co_v_min, self.spn_co_v_max))
         self.txt_co_diameters = QLineEdit(memory.get(
             "diameters", "0.20, 0.25, 0.30, 0.40, 0.50, 0.60, 0.80, 1.00, 1.20, 1.50, 2.00, 2.50"))
         self.txt_co_diameters.setToolTip(
@@ -11779,11 +11879,14 @@ class SewerSWMMBuilderDialog(QDialog):
             "size_conduits": include.get("conduits:network", False),
             "max_fill_pct": float(self.spn_co_fill.value()),
             "max_flood_m3": float(self.spn_co_flood.value()),
+            "min_velocity_ms": float(self.spn_co_v_min.value()),
+            "max_velocity_ms": float(self.spn_co_v_max.value()),
             "diameters": self.txt_co_diameters.text(),
             "diameters_m": parse_diameter_catalogue(self.txt_co_diameters.text()),
             "write_diameters": self.chk_co_write_diameters.isChecked(),
         }
         self.coordinated_memory = {k: v for k, v in params.items() if k != "duration_list"}
+        save_velocity_limits(params["min_velocity_ms"], params["max_velocity_ms"])
         return params
 
     def _run_coordinated_sizing_from_dialog(self):
@@ -11846,6 +11949,8 @@ class SewerSWMMBuilderDialog(QDialog):
         optimizer_settings = OptimizerSettings(
             max_starts_per_hour=params["max_starts_per_hour"], max_duty_pumps=params["max_duty_pumps"],
             max_fill_pct=params.get("max_fill_pct", 80.0), max_flood_m3=params.get("max_flood_m3", 0.0),
+            min_velocity_ms=params.get("min_velocity_ms", velocity_checks.MIN_VELOCITY_MS),
+            max_velocity_ms=params.get("max_velocity_ms", velocity_checks.MAX_VELOCITY_MS),
             diameters_m=tuple(params.get("diameters_m") or OptimizerSettings().diameters_m))
         progress = QProgressDialog("Preparing coordinated sizing...", "Cancel", 0, 0, self)
         progress.setWindowTitle("Coordinated sizing")
@@ -12112,12 +12217,17 @@ class SewerSWMMBuilderDialog(QDialog):
             caption.setWordWrap(True)
             layout.addWidget(caption)
         if sized:
-            pipes = QTableWidget(len(sized), 4)
-            pipes.setHorizontalHeaderLabels(["Conduit", "Length [m]", "Ø entered [m]", "Ø sized [m]"])
+            velocity = record.get("velocity") or {}
+            pipes = QTableWidget(len(sized), 5)
+            pipes.setHorizontalHeaderLabels(["Conduit", "Length [m]", "Ø entered [m]", "Ø sized [m]", "v max [m/s]"])
             pipes.verticalHeader().setVisible(False)
             for r, c in enumerate(sized):
+                speed = c.get("v_max_ms")
+                flag = {"low": " (low)", "high": " (high)"}.get(
+                    velocity_checks.status(speed, velocity.get("min_ms"), velocity.get("max_ms")), "")
                 for col, value in enumerate((c["id"], "{:.1f}".format(c.get("length_m") or 0.0),
-                                             "{:.3f}".format(c["input_m"]), "{:.3f}".format(c["final_m"]))):
+                                             "{:.3f}".format(c["input_m"]), "{:.3f}".format(c["final_m"]),
+                                             "" if speed is None else "{:.2f}{}".format(speed, flag))):
                     item = QTableWidgetItem(value)
                     item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                     pipes.setItem(r, col, item)
@@ -12199,7 +12309,8 @@ class SewerSWMMBuilderDialog(QDialog):
         dialog.resize(1000, 720)
         layout = QVBoxLayout(dialog)
         status = QLabel("<b>{}</b> · {} SWMM simulations, {} accepted changes".format(
-            "All thresholds met" if record.get("feasible") else "Best solution found: some thresholds are still exceeded",
+            ("All thresholds met" + (" (velocity warnings below)" if record.get("warnings") else ""))
+            if record.get("feasible") else "Best solution found: some thresholds are still exceeded",
             record.get("simulations"), sum(1 for t in record.get("trials") or [] if t.get("accepted"))))
         status.setWordWrap(True)
         layout.addWidget(status)
@@ -12220,6 +12331,12 @@ class SewerSWMMBuilderDialog(QDialog):
         def names(values):
             return ", ".join(values or []) or "-"
 
+        velocity = final.get("velocity") or {}
+
+        def speed_names(metrics, kind):
+            values = (metrics.get("velocity") or {}).get(kind) or {}
+            return ", ".join("{} ({:.2f})".format(k, v) for k, v in sorted(values.items())) or "-"
+
         compare = QTableWidget()
         fill(compare, ["", "Starting model", "Sized model"], [
             ["Flooding above the allowed [m³]", "{:.1f}".format(initial.get("flood_m3") or 0.0),
@@ -12229,17 +12346,33 @@ class SewerSWMMBuilderDialog(QDialog):
              names(final.get("critical_links"))],
             ["Summed excess filling [%]", "{:.1f}".format(initial.get("overload_pct") or 0.0),
              "{:.1f}".format(final.get("overload_pct") or 0.0)],
-        ])
-        compare.setMinimumHeight(175)
-        compare.setMaximumHeight(175)
+        ] + ([
+            ["Conduits below {:g} m/s (self-cleaning)".format(velocity["min_ms"]),
+             speed_names(initial, "slow"), speed_names(final, "slow")],
+            ["Conduits above {:g} m/s".format(velocity["max_ms"]),
+             speed_names(initial, "fast"), speed_names(final, "fast")],
+        ] if velocity else []))
+        height = 175 + (60 if velocity else 0)
+        compare.setMinimumHeight(height)
+        compare.setMaximumHeight(height)
         layout.addWidget(compare)
+        if record.get("warnings"):
+            note = QLabel("<b>Warnings</b><br>" + "<br>".join(
+                "• " + w.replace("&", "&amp;").replace("<", "&lt;") for w in record["warnings"]))
+            note.setWordWrap(True)
+            note.setStyleSheet("color: #a15c00;")
+            layout.addWidget(note)
         if not pumps_only:
             changed = [c for c in record.get("conduits") or [] if c.get("changed")]
             layout.addWidget(QLabel("<b>Conduits changed: {}</b>".format(len(changed))))
             conduits = QTableWidget()
-            fill(conduits, ["Conduit", "Length [m]", "Ø before [m]", "Ø after [m]"],
+            fill(conduits, ["Conduit", "Length [m]", "Ø before [m]", "Ø after [m]", "v max [m/s]"],
                  [[c["id"], "{:.1f}".format(c.get("length_m") or 0.0), "{:.3f}".format(c["old_m"]),
-                   "{:.3f}".format(c["new_m"])] for c in changed])
+                   "{:.3f}".format(c["new_m"]),
+                   "" if c.get("v_max_ms") is None else "{:.2f}{}".format(c["v_max_ms"], {
+                       "low": " (low)", "high": " (high)"}.get(velocity_checks.status(
+                           c["v_max_ms"], velocity.get("min_ms"), velocity.get("max_ms")), ""))]
+                  for c in changed])
             layout.addWidget(conduits, 2)
         pumps = record.get("pumps") or {}
         if pumps:
@@ -15218,7 +15351,16 @@ init();
             if error:
                 self.log_msg(f"Warning: could not save the flow direction style: {error}")
 
-    def _save_extra_link_flow_results(self, inp_file, peaks, included, crs, outdir, add_to_project):
+    def _add_result_layer(self, layer, role, simulation=None, simulation_name=None):
+        """Load a result layer into the group of its simulation (see result_groups)."""
+        from .result_groups import add_result_layer
+        if simulation is None:
+            QgsProject.instance().addMapLayer(layer)
+            return
+        add_result_layer(simulation, layer, role, simulation_name)
+
+    def _save_extra_link_flow_results(self, inp_file, peaks, included, crs, outdir, add_to_project,
+                                      simulation=None, simulation_name=None):
         from .optimizer import InpDocument
         document = InpDocument.read(inp_file)
         points = {row[0].casefold(): QgsPointXY(float(row[1]), float(row[2]))
@@ -15253,10 +15395,14 @@ init();
         QgsVectorFileWriter.writeAsVectorFormat(layer, path, "UTF-8", crs, "GPKG")
         self._save_flow_results_style(layer, path, "SWMM additional link flows")
         if add_to_project:
-            QgsProject.instance().addMapLayer(layer)
+            self._add_result_layer(layer, "max:extra_links", simulation, simulation_name)
         self.log_msg(f"Additional link flow directions saved: {path}")
 
-    def load_swmm_results_to_project(self, cond_layer, nodi_layer, rpt_file, outdir, out_file=None, orifice_defs=None, pump_defs=None, weir_defs=None, inp_file=None, add_to_project=True):
+    def load_swmm_results_to_project(self, cond_layer, nodi_layer, rpt_file, outdir, out_file=None, orifice_defs=None, pump_defs=None, weir_defs=None, inp_file=None, add_to_project=True, simulation=None, simulation_name=None):
+        """Write the maximum results and load them into QGIS, in the layer group
+        named like the simulation (simulation = its archive folder, default outdir)."""
+        if simulation is None:
+            simulation = outdir
         link_results, node_results = self.parse_swmm_rpt_results(rpt_file)
         peaks = {}
         endpoints = {}
@@ -15282,11 +15428,16 @@ init();
             cond_layer,
             "condotte_swmm_risultati",
             [("qmax_lps", QVariant.Double), ("vmax_ms", QVariant.Double), ("hmax_m", QVariant.Double), ("hmax_pct", QVariant.Double),
-             ("qpk_s_lps", QVariant.Double), ("peak_dir", QVariant.Int),
+             ("v_check", QVariant.String), ("qpk_s_lps", QVariant.Double), ("peak_dir", QVariant.Int),
              ("flow_rev", QVariant.Int), ("map_dir", QVariant.Int)]
         )
         cpr = cond_res_layer.dataProvider()
         direction_field = cond_extra[-1]
+        v_min, v_max = velocity_limits()
+        try:  # only CONDUIT rows: orifices, weirs and pumps have no velocity check
+            conduit_speeds = velocity_checks.conduit_velocities(rpt_file)
+        except OSError:
+            conduit_speeds = {}
         source_field_names = cond_layer.fields().names()
         updated_diameter_count = 0
         included = set()
@@ -15322,7 +15473,8 @@ init();
                     elif normalized in ("diam_mm", "dn", "diametro", "d_mm"):
                         attrs[field_index] = optimized_diameter * 1000.0
                 updated_diameter_count += 1
-            attrs += [res.get("qmax_lps"), res.get("vmax_ms"), hmax_m, hmax_pct]
+            attrs += [res.get("qmax_lps"), res.get("vmax_ms"), hmax_m, hmax_pct,
+                      velocity_checks.status(conduit_speeds.get(cond_id), v_min, v_max)]
             key = cond_id.casefold()
             if key in endpoints:
                 included.add(key)
@@ -15348,13 +15500,14 @@ init();
             self.log_msg(f"Diameters updated in the results layer from the final INP: {updated_diameter_count}.")
         self.apply_condotte_results_style(cond_res_layer, direction_field)
         if add_to_project:
-            QgsProject.instance().addMapLayer(cond_res_layer)
+            self._add_result_layer(cond_res_layer, "max:conduits", simulation, simulation_name)
         cond_path = os.path.join(outdir, "condotte_swmm_risultati.gpkg")
         QgsVectorFileWriter.writeAsVectorFormat(cond_res_layer, cond_path, "UTF-8", cond_res_layer.crs(), "GPKG")
         self._save_flow_results_style(cond_res_layer, cond_path, "SWMM conduit results")
         self.log_msg(f"Conduit results GeoPackage saved: {cond_path}")
         if peaks and inp_file and os.path.isfile(inp_file):
-            self._save_extra_link_flow_results(inp_file, peaks, included, nodi_layer.crs(), outdir, add_to_project)
+            self._save_extra_link_flow_results(inp_file, peaks, included, nodi_layer.crs(), outdir, add_to_project,
+                                               simulation, simulation_name)
 
         # Node layer with flooding results. Nodes missing from Node Flooding Summary have zero volume.
         nodi_res_layer, nodi_extra = self.make_memory_layer_like(
@@ -15391,7 +15544,7 @@ init();
         nodi_res_layer.updateExtents()
         self.apply_nodi_results_style(nodi_res_layer)
         if add_to_project:
-            QgsProject.instance().addMapLayer(nodi_res_layer)
+            self._add_result_layer(nodi_res_layer, "max:nodes", simulation, simulation_name)
         nodi_path = os.path.join(outdir, "nodi_swmm_risultati.gpkg")
         QgsVectorFileWriter.writeAsVectorFormat(nodi_res_layer, nodi_path, "UTF-8", nodi_res_layer.crs(), "GPKG")
         self.log_msg(f"Node results GeoPackage saved: {nodi_path}")

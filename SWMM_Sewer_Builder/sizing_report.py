@@ -128,6 +128,10 @@ WARNINGS_IT = (
      "Invaso {}: tempo di svuotamento {} h dopo la fine della pioggia (D {}), oltre il limite di {} h."),
     (r"Storage (.+?): (.+?) m³ stay in the storage below its outlets and never drain\.",
      "Invaso {}: {} m³ restano nell'invaso sotto le uscite e non si svuotano mai."),
+    (r"Storage (.+?): no storage volume is needed \(required (.+?) m³\): it is kept as a manhole of (.+?) m² "
+     r"and only its outlet limits the flow\.",
+     "Invaso {}: non serve volume di invaso (richiesti {} m³): resta un pozzetto di {} m² e la portata è limitata "
+     "solo dalla sua bocca di uscita."),
     (r"Storage (.+?): the critical duration is the longest one tested \((.+?)\): add longer durations to be sure "
      r"it is the real maximum\.",
      "Invaso {}: la durata critica è la più lunga provata ({}): aggiungere durate più lunghe per essere certi del "
@@ -138,6 +142,18 @@ WARNINGS_IT = (
      "massimo."),
     (r"Conduits above the (.+?) % filling limit with the Chicago storm: (.+?)\.",
      "Condotte oltre il riempimento limite del {} % con la pioggia Chicago: {}."),
+    (r"Conduits below the (.+?) m/s self-cleaning velocity with the Chicago storm: (.+?)\.",
+     "Condotte sotto la velocità di autopulizia di {} m/s con la pioggia Chicago: {}."),
+    (r"Conduits above the (.+?) m/s maximum velocity with the Chicago storm: (.+?)\.",
+     "Condotte oltre la velocità massima di {} m/s con la pioggia Chicago: {}."),
+    (r"Conduits below the (.+?) m/s self-cleaning velocity with the design storm: (.+?)\.",
+     "Condotte sotto la velocità di autopulizia di {} m/s con la pioggia di progetto: {}."),
+    (r"Conduits above the (.+?) m/s maximum velocity with the design storm: (.+?)\.",
+     "Condotte oltre la velocità massima di {} m/s con la pioggia di progetto: {}."),
+    (r"Conduits below the (.+?) m/s self-cleaning velocity with the simulated storm: (.+?)\.",
+     "Condotte sotto la velocità di autopulizia di {} m/s con la pioggia simulata: {}."),
+    (r"Conduits above the (.+?) m/s maximum velocity with the simulated storm: (.+?)\.",
+     "Condotte oltre la velocità massima di {} m/s con la pioggia simulata: {}."),
     (r"Conduits already at the largest diameter of the catalogue \((.+?) m\): (.+?)\.",
      "Condotte già al diametro più grande del catalogo ({} m): {}."),
     (r"Conduits not sized in the last pass: (.+)", "Condotte non dimensionate nell'ultima passata: {}"),
@@ -866,6 +882,10 @@ def build_storage(record, folder, lang="en"):
             text = r.t("storage <b>{}</b>: required volume <b>{}</b>, volume in the model {}",
                        "invaso <b>{}</b>: volume richiesto <b>{}</b>, volume nel modello {}").format(
                 r.esc(name), r.n(required, 1, "m³"), r.n(capacity, 1, "m³"))
+        if done and done.get("not_needed"):
+            from .storage_verification import MIN_STORAGE_AREA_M2
+            text += r.t(" (no volume needed: kept as a manhole of {})",
+                        " (non serve volume: resta un pozzetto di {})").format(r.n(MIN_STORAGE_AREA_M2, 1, "m²"))
         if crit:
             text += r.t(", critical duration {}", ", durata critica {}").format(r.dur_label(crit["duration_min"]))
         lead.append(text)
@@ -1118,7 +1138,16 @@ def build_optimization(record, folder, lang="en"):
          r.n(initial.get("overload_pct"), 1), r.n(final.get("overload_pct"), 1)],
         [r.t("Routing continuity error [%]", "Errore di continuità [%]"),
          r.n(initial.get("continuity_error_pct"), 2), r.n(final.get("continuity_error_pct"), 2)],
-    ])
+    ] + ([
+        [r.t("Conduits below the self-cleaning velocity", "Condotte sotto la velocità di autopulizia"),
+         r.esc(", ".join(initial.get("slow_links") or []) or "-"),
+         r.esc(", ".join(final.get("slow_links") or []) or "-")],
+        [r.t("Conduits above the maximum velocity", "Condotte oltre la velocità massima"),
+         r.esc(", ".join(initial.get("fast_links") or []) or "-"),
+         r.esc(", ".join(final.get("fast_links") or []) or "-")],
+    ] if final.get("velocity") else []))
+    if record.get("warnings"):
+        r.bullets([r.warning(w) for w in record["warnings"]], "warn")
     if not pumps_only:
         r.h2(r.t("Conduits", "Condotte"))
         if conduits:
@@ -1129,6 +1158,8 @@ def build_optimization(record, folder, lang="en"):
                      r.t("Ø after [m]", "Ø dopo [m]"), r.t("Change", "Modifica")], rows, numeric=(1, 2, 3))
         else:
             r.p(r.t("No conduit diameter changed.", "Nessun diametro modificato."))
+        velocity_section(r, final.get("velocity"), r.t("Sized model", "Modello dimensionato"),
+                         [c["id"] for c in conduits])
     if pumps:
         r.h2(r.t("Pump stations", "Sollevamenti"))
         rows = []
@@ -1181,6 +1212,68 @@ def build_optimization(record, folder, lang="en"):
     files_section(r, folder, [(r.t("Sized model", "Modello dimensionato"), record.get("best_inp")),
                               (r.t("Starting model", "Modello di partenza"), source)])
     return r
+
+
+# ------------------------------------------------------ conduit velocities --
+ORANGE = QColor("#c46a00")
+
+
+def velocity_section(r, velocity, storm, changed_ids=(), heading=True):
+    """Maximum velocity of every conduit against the self-cleaning minimum
+    and the maximum (velocity_checks.check_velocities() record)."""
+    if not velocity or not velocity.get("velocities"):
+        return
+    speeds = velocity["velocities"]
+    low, high = velocity.get("min_ms") or 0.0, velocity.get("max_ms") or 0.0
+    slow, fast = velocity.get("slow") or {}, velocity.get("fast") or {}
+    if heading:
+        r.h3(r.t("Conduit velocities", "Velocità nelle condotte"))
+    r.kv([
+        (r.t("Limits", "Limiti"), "{} · {}".format(
+            r.t("min {} (self-cleaning)", "min {} (autopulizia)").format(r.n(low, 2, "m/s")) if low
+            else r.t("no minimum", "nessun minimo"),
+            r.t("max {}", "max {}").format(r.n(high, 2, "m/s")) if high else r.t("no maximum", "nessun massimo"))),
+        (r.t("Maximum velocity, lowest – highest", "Velocità massima, minima – massima"), "{} – {}".format(
+            r.n(velocity.get("lowest"), 2), r.n(velocity.get("highest"), 2, "m/s"))),
+        (r.t("Below the minimum · above the maximum", "Sotto il minimo · oltre il massimo"),
+         "<b>{}</b> · <b>{}</b> {}".format(len(slow), len(fast), r.t("of {} conduits", "su {} condotte").format(
+             len(speeds)))),
+    ])
+    ordered = sorted(speeds.items(), key=lambda kv: -kv[1])
+    shown = ordered if len(ordered) <= 40 else ordered[:20] + ordered[-20:]
+    changed_ids = set(changed_ids or ())
+    lines = []
+    if low:
+        lines.append((r.t("Self-cleaning minimum", "Minimo di autopulizia"), ORANGE, low))
+    if high:
+        lines.append((r.t("Maximum", "Massimo"), RED, high))
+    image = bar_chart([c for c, _v in shown], [v for _c, v in shown],
+                      [RED if c in fast else (ORANGE if c in slow else (PURPLE if c in changed_ids else BLUE))
+                       for c, _v in shown],
+                      r.t("Max velocity [m/s]", "Velocità massima [m/s]"), lines,
+                      [(r.t("Within the limits", "Entro i limiti"), BLUE)]
+                      + ([(r.t("Within the limits, diameter changed", "Entro i limiti, diametro modificato"), PURPLE)]
+                         if changed_ids else [])
+                      + [(r.t("Too slow", "Troppo lenta"), ORANGE), (r.t("Too fast", "Troppo veloce"), RED)])
+    r.image(image, r.t("{}: maximum velocity of the conduits{}.", "{}: velocità massima delle condotte{}.").format(
+        storm, r.t(" (the 20 fastest and the 20 slowest of {})", " (le 20 più veloci e le 20 più lente su {})").format(
+            len(ordered)) if len(shown) < len(ordered) else ""), width_pct=92)
+    outside = [(c, v, r.t("below the minimum", "sotto il minimo")) for c, v in sorted(slow.items())] + \
+              [(c, v, r.t("above the maximum", "oltre il massimo")) for c, v in sorted(fast.items())]
+    if outside:
+        r.table([r.t("Conduit", "Condotta"), r.t("Max velocity [m/s]", "Velocità massima [m/s]"),
+                 r.t("Check", "Verifica")],
+                [[r.esc(c), r.n(v, 2), text] for c, v, text in outside], numeric=(1,))
+    r.p(r.t("The velocity is checked, not sized: it depends mostly on the slope. A conduit too slow needs a "
+            "steeper slope (or a smaller diameter where the filling allows it); a conduit too fast needs drops "
+            "that lower the slope or a wear-resistant material. With the design storm the self-cleaning check is "
+            "a necessary condition: a conduit that does not reach the minimum at the design peak never cleans "
+            "itself.",
+            "La velocità è verificata, non dimensionata: dipende soprattutto dalla pendenza. Una condotta troppo "
+            "lenta richiede più pendenza (o un diametro minore dove il riempimento lo consente); una troppo veloce "
+            "richiede salti di fondo che riducano la pendenza o un materiale resistente all'abrasione. Con la "
+            "pioggia di progetto la verifica di autopulizia è una condizione necessaria: una condotta che non "
+            "raggiunge il minimo al picco di progetto non si autopulisce mai."), "small")
 
 
 # --------------------------------------------------- charts of a structure --
@@ -1813,6 +1906,8 @@ def _coordinated_conduits(r, record, check, detail, params):
                            "Pioggia Chicago, diametri finali: riempimento massimo delle condotte{}.").format(
             r.t(" (the {} fullest of {})", " (le {} più piene su {})").format(len(shown), len(ordered))
             if len(ordered) > len(shown) else ""), width_pct=92)
+    velocity_section(r, record.get("velocity"), r.t("Chicago storm, final diameters", "Pioggia Chicago, diametri finali"),
+                     [c["id"] for c in changed])
     rounds = detail.get("rounds") or []
     if rounds:
         r.h3(r.t("Conduit sizing in every pass", "Dimensionamento delle condotte in ogni passata"))
@@ -2017,6 +2112,8 @@ def build_coordinated(record, folder, lang="en"):
             r.n(metrics.get("flood_m3"), 1, "m³"),
             " ({})".format(r.esc(", ".join(metrics.get("flooded_nodes") or []))) if metrics.get("flooded_nodes") else "",
             r.esc(", ".join(metrics.get("critical_links") or []) or r.t("none", "nessuna"))))
+    if not any(item.get("kind") == "conduits" for item in record.get("structures") or []):
+        velocity_section(r, record.get("velocity"), r.t("Chicago storm, final sizes", "Pioggia Chicago, dimensioni finali"))
     if record.get("changed"):
         r.p(r.t("The final sizes were written into the model as a new revision (Manual SWMM additions).",
                 "Le dimensioni finali sono state scritte nel modello come nuova revisione (Manual SWMM additions)."),

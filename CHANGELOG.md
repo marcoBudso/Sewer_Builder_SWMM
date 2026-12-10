@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Two-segment IDF (LSPP) curve: tab 3 can take separate a, n for storms
+  shorter than 1 h (a, n above apply from 1 h on). Every design storm uses it:
+  rectangular storms take the depth of their own segment, the Chicago
+  hyetograph is built from the whole curve (its central part follows the
+  short-duration segment). A warning shows when the two segments are more
+  than 5 % apart at 1 h. Scenarios, archived settings and reports keep both
+  segments; older scenarios open with one segment.
+- Storage emptying time: the storage verification and the coordinated sizing
+  check that every storage is empty (back within 5 % of the stored volume)
+  within a maximum time from the end of the rain, 48 h by default (0 = no
+  check). The runs go on after the rain for that time plus a margin (60 h for
+  48 h); the coordinated sizing extends only its final rectangular runs. The
+  slowest duration, a volume left below the outlets that never drains, and
+  warnings are shown in the verification window, the coordinated summary,
+  the CSV and the PDF reports (English and Italian).
 - Coordinated sizing: new role "Storage emptied by pumps" for a storage with
   pumps leaving it. The storage is sized like a detention storage with the
   rectangular storms; its pumps are its outlet and their curves are scaled

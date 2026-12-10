@@ -155,6 +155,14 @@ def test_weir_and_storage_are_sized_consistently(tmp_path):
     assert storage["max_level"] <= crest + 0.02
     assert storage["orifices"]["OR1"] <= 30.0 * (1 + sv.ORIFICE_TOLERANCE)
     assert storage["flooding_m3"] < 0.01
+    # The final runs go on 60 h after the rain to check the emptying (48 h limit by default).  This
+    # storage is wide and shallow (below the weir crest) with a small orifice: it is still not empty.
+    emptying = storage["emptying"]
+    assert emptying["limit_h"] == 48.0 and emptying["after_rain_h"] == pytest.approx(60.0, abs=0.05)
+    assert all("emptied" in d for d in storage["durations"])
+    assert not emptying["emptied"]
+    assert "Storage N4: not empty 60.0 h after the end of the rain (D {}), emptying limit 48 h.".format(
+        sv.hours_label(emptying["duration_min"])) in result["warnings"]
     detail = result["details"]["storage:N4"]
     assert detail["limited_by_weir"] == "W1" and detail["converged"]
     # The useful volume below the crest holds the critical storm.

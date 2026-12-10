@@ -86,11 +86,172 @@ def parse_durations(text):
     return sorted(durations)
 
 
-def rectangular_storm(a, n, duration_min):
-    """Total depth [mm] and constant intensity [mm/h] of the rectangular storm."""
+def rectangular_storm(a, n, duration_min=None):
+    """Total depth [mm] and constant intensity [mm/h] of the rectangular storm.
+
+    Either ``rectangular_storm(a, n, duration_min)`` for the one-segment curve
+    h = a·D^n, or ``rectangular_storm(idf, duration_min)`` with an idf.Idf
+    (one or two segments)."""
+    if hasattr(a, "rectangular"):
+        return a.rectangular(n if duration_min is None else duration_min)
     duration_h = max(float(duration_min) / 60.0, 1e-9)
     depth = float(a) * duration_h ** float(n)
     return depth, depth / duration_h
+
+
+# ------------------------------------------------------------- emptying --
+
+DEFAULT_EMPTYING_LIMIT_H = 48.0
+EMPTY_FRACTION = 0.05      # empty: back within 5 % of the stored volume
+
+
+def emptying_window_hours(limit_h):
+    """Hours to simulate after the rain to see whether a storage empties
+    within ``limit_h``: the limit plus a margin (at least 2 h)."""
+    limit_h = float(limit_h or 0.0)
+    if limit_h <= 0:
+        return 0.0
+    return limit_h + max(2.0, 0.25 * limit_h)
+
+
+def emptying_time(volumes, step_s, rain_end_s=None, outflow=None):
+    """Emptying of a storage from its volume series [m³] (one value per report
+    step, the first at ``step_s``).
+
+    The storage is empty when its volume is back within 5 % of the stored
+    volume above the base: the volume before the storm or, when the storage
+    keeps a volume that no outlet drains (outlet above the bottom, pumps
+    stopped at their stop level: no outflow and a flat volume in the last
+    hour), that residual volume.  The time is counted from the end of the
+    rain (from the volume peak when ``rain_end_s`` is None).
+
+    Returns {"emptying_h": hours or None if the storage is still not empty at
+    the end of the run, "emptied": bool, "residual_m3", "after_rain_h": hours
+    simulated after the rain}."""
+    count = len(volumes)
+    if not count:
+        return {"emptying_h": None, "emptied": False, "residual_m3": 0.0, "after_rain_h": 0.0}
+    peak = max(range(count), key=lambda i: volumes[i])
+    start = min(volumes[:peak + 1])
+    base = start
+    tail = max(2, int(3600 // max(step_s, 1)))
+    if count > tail and outflow is not None:
+        last = volumes[-tail:]
+        stuck = max(outflow[-tail:], default=0.0) <= 0.01 and max(last) - min(last) <= 0.001 * volumes[peak]
+        if stuck and volumes[-1] > start:
+            base = volumes[-1]
+    residual = base - start
+    origin = rain_end_s if rain_end_s is not None else (peak + 1) * step_s
+    after_rain_h = max(0.0, (count * step_s - origin) / 3600.0)
+    stored = volumes[peak] - base
+    if stored <= 0.05:
+        return {"emptying_h": 0.0, "emptied": True, "residual_m3": residual, "after_rain_h": after_rain_h}
+    threshold = base + EMPTY_FRACTION * stored
+    for i in range(peak, count):
+        if volumes[i] <= threshold:
+            return {"emptying_h": max(0.0, ((i + 1) * step_s - origin) / 3600.0), "emptied": True,
+                    "residual_m3": residual, "after_rain_h": after_rain_h}
+    return {"emptying_h": None, "emptied": False, "residual_m3": residual, "after_rain_h": after_rain_h}
+
+
+def slowest_emptying(runs, storage_id):
+    """(values, duration_min) of the storm after which ``storage_id`` takes
+    the longest to empty (a storage never emptied counts as the slowest)."""
+    best = (None, None, -1.0)
+    for run in runs:
+        values = (run.get("storages") or {}).get(storage_id)
+        if not values or "emptied" not in values:
+            continue
+        key = float("inf") if not values["emptied"] else values.get("emptying_h") or 0.0
+        if best[0] is None or key > best[2]:
+            best = (values, run["duration_min"], key)
+    return best[:2]
+
+
+def emptying_warnings(storage_id, values, duration_min, limit_h):
+    """English warnings (translated in the reports) on the emptying time."""
+    if not values or not limit_h or "emptied" not in values:
+        return []
+    warnings = []
+    if not values["emptied"]:
+        warnings.append("Storage {}: not empty {:.1f} h after the end of the rain (D {}), emptying limit {:g} h."
+                        .format(storage_id, values["after_rain_h"], hours_label(duration_min), limit_h))
+    elif values["emptying_h"] > limit_h:
+        warnings.append("Storage {}: emptying time {:.1f} h after the end of the rain (D {}), above the "
+                        "limit of {:g} h.".format(storage_id, values["emptying_h"], hours_label(duration_min),
+                                                  limit_h))
+    if values.get("residual_m3", 0.0) > 0.5:
+        warnings.append("Storage {}: {:.1f} m³ stay in the storage below its outlets and never drain."
+                        .format(storage_id, values["residual_m3"]))
+    return warnings
+
+
+def rain_end_seconds(document):
+    """Seconds from the start of the simulation to the end of the rain: the
+    time of the entry that follows the last positive intensity of the rain
+    time series (None when the INP has no rain series)."""
+    import datetime
+
+    options = {t[0].upper(): t[1] for _i, t, _c in document.rows("OPTIONS") if len(t) >= 2}
+
+    def stamp(date, time):
+        for fmt in ("%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M"):
+            try:
+                return datetime.datetime.strptime("{} {}".format(date, time), fmt)
+            except ValueError:
+                continue
+        return None
+
+    start = stamp(options.get("START_DATE", ""), options.get("START_TIME", "00:00:00"))
+    entries = []
+    for _i, t, _c in document.rows("TIMESERIES"):
+        if len(t) >= 4 and start is not None:
+            when = stamp(t[1], t[2])
+            if when is None:
+                continue
+            seconds = (when - start).total_seconds()
+        elif len(t) == 3:
+            hh, _sep, mm = t[1].partition(":")
+            try:
+                seconds = float(hh) * 3600.0 + float(mm or 0) * 60.0
+            except ValueError:
+                continue
+        else:
+            continue
+        try:
+            entries.append((seconds, float(t[-1])))
+        except ValueError:
+            continue
+    entries.sort()
+    last = max((i for i, (_s, value) in enumerate(entries) if value > 0), default=None)
+    if last is None:
+        return None
+    return entries[last + 1][0] if last + 1 < len(entries) else entries[last][0]
+
+
+def extend_after_rain(document, hours_after_rain):
+    """Make the run of ``document`` (an InpDocument) last at least
+    ``hours_after_rain`` after the end of the rain.  Returns True if the end
+    was moved."""
+    import datetime
+
+    rain_end = rain_end_seconds(document)
+    if rain_end is None or not hours_after_rain:
+        return False
+    options = {t[0].upper(): t[1] for _i, t, _c in document.rows("OPTIONS") if len(t) >= 2}
+    try:
+        start = datetime.datetime.strptime("{} {}".format(options["START_DATE"], options.get("START_TIME", "00:00:00")),
+                                           "%m/%d/%Y %H:%M:%S")
+        end = datetime.datetime.strptime("{} {}".format(options["END_DATE"], options.get("END_TIME", "00:00:00")),
+                                         "%m/%d/%Y %H:%M:%S")
+    except (KeyError, ValueError):
+        return False
+    wanted = start + datetime.timedelta(seconds=rain_end + float(hours_after_rain) * 3600.0)
+    if wanted <= end:
+        return False
+    document.set_option("END_DATE", wanted.strftime("%m/%d/%Y"))
+    document.set_option("END_TIME", wanted.strftime("%H:%M:%S"))
+    return True
 
 
 def _storage_layout(inp_path):
@@ -116,7 +277,7 @@ def _storage_layout(inp_path):
             for section in ("CONDUITS", "PUMPS", "ORIFICES", "WEIRS", "OUTLETS")
             for _, tokens, _ in document.rows(section)}
     weirs = {tokens[0].casefold() for _, tokens, _ in document.rows("WEIRS")}
-    return storages, ends, weirs
+    return storages, ends, weirs, rain_end_seconds(document)
 
 
 def upstream_nodes(ends, storage):
@@ -138,17 +299,20 @@ def bypass_weirs(ends, weirs, storage):
                   and ends[link][1] not in upstream | {storage})
 
 
-def storage_maxima(inp_path, out_path):
+def storage_maxima(inp_path, out_path, rain_end_s=None):
     """Maximum stored volume, depth and outflow of every storage unit.
 
     Returns {storage_id: {...}} with volumes in m³, depths in m, flows in L/s,
     and the elapsed time [s] of the volume peak.  Values come from the binary
-    SWMM output, so they are not rounded like the RPT summary tables.
+    SWMM output, so they are not rounded like the RPT summary tables.  The
+    emptying time (see emptying_time) is counted from ``rain_end_s``.
     """
     from swmm.toolkit import output, shared_enum
     from .flow_direction import FLOW_TO_LPS
 
-    storages, ends, weirs = _storage_layout(inp_path)
+    storages, ends, weirs, rain_end = _storage_layout(inp_path)
+    if rain_end_s is None:
+        rain_end_s = rain_end
     if not storages:
         return {}
     handle = output.init()
@@ -203,6 +367,7 @@ def storage_maxima(inp_path, out_path):
                     spilled[i] += max(0.0, value)
             peak = max(range(count), key=lambda i: volume[i])
             capacity = layout["capacity"]
+            emptying = emptying_time(volume, step, rain_end_s, outlet)
             results[name] = {
                 "max_volume_m3": volume[peak],
                 "max_depth_m": max(depth),
@@ -218,6 +383,7 @@ def storage_maxima(inp_path, out_path):
                 "capacity_m3": capacity,
                 "filled_pct": 100.0 * volume[peak] / capacity if capacity else None,
                 "storage_depth_m": layout["max_depth"] * length,
+                **emptying,
             }
         return results
     finally:
@@ -317,7 +483,9 @@ CSV_COLUMNS = (
     ("time_of_max_s", "Time of max [s]"), ("outlet_lps", "Outlet max [L/s]"),
     ("backflow_lps", "Backflow upstream max [L/s]"), ("reverse_inflow_lps", "Inflow through outlet max [L/s]"),
     ("upstream_overflow_m3", "Spilled upstream [m3]"),
-    ("flooding_m3", "Flooding [m3]"), ("capacity_m3", "Capacity [m3]"), ("critical", "Critical"),
+    ("flooding_m3", "Flooding [m3]"), ("capacity_m3", "Capacity [m3]"),
+    ("emptying_h", "Emptying time after rain [h]"), ("residual_m3", "Volume never drained [m3]"),
+    ("critical", "Critical"),
 )
 
 
@@ -346,6 +514,8 @@ def write_csv(path, runs, orifices=()):
                 value = row.get(key)
                 if key == "critical":
                     values.append("yes" if value else "")
+                elif key == "emptying_h" and row.get("emptied") is False:
+                    values.append("not empty")
                 elif isinstance(value, float):
                     values.append(f"{value:.3f}")
                 else:

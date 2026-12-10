@@ -3691,9 +3691,43 @@ class SewerSWMMBuilderDialog(QDialog):
         self.spn_ch_r.setValue(0.40)
         self.spn_ch_r.setToolTip("r=0.40 means the peak occurs at 40% of the event duration.")
         l_chicago.addWidget(self.spn_ch_r, 1, 3)
-        lbl_ch_note = QLabel('Rectangular: h=a·D^n, i=h/D. Chicago Keifer-Chu: i_b=n·a·(θ_b/r)^(n-1), i_a=n·a·(θ_a/(1-r))^(n-1). The TIMESERIES always starts from t=0 with zero rainfall.')
+        self.chk_lspp_two_segment = QCheckBox("Two-segment IDF curve: different a, n for durations below 1 h")
+        self.chk_lspp_two_segment.setToolTip(
+            "On: a and n above apply to storms of 1 h or longer, the values below to storms shorter than 1 h. "
+            "Used by every storm of the plugin: rectangular storms of each duration and the Chicago "
+            "hyetograph (whose central part follows the short-duration segment).")
+        l_chicago.addWidget(self.chk_lspp_two_segment, 2, 0, 1, 4)
+        self.lbl_ch_a_short = QLabel("a LSPP D < 1 h [mm]")
+        l_chicago.addWidget(self.lbl_ch_a_short, 3, 0)
+        self.spn_ch_a_short = QDoubleSpinBox()
+        self.spn_ch_a_short.setRange(0.001, 10000.0)
+        self.spn_ch_a_short.setDecimals(3)
+        self.spn_ch_a_short.setValue(46.0)
+        self.spn_ch_a_short.setToolTip("Parameter a of the IDF curve for storms shorter than 1 hour.")
+        l_chicago.addWidget(self.spn_ch_a_short, 3, 1)
+        self.lbl_ch_n_short = QLabel("n LSPP D < 1 h [-]")
+        l_chicago.addWidget(self.lbl_ch_n_short, 3, 2)
+        self.spn_ch_n_short = QDoubleSpinBox()
+        self.spn_ch_n_short.setRange(0.001, 0.999)
+        self.spn_ch_n_short.setDecimals(3)
+        self.spn_ch_n_short.setSingleStep(0.01)
+        self.spn_ch_n_short.setValue(0.487)
+        self.spn_ch_n_short.setToolTip("Parameter n of the IDF curve for storms shorter than 1 hour.")
+        l_chicago.addWidget(self.spn_ch_n_short, 3, 3)
+        self.lbl_lspp_jump = QLabel()
+        self.lbl_lspp_jump.setWordWrap(True)
+        self.lbl_lspp_jump.setStyleSheet("color: #b52742;")
+        l_chicago.addWidget(self.lbl_lspp_jump, 4, 0, 1, 4)
+        for widget in (self.chk_lspp_two_segment, self.spn_ch_a, self.spn_ch_n, self.spn_ch_a_short,
+                       self.spn_ch_n_short):
+            (widget.toggled if widget is self.chk_lspp_two_segment else widget.valueChanged).connect(
+                self._update_lspp_segments)
+        lbl_ch_note = QLabel('Rectangular: h=a·D^n, i=h/D. Chicago Keifer-Chu: i_b=n·a·(θ_b/r)^(n-1), i_a=n·a·(θ_a/(1-r))^(n-1). '
+                             'Two segments: a, n of the segment of each duration (short segment for D < 1 h). '
+                             'The TIMESERIES always starts from t=0 with zero rainfall.')
         lbl_ch_note.setWordWrap(True)
-        l_chicago.addWidget(lbl_ch_note, 2, 0, 1, 4)
+        l_chicago.addWidget(lbl_ch_note, 5, 0, 1, 4)
+        self._update_lspp_segments()
         l_rain_box.addWidget(box_chicago)
 
         row_rain_preview = QHBoxLayout()
@@ -3738,11 +3772,26 @@ class SewerSWMMBuilderDialog(QDialog):
             "volume is added to the required volume, like flooding at the storage. Untick it for "
             "designed overflows, e.g. a first-flush tank with a bypass weir.")
         l_storage_check.addWidget(self.chk_storage_count_overflow)
+        row_emptying = QHBoxLayout()
+        row_emptying.addWidget(QLabel("Maximum emptying time after the rain [h]:"))
+        self.spn_storage_emptying_h = QDoubleSpinBox()
+        self.spn_storage_emptying_h.setRange(0.0, 720.0)
+        self.spn_storage_emptying_h.setDecimals(1)
+        self.spn_storage_emptying_h.setValue(48.0)
+        self.spn_storage_emptying_h.setSpecialValueText("no check")
+        self.spn_storage_emptying_h.setToolTip(
+            "Every storage must be empty (back within 5 % of its stored volume) within this time from the "
+            "end of the rain, for every duration. The runs go on after the rain for this time plus a margin "
+            "(at least the post-rainfall time of tab 3), so that the emptying can be seen. 0 = no check.")
+        row_emptying.addWidget(self.spn_storage_emptying_h)
+        row_emptying.addStretch()
+        l_storage_check.addLayout(row_emptying)
         lbl_storage_check = QLabel(
             "Storm type: rectangular, i.e. constant intensity. For each duration D [h] the depth "
-            "comes from the IDF/LSPP curve of tab 3, h = a·D^n [mm], and falls at the constant "
-            "intensity i = h/D [mm/h] from the start to the end of the storm; after the storm "
-            "the simulation continues without rain for the hours set in tab 3. The storm type "
+            "comes from the IDF/LSPP curve of tab 3, h = a·D^n [mm] (a, n of the segment of D when the "
+            "curve has two segments), and falls at the constant intensity i = h/D [mm/h] from the start to "
+            "the end of the storm; after the storm the simulation continues without rain for the maximum "
+            "emptying time plus a margin (at least the hours set in tab 3). The storm type "
             "selected in tab 3 (Chicago, etc.) is ignored here. The runs use the same network, "
             "storage nodes, orifices (flow limits) and pumps as Run SWMM, and each duration is "
             "archived as a simulation, so it can be opened in the temporal map."
@@ -4811,7 +4860,8 @@ class SewerSWMMBuilderDialog(QDialog):
     _addition_lists = ("storage_definitions", "orifice_definitions", "weir_definitions",
                        "pump_definitions", "manual_link_definitions")
     _scenario_numbers = ("spn_duration", "spn_rain_step", "spn_post_rain_hours", "spn_ch_a",
-                         "spn_ch_b", "spn_ch_n", "spn_ch_r", "spn_imperv", "spn_slope",
+                         "spn_ch_b", "spn_ch_n", "spn_ch_r", "spn_ch_a_short", "spn_ch_n_short",
+                         "spn_imperv", "spn_slope",
                          "spn_coeff_roofs", "spn_coeff_roads", "spn_curve_number",
                          "spn_cn_drying_days", "spn_roughness")
     _scenario_modes = ("cmb_rain_type", "cmb_pervious_runoff", "cmb_imperv_mode")
@@ -4969,6 +5019,7 @@ class SewerSWMMBuilderDialog(QDialog):
         settings.update({key: getattr(self, key).currentIndex() for key in self._scenario_modes})
         settings.update({key: getattr(self, key).currentData() for key in self._scenario_layers})
         cn_layer = self.cmb_cn_layer.currentLayer()
+        settings.update(lspp_two_segment=self.chk_lspp_two_segment.isChecked())
         settings.update(outfall=self.txt_outfall.text(), stage_mode=self.cmb_main_outfall_mode.currentText(),
                         stage=self.txt_outfall_fixed_stage.text(), slope_dtm=self.chk_slope_dtm.isChecked(),
                         cn_layer=cn_layer.id() if cn_layer else None, cn_field=self.cmb_cn_field.currentField(),
@@ -4995,7 +5046,9 @@ class SewerSWMMBuilderDialog(QDialog):
             if layer_id and index < 0:
                 missing.append(key.removeprefix("cmb_"))
         for key in self._scenario_numbers:
-            getattr(self, key).setValue(settings[key])
+            if key in settings:  # older scenarios have no short-duration IDF segment
+                getattr(self, key).setValue(settings[key])
+        self.chk_lspp_two_segment.setChecked(bool(settings.get("lspp_two_segment", False)))
         for key in self._scenario_modes:
             getattr(self, key).setCurrentIndex(settings[key])
         self.txt_simulation_name.clear()
@@ -10776,10 +10829,12 @@ class SewerSWMMBuilderDialog(QDialog):
             MANIFEST, ORIFICE_TOLERANCE, MAX_SIZING_ROUNDS, MAX_STORAGE_ROUNDS, critical_runs,
             governing_runs, hours, hours_label, limited_orifices, next_storage_volume, rectangular_storm,
             lost_volume, required_volume, resized_curve, storage_converged, storage_maxima, stuck_overflow,
-            write_csv)
+            write_csv, emptying_window_hours, emptying_warnings, slowest_emptying, DEFAULT_EMPTYING_LIMIT_H)
 
-        a = float(self.spn_ch_a.value())
-        n = float(self.spn_ch_n.value())
+        curve = self._idf()
+        a, n = curve.a, curve.n
+        emptying_limit = float(self.spn_storage_emptying_h.value()) if hasattr(self, "spn_storage_emptying_h") \
+            else DEFAULT_EMPTYING_LIMIT_H
         crs_wkt = nodi_layer.crs().toWkt()
         model = list(model)
         model[5] = copy.deepcopy(model[5])
@@ -10787,8 +10842,13 @@ class SewerSWMMBuilderDialog(QDialog):
         limits = limited_orifices(orifices)
         sizing_root = Path(base) / "orifice_sizing"
         self.log_msg(
-            "Storage verification: {} rectangular (constant-intensity) storms from IDF h = {:g}·D^{:g} "
-            "(durations {} h).".format(len(durations), a, n, ", ".join(hours(d) for d in durations)))
+            "Storage verification: {} rectangular (constant-intensity) storms from IDF {} "
+            "(durations {} h).".format(len(durations), curve.formula(), ", ".join(hours(d) for d in durations)))
+        if emptying_limit > 0:
+            self.log_msg("Emptying check: every storage must empty within {:g} h of the end of the rain; "
+                         "each run goes on for {:g} h after the rain.".format(
+                             emptying_limit, max(self.spn_post_rain_hours.value(),
+                                                 emptying_window_hours(emptying_limit))))
         if limits:
             self.log_msg("Orifices sized with the storage (one diameter for every duration): {}.".format(
                 ", ".join(f"{link} Qlim {qmax:g} L/s" for link, qmax in limits.items())))
@@ -10819,10 +10879,12 @@ class SewerSWMMBuilderDialog(QDialog):
                 args = list(model)
                 args[6] = copy.deepcopy(orifices)
                 self._storm_override = ("Rectangular", duration)
+                self._post_rain_min_hours = emptying_window_hours(emptying_limit)
                 try:
                     inp_text = self.build_inp(*args)
                 finally:
                     self._storm_override = None
+                    self._post_rain_min_hours = None
                 with open(inp_file, "w", encoding="utf-8") as handle:
                     handle.write(inp_text)
                 rpt_file, out_file = inp_file[:-4] + ".rpt", inp_file[:-4] + ".out"
@@ -10983,7 +11045,7 @@ class SewerSWMMBuilderDialog(QDialog):
             warnings = []
             for run in runs:
                 duration = run["duration_min"]
-                depth, intensity = rectangular_storm(a, n, duration)
+                depth, intensity = rectangular_storm(curve, duration)
                 folder = new_archive(results_root, "Simulations", f"{name}-D{hours(duration)}h")
                 for key in ("inp", "rpt", "out"):
                     shutil.copy2(run[key], folder / Path(run[key]).name)
@@ -11016,6 +11078,23 @@ class SewerSWMMBuilderDialog(QDialog):
                     "folder": str(folder.resolve()), "inp": Path(inp_file).name, "out": Path(out_file).name,
                     "storages": maxima, "continuity_warning": warning or None,
                 })
+            emptying = {}
+            for storage_id in sorted({sid for run in archived for sid in run["storages"]}):
+                if storage_id in wet_wells:
+                    continue
+                values, duration = slowest_emptying(archived, storage_id)
+                if values is None:
+                    continue
+                emptying[storage_id] = {"duration_min": duration, "emptying_h": values.get("emptying_h"),
+                                        "emptied": values.get("emptied"), "residual_m3": values.get("residual_m3"),
+                                        "after_rain_h": values.get("after_rain_h")}
+                self.log_msg("Emptying of {}: {} (slowest after D {}).".format(
+                    storage_id, "{:.1f} h after the end of the rain".format(values["emptying_h"])
+                    if values.get("emptied") else "not empty at the end of the run",
+                    hours_label(duration)))
+                for text in emptying_warnings(storage_id, values, duration, emptying_limit):
+                    warnings.append(text)
+                    self.log_msg("WARNING: " + text)
         finally:
             progress.close()
             shutil.rmtree(sizing_root, ignore_errors=True)
@@ -11023,7 +11102,8 @@ class SewerSWMMBuilderDialog(QDialog):
         runs = archived
         write_csv(Path(base) / "storage_verification.csv", runs, orifice_results)
         write_manifest(base, MANIFEST, {
-            "schema": 1, "name": name, "a": a, "n": n, "durations": list(durations),
+            "schema": 1, "name": name, "a": a, "n": n, "idf": curve.as_dict(), "durations": list(durations),
+            "emptying_limit_h": emptying_limit, "emptying": emptying,
             "completed_at": datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S.%f"),
             "crs": crs_wkt, "runs": runs, "orifices": orifice_results, "sizing_rounds": sizing,
             "storage_sizing": storage_sizing, "count_upstream_overflow": count_overflow,
@@ -11591,6 +11671,17 @@ class SewerSWMMBuilderDialog(QDialog):
                                                      if hasattr(self, "txt_storage_durations") else DEFAULT_DURATIONS))
         self.txt_co_durations.setToolTip("Durations of the rectangular storms for the storages, in hours.")
         form.addRow("Rectangular storm durations [h]:", self.txt_co_durations)
+        self.spn_co_emptying = QDoubleSpinBox()
+        self.spn_co_emptying.setRange(0.0, 720.0)
+        self.spn_co_emptying.setDecimals(1)
+        self.spn_co_emptying.setSuffix(" h")
+        self.spn_co_emptying.setSpecialValueText("no check")
+        self.spn_co_emptying.setValue(float(memory.get(
+            "emptying_limit_h", self.spn_storage_emptying_h.value() if hasattr(self, "spn_storage_emptying_h") else 48.0)))
+        self.spn_co_emptying.setToolTip(
+            "Every storage must be empty within this time from the end of the rain. The final rectangular "
+            "runs go on after the rain for this time plus a margin. 0 = no check.")
+        form.addRow("Storages · maximum emptying time:", self.spn_co_emptying)
         self.chk_co_crest = QCheckBox("Keep each storage below the crest of the overflow weirs upstream of it")
         self.chk_co_crest.setChecked(memory.get("limit_storage_to_crest", True))
         form.addRow(self.chk_co_crest)
@@ -11680,6 +11771,8 @@ class SewerSWMMBuilderDialog(QDialog):
             "duration_list": parse_durations(self.txt_co_durations.text()),
             "limit_storage_to_crest": self.chk_co_crest.isChecked(),
             "count_overflow": self.chk_co_overflow.isChecked(),
+            "emptying_limit_h": float(self.spn_co_emptying.value()),
+            "idf": self._idf().as_dict(),
             "max_passes": int(self.spn_co_passes.value()),
             "max_starts_per_hour": float(self.spn_co_starts.value()),
             "max_duty_pumps": int(self.spn_co_pumps.value()),
@@ -11733,8 +11826,7 @@ class SewerSWMMBuilderDialog(QDialog):
         from .optimizer import InpDocument, OptimizerSettings
         from .storage_verification import hours, hours_label, rectangular_storm
 
-        a = float(self.spn_ch_a.value())
-        n = float(self.spn_ch_n.value())
+        curve = self._idf()
         crs_wkt = nodi_layer.crs().toWkt()
         include = {key for key, on in params["include"].items() if on}
         try:
@@ -11745,7 +11837,7 @@ class SewerSWMMBuilderDialog(QDialog):
             for duration in params["duration_list"]:
                 self._storm_override = ("Rectangular", duration)
                 rectangular.append(co.Storm.from_inp(self.build_inp(*model), co.RECTANGULAR, duration,
-                                                     rectangular_storm(a, n, duration)[0]))
+                                                     rectangular_storm(curve, duration)[0]))
         finally:
             self._storm_override = None
         base_inp = os.path.join(str(base), "modello_base_chicago.inp")
@@ -12182,6 +12274,7 @@ class SewerSWMMBuilderDialog(QDialog):
 
     def show_storage_verification(self, folder=None):
         """Show the max-volume-vs-duration chart of a storage verification."""
+        from .idf import Idf
         from .verification_view import VerificationPanel, load_verification
 
         if folder is None:
@@ -12199,8 +12292,8 @@ class SewerSWMMBuilderDialog(QDialog):
         layout = QVBoxLayout(dialog)
         info = QLabel(
             "Rectangular storms (constant intensity i = h/D for the whole duration D) from "
-            "IDF/LSPP h = {:g}·D^{:g} (D in hours, h in mm). One SWMM simulation per duration; each one is archived and can be opened "
-            "in the temporal map.".format(record["a"], record["n"]))
+            "IDF/LSPP {} (D in hours, h in mm). One SWMM simulation per duration; each one is archived and can be opened "
+            "in the temporal map.".format(Idf.from_record(record).formula()))
         info.setWordWrap(True)
         layout.addWidget(info)
         panel = VerificationPanel(record)
@@ -13217,6 +13310,28 @@ class SewerSWMMBuilderDialog(QDialog):
             return max(1, int(override[1]))
         return max(1, int(round(self.spn_duration.value())))
 
+    def _update_lspp_segments(self, *_args):
+        """Enable the short-duration a, n and warn when the two segments do not join at 1 h."""
+        two = self.chk_lspp_two_segment.isChecked()
+        for widget in (self.lbl_ch_a_short, self.spn_ch_a_short, self.lbl_ch_n_short, self.spn_ch_n_short):
+            widget.setEnabled(two)
+        jump = self._idf().jump_pct() if two else 0.0
+        self.lbl_lspp_jump.setVisible(abs(jump) > 5.0)
+        self.lbl_lspp_jump.setText(
+            "The two segments give depths {:.0f} % apart at 1 h ({:.1f} mm below, {:.1f} mm above): check a and n."
+            .format(abs(jump), self.spn_ch_a_short.value(), self.spn_ch_a.value()))
+
+    def _idf(self):
+        """IDF/LSPP curve of tab 3, in one segment or in two (below and above 1 h)."""
+        from .idf import Idf
+
+        a = float(self.spn_ch_a.value()) if hasattr(self, "spn_ch_a") else float(self.spn_rain.value())
+        n = float(self.spn_ch_n.value()) if hasattr(self, "spn_ch_n") else 1.0
+        two = bool(getattr(self, "chk_lspp_two_segment", None) and self.chk_lspp_two_segment.isChecked())
+        if not two:
+            return Idf(a, n)
+        return Idf(a, n, float(self.spn_ch_a_short.value()), float(self.spn_ch_n_short.value()), True)
+
     def _rain_timeseries(self):
         """
         Return a list of (minute, intensity_mm_h) tuples for TS_PIOGGIA.
@@ -13237,22 +13352,21 @@ class SewerSWMMBuilderDialog(QDialog):
 
         The plugin discretizes the curve by analytically integrating these two
         functions over each time interval, then computes the mean block intensity
-        as i = Delta_h / Delta_t.
+        as i = Delta_h / Delta_t.  With a two-segment IDF curve the same
+        construction is applied to h(D) of each segment (see idf.py).
         """
         rain_type = self._storm_type()
         duration_min = self._storm_duration_min()
         step_min = max(1, int(round(self.spn_rain_step.value()))) if hasattr(self, "spn_rain_step") else 5
 
-        a = float(self.spn_ch_a.value()) if hasattr(self, "spn_ch_a") else float(self.spn_rain.value())
-        n = float(self.spn_ch_n.value()) if hasattr(self, "spn_ch_n") else 1.0
+        curve = self._idf()
 
         if not str(rain_type).lower().startswith("chicago"):
-            # Rectangular rainfall from IDF curve:
-            #   h = a * D^n     with D in hours and h in mm
+            # Rectangular rainfall from the IDF curve:
+            #   h = a * D^n     with D in hours and h in mm (a, n of the segment of D)
             #   i = h / D       in mm/h
-            duration_h = max(duration_min / 60.0, 1e-9)
-            total_depth_mm = a * (duration_h ** n)
-            rain_intensity = max(0.0, total_depth_mm / duration_h)
+            _depth, rain_intensity = curve.rectangular(duration_min)
+            rain_intensity = max(0.0, rain_intensity)
 
             blocks = []
             t = 0
@@ -13262,78 +13376,7 @@ class SewerSWMMBuilderDialog(QDialog):
                 t += step_min
             return self._rain_blocks_to_series(blocks, duration_min, step_min)
 
-        r = float(self.spn_ch_r.value())
-        r = min(max(r, 0.05), 0.95)
-        peak_min = duration_min * r
-
-        def _pow_pos(x, exponent):
-            x = max(0.0, float(x))
-            if x <= 0.0:
-                return 0.0
-            return x ** exponent
-
-        def depth_before_peak(t0_min, t1_min):
-            """
-            Rainfall depth [mm] over interval [t0, t1] before the peak.
-            theta_b is measured from the peak toward the left.
-
-            Integral of:
-                i_b(theta_b) = n*a*(theta_b/r)^(n-1)
-
-            with theta_b expressed in hours.
-            """
-            theta_b0_h = max(0.0, (peak_min - float(t0_min)) / 60.0)
-            theta_b1_h = max(0.0, (peak_min - float(t1_min)) / 60.0)
-            if theta_b0_h <= theta_b1_h:
-                return 0.0
-            # ∫ n*a*(theta/r)^(n-1) dtheta = a*r^(1-n)*theta^n
-            coeff = a * (r ** (1.0 - n))
-            return max(0.0, coeff * (_pow_pos(theta_b0_h, n) - _pow_pos(theta_b1_h, n)))
-
-        def depth_after_peak(t0_min, t1_min):
-            """
-            Rainfall depth [mm] over interval [t0, t1] after the peak.
-            theta_a is measured from the peak toward the right.
-
-            Integral of:
-                i_a(theta_a) = n*a*(theta_a/(1-r))^(n-1)
-            """
-            theta_a0_h = max(0.0, (float(t0_min) - peak_min) / 60.0)
-            theta_a1_h = max(0.0, (float(t1_min) - peak_min) / 60.0)
-            if theta_a1_h <= theta_a0_h:
-                return 0.0
-            rr = 1.0 - r
-            # ∫ n*a*(theta/(1-r))^(n-1) dtheta = a*(1-r)^(1-n)*theta^n
-            coeff = a * (rr ** (1.0 - n))
-            return max(0.0, coeff * (_pow_pos(theta_a1_h, n) - _pow_pos(theta_a0_h, n)))
-
-        def depth_between(t0_min, t1_min):
-            """
-            Rainfall depth [mm] over the time block [t0, t1].
-            If the block crosses the peak, it is split into two parts.
-            """
-            t0_min = max(0.0, float(t0_min))
-            t1_min = min(float(duration_min), float(t1_min))
-            if t1_min <= t0_min:
-                return 0.0
-
-            if t1_min <= peak_min:
-                return depth_before_peak(t0_min, t1_min)
-
-            if t0_min >= peak_min:
-                return depth_after_peak(t0_min, t1_min)
-
-            return depth_before_peak(t0_min, peak_min) + depth_after_peak(peak_min, t1_min)
-
-        blocks = []
-        t = 0
-        while t < duration_min:
-            t_next = min(duration_min, t + step_min)
-            delta_h = depth_between(t, t_next)
-            delta_t_h = max((t_next - t) / 60.0, 1e-9)
-            intensity = max(0.0, delta_h / delta_t_h)
-            blocks.append((t, t_next, intensity))
-            t += step_min
+        blocks = curve.chicago_blocks(duration_min, step_min, float(self.spn_ch_r.value()))
         return self._rain_blocks_to_series(blocks, duration_min, step_min)
 
     def _rain_gage_interval_min(self):
@@ -13463,7 +13506,10 @@ class SewerSWMMBuilderDialog(QDialog):
         rain_series = self._rain_timeseries()
         max_rain_min = max([t for t, _v in rain_series], default=self._storm_duration_min())
         start = datetime.datetime(2026, 1, 1)
-        post_rain_seconds = round(self.spn_post_rain_hours.value() * 3600)
+        post_rain_hours = self.spn_post_rain_hours.value()
+        # Storage runs last long enough to see the storage empty (emptying check).
+        post_rain_hours = max(post_rain_hours, getattr(self, "_post_rain_min_hours", None) or 0.0)
+        post_rain_seconds = round(post_rain_hours * 3600)
         end = start + datetime.timedelta(minutes=max_rain_min, seconds=post_rain_seconds)
         use_curve_number = self.cmb_pervious_runoff.currentIndex() != 0
         infiltration_method = "CURVE_NUMBER" if use_curve_number else "HORTON"

@@ -122,6 +122,12 @@ WARNINGS_IT = (
      r"the weir\.",
      "L'invaso {} arriva a quota {} m, sopra la soglia dello sfioro {} ({} m): l'invaso rigurgita verso lo sfioro."),
     (r"Storage (.+?): volume not converged\.", "Invaso {}: volume non arrivato a convergenza."),
+    (r"Storage (.+?): not empty (.+?) h after the end of the rain \(D (.+?)\), emptying limit (.+?) h\.",
+     "Invaso {}: non ancora vuoto {} h dopo la fine della pioggia (D {}), limite di svuotamento {} h."),
+    (r"Storage (.+?): emptying time (.+?) h after the end of the rain \(D (.+?)\), above the limit of (.+?) h\.",
+     "Invaso {}: tempo di svuotamento {} h dopo la fine della pioggia (D {}), oltre il limite di {} h."),
+    (r"Storage (.+?): (.+?) m³ stay in the storage below its outlets and never drain\.",
+     "Invaso {}: {} m³ restano nell'invaso sotto le uscite e non si svuotano mai."),
     (r"Storage (.+?): the critical duration is the longest one tested \((.+?)\): add longer durations to be sure "
      r"it is the real maximum\.",
      "Invaso {}: la durata critica è la più lunga provata ({}): aggiungere durate più lunghe per essere certi del "
@@ -479,6 +485,47 @@ BLUE, RED, GREEN, GREY, PURPLE = (QColor("#176399"), QColor("#b52742"), QColor("
 
 # ----------------------------------------------------------- model context --
 
+def idf_html(r, curve):
+    """The IDF curve as HTML: h = a·D^n, or its two segments."""
+    def one(a, n):
+        return "h = {}·D<sup>{}</sup>".format(r.n(a, 2), r.n(n, 3))
+    if not curve.two_segment:
+        return one(curve.a, curve.n)
+    return r.t("{} for D &lt; {} h, {} for D ≥ {} h", "{} per D &lt; {} h, {} per D ≥ {} h").format(
+        one(curve.a_short, curve.n_short), r.n(curve.threshold_h, 0), one(curve.a, curve.n), r.n(curve.threshold_h, 0))
+
+
+def emptying_html(r, values, limit_h):
+    """Emptying time after the rain of a storage, with its check, as HTML."""
+    if not values or "emptied" not in values:
+        return "-"
+    late = False
+    if not values.get("emptied"):
+        text = r.t("not empty {} after the end of the rain", "non vuoto {} dopo la fine della pioggia").format(
+            r.n(values.get("after_rain_h"), 0, "h"))
+        late = bool(limit_h)
+    else:
+        text = r.t("{} after the end of the rain", "{} dopo la fine della pioggia").format(
+            r.n(values.get("emptying_h"), 1, "h"))
+        late = bool(limit_h) and values["emptying_h"] > limit_h
+    if values.get("duration_min"):
+        text += r.t(" (slowest: D {})", " (più lento: D {})").format(r.dur_label(values["duration_min"]))
+    if limit_h:
+        text += r.t(" · limit {}", " · limite {}").format(r.n(limit_h, 0, "h"))
+    if (values.get("residual_m3") or 0.0) > 0.5:
+        text += r.t("; {} never drain (below the outlets)", "; {} non si svuotano mai (sotto le uscite)").format(
+            r.n(values["residual_m3"], 1, "m³"))
+    return "<span class='warn'>{}</span>".format(text) if late else text
+
+
+def _emptying_cell(r, values):
+    if not values or "emptied" not in values:
+        return "-"
+    if not values["emptied"]:
+        return "&gt; {}".format(r.n(values.get("after_rain_h"), 0))
+    return r.n(values.get("emptying_h"), 1)
+
+
 def _rain_name(index):
     return {0: "Rectangular", 1: "Chicago"}.get(index, "-")
 
@@ -562,10 +609,10 @@ def model_section(report, inp_path, settings, storm_text=None):
                  overview["subcatchments"], r.n(overview["area_ha"], 2, "ha"), r.n(overview["imperv_pct"], 0, "%"))),
         ]
     if settings:
+        from .idf import Idf
+
         rows.append((r.t("IDF curve", "Curva di possibilità pluviometrica"),
-                     "h = {}·D<sup>{}</sup> (D {}, h mm)".format(
-                         r.n(settings.get("spn_ch_a"), 2), r.n(settings.get("spn_ch_n"), 3),
-                         r.t("in hours", "in ore"))))
+                     "{} (D {}, h mm)".format(idf_html(r, Idf.from_settings(settings)), r.t("in hours", "in ore"))))
     if storm_text:
         rows.append((r.t("Storm", "Pioggia"), storm_text))
     elif settings:
@@ -783,6 +830,7 @@ def _storage_chart(points, axis, reference, reference_label, critical, title, re
 
 
 def build_storage(record, folder, lang="en"):
+    from .idf import Idf
     from .storage_verification import critical_runs, required_volume
 
     r = Report(lang)
@@ -829,10 +877,10 @@ def build_storage(record, folder, lang="en"):
 
     r.h2(r.t("Method", "Metodo"))
     r.steps([
-        r.t("Rectangular storms of constant intensity i = h/D from the IDF curve h = {}·D<sup>{}</sup>, one SWMM "
+        r.t("Rectangular storms of constant intensity i = h/D from the IDF curve {}, one SWMM "
             "simulation per duration ({} h).",
-            "Piogge rettangolari a intensità costante i = h/D dalla LSPP h = {}·D<sup>{}</sup>, una simulazione "
-            "SWMM per durata ({} h).").format(r.n(record["a"], 2), r.n(record["n"], 3),
+            "Piogge rettangolari a intensità costante i = h/D dalla LSPP {}, una simulazione "
+            "SWMM per durata ({} h).").format(idf_html(r, Idf.from_record(record)),
                                               r.t(", ", "; ").join(r.dur(d) for d in record.get("durations") or [])),
         r.t("From every run: maximum stored volume and level, outflow, flooding and volume spilled upstream.",
             "Da ogni simulazione: volume e livello massimi invasati, portata uscente, esondazione e volume sfiorato a monte."),
@@ -847,7 +895,12 @@ def build_storage(record, folder, lang="en"):
             "la curva profondità–area viene scalata (stessa profondità) e la verifica si ripete finché l'invaso è "
             "pieno senza esondare alla durata critica.").format(
             r.t(" + spilled upstream", " + sfiorato a monte") if count_overflow else ""),
-    ])
+    ] + ([
+        r.t("Emptying: every run goes on after the rain; a storage is empty when its volume is back within 5 % of "
+            "the stored volume, and it must be empty within {} of the end of the rain for every duration.",
+            "Svuotamento: ogni simulazione prosegue dopo la pioggia; l'invaso è vuoto quando il volume torna entro "
+            "il 5 % del volume invasato, e deve svuotarsi entro {} dalla fine della pioggia per ogni durata.").format(
+            r.n(record["emptying_limit_h"], 0, "h"))] if record.get("emptying_limit_h") else []))
     first = runs[0] if runs else {}
     run_folder = first.get("folder")
     model_section(r, Path(run_folder) / first["inp"] if run_folder and first.get("inp") else None,
@@ -907,6 +960,9 @@ def build_storage(record, folder, lang="en"):
         flooding = max(((run["storages"].get(name) or {}).get("flooding_m3") or 0.0) for run in runs)
         rows.append((r.t("Max outflow · max flooding", "Portata uscente massima · esondazione massima"),
                      "{} · {}".format(r.n(outlet, 1, "L/s"), r.n(flooding, 1, "m³"))))
+        if (record.get("emptying") or {}).get(name):
+            rows.append((r.t("Emptying time", "Tempo di svuotamento"),
+                         emptying_html(r, record["emptying"][name], record.get("emptying_limit_h"))))
         r.kv(rows)
         if done and done.get("rounds"):
             r.h3(r.t("Iterations of the automatic sizing", "Iterazioni del dimensionamento automatico"))
@@ -924,6 +980,7 @@ def build_storage(record, folder, lang="en"):
                      r.t("Required [m³]", "Richiesto [m³]"), r.t("Difference [m³]", "Differenza [m³]"),
                      r.t("Result", "Esito")], rows, numeric=(0, 1, 2, 3), highlight=[len(rows) - 1])
         r.h3(r.t("Results per storm duration", "Risultati per durata della pioggia"))
+        with_emptying = any("emptied" in (run["storages"].get(name) or {}) for run in runs)
         rows, hl = [], []
         for run in runs:
             v = run["storages"].get(name)
@@ -934,11 +991,12 @@ def build_storage(record, folder, lang="en"):
             rows.append([r.dur(run["duration_min"]), r.n(run.get("depth_mm"), 1), r.n(run.get("intensity_mm_h"), 1),
                          r.n(v.get("max_volume_m3"), 1), r.n(v.get("max_depth_m"), 2), r.n(v.get("filled_pct"), 0),
                          r.n(v.get("outlet_lps", v.get("max_outflow_lps")), 1), r.n(v.get("upstream_overflow_m3"), 1),
-                         r.n(v.get("flooding_m3"), 1)])
+                         r.n(v.get("flooding_m3"), 1)] + ([_emptying_cell(r, v)] if with_emptying else []))
         r.table([r.t("D [h]", "D [h]"), "h [mm]", "i [mm/h]", r.t("Max volume [m³]", "Volume max [m³]"),
                  r.t("Max depth [m]", "Tirante max [m]"), r.t("Filled [%]", "Riemp. [%]"),
                  r.t("Outflow [L/s]", "Uscente [L/s]"), r.t("Spilled up. [m³]", "Sfiorato monte [m³]"),
-                 r.t("Flooding [m³]", "Esond. [m³]")], rows, numeric=range(9), highlight=hl)
+                 r.t("Flooding [m³]", "Esond. [m³]")] + ([r.t("Emptying [h]", "Svuot. [h]")] if with_emptying else []),
+                rows, numeric=range(10 if with_emptying else 9), highlight=hl)
         pts = lambda key: [(run["duration_min"], (run["storages"].get(name) or {}).get(key))
                            for run in runs if name in run["storages"]]
         crit_d = crit["duration_min"] if crit else None
@@ -1573,6 +1631,8 @@ def _coordinated_storage(r, item, v, check, detail):
             r.n(check.get("max_volume_m3"), 1, "m³"))) if check else None,
         (r.t("Max water level · flooding", "Quota massima · esondazione"), "{} · {}".format(
             r.n(check.get("max_level"), 2, "m"), r.n(check.get("flooding_m3"), 1, "m³"))) if check else None,
+        (r.t("Emptying time", "Tempo di svuotamento"), emptying_html(r, check["emptying"], check["emptying"].get("limit_h")))
+        if (check or {}).get("emptying") else None,
     ]
     for o, peak in (check.get("orifices") or {}).items():
         rows.append((r.t("Outlet orifice {}", "Bocca tarata di uscita {}").format(r.esc(o)), "Ø {} · {} (Qlim {})".format(
@@ -1600,12 +1660,15 @@ def _coordinated_storage(r, item, v, check, detail):
     series = check.get("durations") or []
     if series:
         r.h3(r.t("Verification with the final sizes", "Verifica con le dimensioni finali"))
+        with_emptying = any("emptied" in s for s in series)
         rows = [[r.dur(s["duration_min"]), r.n(s.get("max_volume_m3"), 1), r.n(s.get("max_depth_m"), 2),
-                 r.n(s.get("outlet_lps"), 1), r.n(s.get("flooding_m3"), 1)] for s in series]
+                 r.n(s.get("outlet_lps"), 1), r.n(s.get("flooding_m3"), 1)]
+                + ([_emptying_cell(r, s)] if with_emptying else []) for s in series]
         hl = [i for i, s in enumerate(series) if s["duration_min"] == check.get("critical_duration_min")]
         r.table([r.t("D [h]", "D [h]"), r.t("Max volume [m³]", "Volume max [m³]"), r.t("Max depth [m]", "Tirante max [m]"),
-                 r.t("Outflow [L/s]", "Uscente [L/s]"), r.t("Flooding [m³]", "Esond. [m³]")], rows,
-                numeric=range(5), highlight=hl)
+                 r.t("Outflow [L/s]", "Uscente [L/s]"), r.t("Flooding [m³]", "Esond. [m³]")]
+                + ([r.t("Emptying [h]", "Svuot. [h]")] if with_emptying else []), rows,
+                numeric=range(6 if with_emptying else 5), highlight=hl)
     if len(series) > 1:
         r.image(_storage_chart([(s["duration_min"], s.get("max_volume_m3")) for s in series],
                                r.t("Max stored volume [m³]", "Volume massimo invasato [m³]"),
@@ -1825,6 +1888,12 @@ def build_coordinated(record, folder, lang="en"):
             "finché la rete rispetta ancora i limiti. I diametri inseriti sono i minimi ammessi; la condotta che "
             "porta a valle Qatt di uno sfioro viene prima resa capace di portarla entro il riempimento limite.").format(
             r.n(params.get("max_fill_pct", 80.0), 0, "%"))] if with_conduits else []) + [
+    ] + ([
+        r.t("Emptying: the final rectangular runs go on after the rain; every storage must be back within 5 % of "
+            "its stored volume within {} of the end of the rain.",
+            "Svuotamento: le simulazioni rettangolari finali proseguono dopo la pioggia; ogni invaso deve tornare "
+            "entro il 5 % del volume invasato entro {} dalla fine della pioggia.").format(
+            r.n(params["emptying_limit_h"], 0, "h"))] if params.get("emptying_limit_h") else []) + [
         r.t("The pass is repeated starting from the sizes found until no structure changes any more (at most {} passes).",
             "La passata si ripete partendo dalle dimensioni trovate finché nessuna opera cambia più (al massimo {} "
             "passate).").format(params.get("max_passes", "-")),

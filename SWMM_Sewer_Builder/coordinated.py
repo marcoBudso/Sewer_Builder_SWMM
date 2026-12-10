@@ -1102,11 +1102,14 @@ class Coordinator:
         files = {"chicago": {"inp": inp, "rpt": rpt, "out": out}, "rectangular": []}
         storages = [s for s in self.structures if s["kind"] == "storage"]
         rect_runs = []
+        # The final runs go on after the rain long enough to see the storages empty.
+        emptying_limit = float(self.params.get("emptying_limit_h", sv.DEFAULT_EMPTYING_LIMIT_H) or 0.0)
         if storages:
             for storm in self.rectangular:
                 self.progress("Final verification · {}".format(storm.label))
-                r_inp, r_rpt, r_out = self.simulate(compose(self.base, self.state, storm, self.settings),
-                                                    os.path.join(final, "D{}".format(storm.duration_min)))
+                doc = compose(self.base, self.state, storm, self.settings)
+                sv.extend_after_rain(doc, sv.emptying_window_hours(emptying_limit))
+                r_inp, r_rpt, r_out = self.simulate(doc, os.path.join(final, "D{}".format(storm.duration_min)))
                 maxima = sv.storage_maxima(r_inp, r_out)
                 rect_peaks = peak_forward_flows(r_out)
                 rect_runs.append({"duration_min": storm.duration_min, "depth_mm": storm.depth_mm,
@@ -1139,6 +1142,12 @@ class Coordinator:
                         o, sid, peak, item["limits"][o]))
             if item.get("pumps"):
                 checks[key]["pumps"] = self.verify_pumps(item, files["rectangular"], warnings)
+            slowest, slowest_duration = sv.slowest_emptying(rect_runs, sid)
+            if slowest is not None:
+                checks[key]["emptying"] = {"duration_min": slowest_duration, "limit_h": emptying_limit,
+                                           **{k: slowest.get(k) for k in ("emptying_h", "emptied", "residual_m3",
+                                                                          "after_rain_h")}}
+                warnings.extend(sv.emptying_warnings(sid, slowest, slowest_duration, emptying_limit))
             if checks[key]["flooding_m3"] > 0.01:
                 warnings.append("Storage {} floods {:.1f} m³.".format(sid, checks[key]["flooding_m3"]))
             # Consistency with the weirs upstream: the storage level must stay

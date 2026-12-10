@@ -5536,7 +5536,7 @@ class SewerSWMMBuilderDialog(QDialog):
 
         return outfall_defs
 
-    def export_manual_nodes_outfalls_to_gpkg(self, outdir, crs, nodi=None):
+    def export_manual_nodes_outfalls_to_gpkg(self, outdir, crs, nodi=None, simulation=None):
         """Save manually defined nodes and outfalls to a GeoPackage and load them into QGIS."""
         try:
             if not outdir:
@@ -5643,7 +5643,7 @@ class SewerSWMMBuilderDialog(QDialog):
 
             out_layer = QgsVectorLayer(gpkg_path, "nodi_outfall_manuali_swmm", "ogr")
             if out_layer.isValid():
-                QgsProject.instance().addMapLayer(out_layer)
+                self._add_result_layer(out_layer, "model:manual_nodes", *(simulation or (None,)))
                 self.log_msg(f"Manual node and outfall layer saved and added to the map: {gpkg_path}")
                 return out_layer
             else:
@@ -5719,7 +5719,7 @@ class SewerSWMMBuilderDialog(QDialog):
                 return None
         return None
 
-    def export_added_elements_to_gpkg(self, outdir, crs, nodi, storage_defs=None, orifice_defs=None, weir_defs=None, pump_defs=None, manual_conduits=None):
+    def export_added_elements_to_gpkg(self, outdir, crs, nodi, storage_defs=None, orifice_defs=None, weir_defs=None, pump_defs=None, manual_conduits=None, simulation=None):
         """Create a summary GeoPackage with all elements added or converted downstream of the model generation step."""
         try:
             if not outdir:
@@ -5905,7 +5905,7 @@ class SewerSWMMBuilderDialog(QDialog):
                 try:
                     lyr = QgsVectorLayer(f"{gpkg_path}|layername={layer_name}", layer_name, "ogr")
                     if lyr.isValid():
-                        QgsProject.instance().addMapLayer(lyr)
+                        self._add_result_layer(lyr, "model:" + layer_name, *(simulation or (None,)))
                 except Exception:
                     pass
             self.log_msg(f"GeoPackage of added elements saved: {gpkg_path}")
@@ -10334,10 +10334,12 @@ class SewerSWMMBuilderDialog(QDialog):
             optimization_record = self._write_optimization_manifest(
                 output_dir, dialog.mode, inp_path, rpt_path, result, settings, initial, final_rpt, conduit_ids)
             self._set_temporal_source(result.best_inp, final_out, self.get_layer(self.cmb_nodi))
+            result_group = (Path(output_dir), "Optimized model")
             if self.temporal_source is not None:
                 archive = self._archive_optimized_model(inp_path, result.best_inp, final_rpt, final_out,
                                                         self.temporal_source[2].toWkt(), output_dir)
                 if archive is not None:
+                    result_group = (archive, None)
                     self._set_temporal_source(str(archive / "modello_swmm_ottimizzato.inp"),
                                               str(archive / "modello_swmm_ottimizzato.out"),
                                               self.get_layer(self.cmb_nodi))
@@ -10364,6 +10366,7 @@ class SewerSWMMBuilderDialog(QDialog):
                         cond_layer, nodi_layer, final_rpt, output_dir, final_out,
                         orifice_defs=None, pump_defs=None, weir_defs=None,
                         inp_file=result.best_inp,
+                        simulation=result_group[0], simulation_name=result_group[1],
                     )
                     results_loaded = True
                     self.log_msg("Final results loaded into the QGIS project.")
@@ -10571,7 +10574,7 @@ class SewerSWMMBuilderDialog(QDialog):
 
             nodi, nodi_features = self.read_nodes(nodi_layer, basin_geom)
             extra_outfall_defs = self.apply_manual_network_additions(nodi, nodi_features, nodi_layer)
-            self.export_manual_nodes_outfalls_to_gpkg(outdir, nodi_layer.crs(), nodi)
+            self.export_manual_nodes_outfalls_to_gpkg(outdir, nodi_layer.crs(), nodi, simulation=(archive, name))
             if len(nodi_features) < 2:
                 raise Exception('At least 2 nodes are required inside the catchment/model.')
             self.log_msg(f"Nodes in the model: {len(nodi_features)}")
@@ -10672,6 +10675,7 @@ class SewerSWMMBuilderDialog(QDialog):
                 weir_defs=weir_defs,
                 pump_defs=pump_defs,
                 manual_conduits=manual_condotte,
+                simulation=(archive, name),
             )
             # Definitive additional-element layers now replace the temporary
             # visual traces created while editing window 4.
@@ -10679,7 +10683,7 @@ class SewerSWMMBuilderDialog(QDialog):
 
             subcatchments, sub_layer = self.create_subcatchments(nodi_layer, nodi_features, basin_geom, outfall_ids)
             self.subcatch_layer = sub_layer
-            QgsProject.instance().addMapLayer(sub_layer)
+            self._add_result_layer(sub_layer, "model:subcatchments", archive, name)
             self.log_msg(f"Subcatchments generated: {len(subcatchments)}")
 
             if coordinated:
@@ -10736,6 +10740,7 @@ class SewerSWMMBuilderDialog(QDialog):
                     cond_layer, nodi_layer, rpt_file, outdir, out_file,
                     orifice_defs, pump_defs, weir_defs, inp_file=inp_file,
                     add_to_project=self.chk_load_results.isChecked(),
+                    simulation=archive, simulation_name=name,
                 )
 
                 write_manifest(archive, "simulation.json", {
@@ -15185,7 +15190,16 @@ init();
             if error:
                 self.log_msg(f"Warning: could not save the flow direction style: {error}")
 
-    def _save_extra_link_flow_results(self, inp_file, peaks, included, crs, outdir, add_to_project):
+    def _add_result_layer(self, layer, role, simulation=None, simulation_name=None):
+        """Load a result layer into the group of its simulation (see result_groups)."""
+        from .result_groups import add_result_layer
+        if simulation is None:
+            QgsProject.instance().addMapLayer(layer)
+            return
+        add_result_layer(simulation, layer, role, simulation_name)
+
+    def _save_extra_link_flow_results(self, inp_file, peaks, included, crs, outdir, add_to_project,
+                                      simulation=None, simulation_name=None):
         from .optimizer import InpDocument
         document = InpDocument.read(inp_file)
         points = {row[0].casefold(): QgsPointXY(float(row[1]), float(row[2]))
@@ -15220,10 +15234,14 @@ init();
         QgsVectorFileWriter.writeAsVectorFormat(layer, path, "UTF-8", crs, "GPKG")
         self._save_flow_results_style(layer, path, "SWMM additional link flows")
         if add_to_project:
-            QgsProject.instance().addMapLayer(layer)
+            self._add_result_layer(layer, "max:extra_links", simulation, simulation_name)
         self.log_msg(f"Additional link flow directions saved: {path}")
 
-    def load_swmm_results_to_project(self, cond_layer, nodi_layer, rpt_file, outdir, out_file=None, orifice_defs=None, pump_defs=None, weir_defs=None, inp_file=None, add_to_project=True):
+    def load_swmm_results_to_project(self, cond_layer, nodi_layer, rpt_file, outdir, out_file=None, orifice_defs=None, pump_defs=None, weir_defs=None, inp_file=None, add_to_project=True, simulation=None, simulation_name=None):
+        """Write the maximum results and load them into QGIS, in the layer group
+        named like the simulation (simulation = its archive folder, default outdir)."""
+        if simulation is None:
+            simulation = outdir
         link_results, node_results = self.parse_swmm_rpt_results(rpt_file)
         peaks = {}
         endpoints = {}
@@ -15315,13 +15333,14 @@ init();
             self.log_msg(f"Diameters updated in the results layer from the final INP: {updated_diameter_count}.")
         self.apply_condotte_results_style(cond_res_layer, direction_field)
         if add_to_project:
-            QgsProject.instance().addMapLayer(cond_res_layer)
+            self._add_result_layer(cond_res_layer, "max:conduits", simulation, simulation_name)
         cond_path = os.path.join(outdir, "condotte_swmm_risultati.gpkg")
         QgsVectorFileWriter.writeAsVectorFormat(cond_res_layer, cond_path, "UTF-8", cond_res_layer.crs(), "GPKG")
         self._save_flow_results_style(cond_res_layer, cond_path, "SWMM conduit results")
         self.log_msg(f"Conduit results GeoPackage saved: {cond_path}")
         if peaks and inp_file and os.path.isfile(inp_file):
-            self._save_extra_link_flow_results(inp_file, peaks, included, nodi_layer.crs(), outdir, add_to_project)
+            self._save_extra_link_flow_results(inp_file, peaks, included, nodi_layer.crs(), outdir, add_to_project,
+                                               simulation, simulation_name)
 
         # Node layer with flooding results. Nodes missing from Node Flooding Summary have zero volume.
         nodi_res_layer, nodi_extra = self.make_memory_layer_like(
@@ -15358,7 +15377,7 @@ init();
         nodi_res_layer.updateExtents()
         self.apply_nodi_results_style(nodi_res_layer)
         if add_to_project:
-            QgsProject.instance().addMapLayer(nodi_res_layer)
+            self._add_result_layer(nodi_res_layer, "max:nodes", simulation, simulation_name)
         nodi_path = os.path.join(outdir, "nodi_swmm_risultati.gpkg")
         QgsVectorFileWriter.writeAsVectorFormat(nodi_res_layer, nodi_path, "UTF-8", nodi_res_layer.crs(), "GPKG")
         self.log_msg(f"Node results GeoPackage saved: {nodi_path}")

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Results in QGIS: every layer loaded for a simulation (maximum conduit and
+  node results, additional link flows, temporal map layers, subcatchments and
+  added elements of the run) goes into a layer-tree group named like the
+  simulation, so the whole run can be shown or hidden at once. Loading the
+  same simulation again reuses its group and replaces its layers; two runs
+  with the same name get the date and time in the group name.
 - Storage sizing (single tool and coordinated): a storage that needs no
   volume (the outlet orifice alone keeps Qlim) is no longer shrunk to a
   near-zero area (e.g. 0.002 m²) but kept as a manhole of 1 m²

@@ -38,6 +38,38 @@ def load_verification(folder):
     return record if record.get("schema") == 1 and record.get("runs") else None
 
 
+def emptying_cell(values):
+    """Emptying time after the rain for a table cell."""
+    if "emptied" not in values:
+        return ""
+    if not values["emptied"]:
+        return "> {:.0f}".format(values.get("after_rain_h") or 0.0)
+    return "{:.1f}".format(values.get("emptying_h") or 0.0)
+
+
+def emptying_text(record, storage):
+    """Summary line on the emptying time of ``storage`` (HTML)."""
+    info = (record.get("emptying") or {}).get(storage)
+    limit = record.get("emptying_limit_h") or 0.0
+    if not info:
+        return ""
+    if not info.get("emptied"):
+        text = ("<br/>Emptying: <b style='color:#b52742'>not empty {:.0f} h after the end of the rain</b> "
+                "(D {})").format(info.get("after_rain_h") or 0.0, hours_label(info["duration_min"]))
+    else:
+        late = limit and info["emptying_h"] > limit
+        value = "{:.1f} h".format(info["emptying_h"])
+        text = "<br/>Emptying: <b{}>{}</b> after the end of the rain (slowest after D {})".format(
+            " style='color:#b52742'" if late else "", value, hours_label(info["duration_min"]))
+    if limit:
+        text += ", limit {:g} h.".format(limit)
+    else:
+        text += "."
+    if (info.get("residual_m3") or 0.0) > 0.5:
+        text += " {:.1f} m³ stay below the outlets and never drain.".format(info["residual_m3"])
+    return text
+
+
 def storage_ids(record):
     names = []
     for run in record.get("runs", []):
@@ -335,6 +367,7 @@ class VerificationPanel(QWidget):
                 hours_label(orifice["governing_duration_min"]), orifice["qmax_lps"])
             if not orifice.get("converged", True):
                 text += " <b style='color:#b52742'>Sizing did not converge: check the log.</b>"
+        text += emptying_text(self.record, storage)
         if critical is self.runs[-1] and len(self.runs) > 1:
             text += (" <br/><i>The maximum is at the longest duration tested: "
                      "add longer durations to confirm the critical one.</i>")
@@ -345,7 +378,7 @@ class VerificationPanel(QWidget):
             return
         headers = ["Duration [h]", "h [mm]", "i [mm/h]", "Max volume [m³]", "Max depth [m]",
                    "Filled [%]", "Outlet max [L/s]", "Backflow up [L/s]", "Spilled upstream [m³]",
-                   "Flooding [m³]"]
+                   "Flooding [m³]", "Emptying [h]"]
         rows = [run for run in self.runs if storage in run.get("storages", {})]
         self.table.clear()
         self.table.setColumnCount(len(headers))
@@ -360,7 +393,7 @@ class VerificationPanel(QWidget):
                      f"{values.get('outlet_lps', values['max_outflow_lps']):.1f}",
                      "" if values.get("backflow_lps") is None else f"{values['backflow_lps']:.1f}",
                      "" if values.get("upstream_overflow_m3") is None else f"{values['upstream_overflow_m3']:.1f}",
-                     f"{values['flooding_m3']:.1f}"]
+                     f"{values['flooding_m3']:.1f}", emptying_cell(values)]
             for c, text in enumerate(cells):
                 item = QTableWidgetItem(text)
                 item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)

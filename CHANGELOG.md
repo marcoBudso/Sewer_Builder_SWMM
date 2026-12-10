@@ -8,6 +8,16 @@
   simulation, so the whole run can be shown or hidden at once. Loading the
   same simulation again reuses its group and replaces its layers; two runs
   with the same name get the date and time in the group name.
+- Storage sizing (single tool and coordinated): a storage that needs no
+  volume (the outlet orifice alone keeps Qlim) is no longer shrunk to a
+  near-zero area (e.g. 0.002 m²) but kept as a manhole of 1 m²
+  (`MIN_STORAGE_AREA_M2`), with the warning "no storage volume is needed"
+  (translated in the Italian report). No area below 1 m² is ever written.
+- Unstable SWMM runs: besides a routing continuity error above 5 %, a run is
+  now repeated when a conduit has a flow instability index of 15 % or more
+  (a flat pipe backed up into a small storage sloshes while the global
+  balance is fine). Such a run is repeated with a 5 s step and
+  `INERTIAL_DAMPING FULL`: a shorter step alone makes the oscillation worse.
 - Coordinated sizing: new role "Storage emptied by pumps" for a storage with
   pumps leaving it. The storage is sized like a detention storage with the
   rectangular storms; its pumps are its outlet and their curves are scaled

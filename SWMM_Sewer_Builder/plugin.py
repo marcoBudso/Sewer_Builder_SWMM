@@ -10781,7 +10781,7 @@ class SewerSWMMBuilderDialog(QDialog):
             MANIFEST, ORIFICE_TOLERANCE, MAX_SIZING_ROUNDS, MAX_STORAGE_ROUNDS, critical_runs,
             governing_runs, hours, hours_label, limited_orifices, next_storage_volume, rectangular_storm,
             lost_volume, required_volume, resized_curve, storage_converged, storage_maxima, stuck_overflow,
-            write_csv)
+            write_csv, MIN_STORAGE_AREA_M2, is_manhole, manhole_curve, not_needed_warning, storage_not_needed)
 
         a = float(self.spn_ch_a.value())
         n = float(self.spn_ch_n.value())
@@ -10939,10 +10939,16 @@ class SewerSWMMBuilderDialog(QDialog):
                                      for run in maxima_runs)
                     history.setdefault(storage_id, []).append((capacity, required))
                     ok = storage_converged(capacity, required, lost)
+                    # No volume needed: a manhole, not a near-zero area.
+                    not_needed = storage_not_needed(definition["curve"], values.get("storage_depth_m") or 0.0,
+                                                    required, lost)
+                    manhole = not_needed and is_manhole(definition["curve"])
+                    ok = ok or manhole
                     storage_sizing[storage_id] = {
                         "volume_m3": capacity, "required_m3": required, "flooding_m3": flooding,
                         "upstream_overflow_m3": spilled, "count_upstream_overflow": count_overflow,
                         "critical_duration_min": governing["duration_min"], "converged": ok,
+                        "not_needed": manhole,
                         "rounds": [{"volume_m3": v, "required_m3": r} for v, r in history[storage_id]],
                         "curve": [list(point) for point in definition["curve"]],
                     }
@@ -10968,7 +10974,14 @@ class SewerSWMMBuilderDialog(QDialog):
                         else:
                             storage_sizing[storage_id] = frozen[storage_id]
                         continue
-                    if not ok:
+                    if manhole:
+                        self.log_msg("Warning: " + not_needed_warning(storage_id, required))
+                    elif not_needed:
+                        done = False
+                        definition["curve"] = manhole_curve(definition["curve"])
+                        self.log_msg("Storage sizing {} - {}: no volume needed, tried as a manhole of {:g} m².".format(
+                            storage_round, storage_id, MIN_STORAGE_AREA_M2))
+                    elif not ok:
                         done = False
                         target = next_storage_volume(history[storage_id])
                         definition["curve"], _factor = resized_curve(definition["curve"], capacity, target, margin=0.0)

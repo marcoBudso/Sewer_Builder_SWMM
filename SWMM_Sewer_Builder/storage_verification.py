@@ -270,7 +270,43 @@ def resized_curve(curve, capacity_m3, required_m3, margin=STORAGE_MARGIN):
     if not capacity_m3 or capacity_m3 <= 0 or required_m3 is None:
         raise ValueError("The storage capacity is unknown.")
     factor = required_m3 * (1.0 + margin) / capacity_m3
-    return [(float(depth), round(float(area) * factor, 3)) for depth, area in curve], factor
+    return floored_curve([(float(depth), float(area) * factor) for depth, area in curve]), factor
+
+
+# Smallest plan area [m²] written for a storage: a manhole.  A storage whose
+# required volume is (almost) zero is not shrunk to a near-zero area, which
+# makes SWMM oscillate, but kept as a manhole with this area.
+MIN_STORAGE_AREA_M2 = 1.0
+
+
+def floored_curve(curve, min_area=MIN_STORAGE_AREA_M2):
+    """Depth–area curve with no area below ``min_area`` (rounded to mm²)."""
+    return [(float(depth), round(max(float(area), min_area), 3)) for depth, area in curve]
+
+
+def manhole_curve(curve, min_area=MIN_STORAGE_AREA_M2):
+    """The same depths with the area of a manhole: the storage is not needed."""
+    return [(float(depth), float(min_area)) for depth, _area in curve]
+
+
+def is_manhole(curve, min_area=MIN_STORAGE_AREA_M2):
+    return bool(curve) and all(float(area) <= min_area * (1 + 1e-6) for _depth, area in curve)
+
+
+def storage_not_needed(curve, depth_m, required_m3, lost_m3, min_area=MIN_STORAGE_AREA_M2):
+    """True when the required volume fits in a manhole of ``min_area`` as
+    deep as the storage (up to ``depth_m``) and nothing is lost: the outlet
+    alone keeps the flow within its limit, no storage volume is needed."""
+    if required_m3 is None or lost_m3 > 0.01:
+        return False
+    manhole = tabular_volume(manhole_curve(curve, min_area), depth_m)
+    return required_m3 <= manhole * (1.0 + STORAGE_TOLERANCE)
+
+
+def not_needed_warning(storage_id, required_m3, min_area=MIN_STORAGE_AREA_M2):
+    """Warning written when a storage is reduced to a manhole."""
+    return ("Storage {}: no storage volume is needed (required {:.1f} m³): it is kept as a manhole of {:g} m² "
+            "and only its outlet limits the flow.".format(storage_id, required_m3 or 0.0, min_area))
 
 
 STORAGE_TOLERANCE = 0.03   # the sized storage may stay this much below full

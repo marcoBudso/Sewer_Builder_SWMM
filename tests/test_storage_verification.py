@@ -137,6 +137,23 @@ def test_required_volume_counts_flooding_and_resizes_the_curve():
         sv.resized_curve(curve, None, 330.0)
 
 
+def test_storage_not_needed_becomes_a_manhole():
+    """A storage that needs no volume is never shrunk to a near-zero area
+    (SWMM oscillates): it is kept as a manhole of MIN_STORAGE_AREA_M2."""
+    curve = [(0.0, 2000.0), (2.36, 2000.0)]
+    capacity = sv.tabular_volume(curve, 2.36)
+    shrunk, _factor = sv.resized_curve(curve, capacity, 0.002, margin=0.0)
+    assert shrunk == [(0.0, sv.MIN_STORAGE_AREA_M2), (2.36, sv.MIN_STORAGE_AREA_M2)]
+    assert sv.is_manhole(shrunk) and not sv.is_manhole(curve)
+    assert sv.manhole_curve(curve) == shrunk
+    assert sv.storage_not_needed(curve, 2.36, 0.0, 0.0)
+    assert sv.storage_not_needed(curve, 2.36, 2.3, 0.0)          # fits in a 1 m² x 2.36 m manhole
+    assert not sv.storage_not_needed(curve, 2.36, 30.0, 0.0)
+    assert not sv.storage_not_needed(curve, 2.36, 0.0, 5.0)      # floods: volume is missing
+    assert not sv.storage_not_needed(curve, 2.36, None, 0.0)
+    assert "manhole of 1 m²" in sv.not_needed_warning("14", 0.0)
+
+
 def test_storage_sizing_reaches_the_fixed_point():
     # Required volume grows with the storage: required(V) = 200 + 0.6·V -> V* = 500.
     def required(volume):

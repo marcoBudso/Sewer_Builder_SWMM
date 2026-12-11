@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Coordinated sizing: the flow an overflow weir passes on no longer counts
+  for a pump station or pumped storage that it reaches through a detention
+  storage (the storage outlet limits it): it inflated the pumps and gave a
+  false "Qlim below the weir flow" warning.
 - Pump start/stop levels:
   - the start/stop differential is never below a minimum (0.30 m, or the
     user's own start - stop when larger): in a large wet well V = 900·Q/Z

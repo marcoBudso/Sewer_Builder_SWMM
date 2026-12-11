@@ -999,7 +999,10 @@ class Coordinator:
         upstream of a pump station pass on downstream.  The station must pump
         at least that much, or its wet well backs water up to the weir crest
         and the weir spills before Qatt.  Only the last weir on each path
-        counts (a weir further up is already included in it)."""
+        counts (a weir further up is already included in it), and a weir
+        whose water reaches the station through a detention storage does not
+        count: that storage's outlet limits what goes on downstream."""
+        detention = {s["node"] for s in self.structures if s["kind"] == "storage" and s["node"] != item["node"]}
         reach = {}
         for weir_id in self.state["weirs"]:
             detail = self.details.get("weir:" + weir_id) or {}
@@ -1008,7 +1011,8 @@ class Coordinator:
                 continue
             node = self.links[weir_id][0]
             below = downstream_nodes(self.links, node)
-            if item["node"] in below:
+            if item["node"] in below and not any(
+                    d in below and item["node"] in downstream_nodes(self.links, d) for d in detention):
                 reach[weir_id] = (node, below, float(design.get("q_down_design_lps") or 0.0))
         last = [w for w, (_node, _below, _q) in reach.items()
                 if not any(other != w and reach[other][0] in reach[w][1] for other in reach)]

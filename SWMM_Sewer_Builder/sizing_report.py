@@ -114,6 +114,30 @@ WARNINGS_IT = (
      "rigurgita verso lo sfioro."),
     (r"Orifice (.+?): (.+?) L/s above its limit (.+?) L/s\.",
      "Bocca tarata {}: {} L/s oltre il limite di {} L/s."),
+    (r"Pump (.+?): its curve (.+?) delivers no flow up to (.+?) m of depth in wet well (.+?), above its start level "
+     r"(.+?) m: the wet well never drops below (.+?) m and the sewers entering it lower stay submerged \(they "
+     r"slosh\)\. Give the curve a flow from the stop level, or raise the start/stop levels\.",
+     "Pompa {}: la sua curva {} non solleva portata fino a {} m di tirante nel pozzo {}, sopra il livello di avvio "
+     "{} m: il pozzo non scende mai sotto {} m e i collettori che vi entrano più in basso restano sommersi "
+     "(oscillano). Dare alla curva una portata dal livello di arresto, oppure alzare i livelli di avvio/arresto."),
+    (r"Pump (.+?): only (.+?) m between its lowest stop level (.+?) m and the lowest sewer entering wet well "
+     r"(.+?) \((.+?) m\), less than the minimum start/stop differential (.+?) m: the start/stop levels are not "
+     r"optimized\. Lower the stop level \(and the curve's first flow\) or let the sewers enter the wet well "
+     r"higher\.",
+     "Pompa {}: solo {} m fra il livello di arresto più basso ({} m) e il collettore più basso che entra nel pozzo "
+     "{} ({} m), meno del dislivello minimo avvio/arresto di {} m: i livelli di avvio e arresto non vengono "
+     "ottimizzati. Abbassare il livello di arresto (e il primo punto con portata della curva) oppure far entrare "
+     "i collettori nel pozzo più in alto."),
+    (r"Chicago storm: the flow still oscillates in (.+?) \(SWMM flow instability index (.+?)\) after the automatic "
+     r"repetition with a 5 s step and full inertial damping: look for sewers backed up by a storage or wet well "
+     r"and check the hydrographs before using the results\.",
+     "Pioggia Chicago: la portata oscilla ancora in {} (indice di instabilità SWMM {}) dopo la ripetizione "
+     "automatica con passo di 5 s e smorzamento inerziale completo: cercare collettori rigurgitati da un invaso o "
+     "da un pozzo e controllare gli idrogrammi prima di usare i risultati."),
+    (r"Conduits that cannot be enlarged further because a larger pipe would not fit in the depth of the manholes "
+     r"at their ends: (.+?)\. Deepen those manholes or lower the pipes\.",
+     "Condotte che non si possono ingrandire perché un tubo più grande non sta nella profondità dei pozzetti di "
+     "estremità: {}. Approfondire i pozzetti o abbassare i tubi."),
     (r"Pump station (.+?): (.+?) start-ups per hour \(limit (.+?)\)\.",
      "Sollevamento {}: {} avviamenti orari (limite {})."),
     (r"Chicago storm: flooding (.+?) m³ at (.+?)\.", "Pioggia Chicago: esondazione di {} m³ in {}."),
@@ -180,6 +204,8 @@ TRIAL_IT = (
     ("Fewer start-ups per hour", "Meno avviamenti orari"), ("Start-ups not reduced", "Avviamenti non ridotti"),
     ("Would worsen the hydraulic result", "Peggiorerebbe il risultato idraulico"),
     ("Final solution selected", "Soluzione finale scelta"),
+    ("Fewest start-ups within the hydraulic limits", "Meno avviamenti entro i limiti idraulici"),
+    ("Levels ", "Livelli "), (" area x", " area ×"),
     ("Routing continuity error above the limit", "Errore di continuità oltre il limite"),
     ("QMAX_LPS flow limit exceeded", "Limite di portata QMAX_LPS superato"),
     ("Start-ups ", "Avviamenti "), ("station ", "stazione "), ("start/stop", "avvio/arresto"),
@@ -1507,6 +1533,32 @@ def fill_and_pumped_chart(r, t_h, filling_pct, pumped_pct, inflow_pct=None, fill
                       r.t("Time [h]", "Tempo [h]"), "%", markers=False, hlines=[("100 %", GREY, 100.0)])
 
 
+def level_search_table(r, rows, note=None):
+    """Table of the start/stop levels tried by the optimizer (phase 4)."""
+    if not rows or len(rows) < 2:
+        if note:
+            r.h3(r.t("Start and stop levels", "Livelli di avvio e arresto"))
+            r.p(r.warning(note))
+        return
+    r.h3(r.t("Start and stop levels tried", "Livelli di avvio e arresto provati"))
+    r.p(r.t("Every differential that fits in the wet well is simulated: the one with the fewest start-ups per hour "
+            "within the hydraulic limits is kept (then the lowest peak level).",
+            "Ogni dislivello che sta nel pozzo viene simulato: si tiene quello con meno avviamenti orari entro i "
+            "limiti idraulici (a parità, il livello massimo più basso)."))
+    body, highlight = [], []
+    for i, row in enumerate(rows):
+        levels = "; ".join("{} / {}".format(r.n(a, 2), r.n(b, 2)) for a, b in row.get("levels") or [])
+        body.append([levels or "-", r.n(row.get("differential_m"), 2), str(row.get("starts_per_hour", "-")),
+                     r.n(row.get("peak_m"), 2),
+                     (r.t("chosen", "scelto") if row.get("chosen") else
+                      r.t("yes", "sì") if row.get("ok") else r.t("no", "no"))])
+        if row.get("chosen"):
+            highlight.append(i)
+    r.table([r.t("Start / stop [m]", "Avvio / arresto [m]"), r.t("Differential [m]", "Dislivello [m]"),
+             r.t("Start-ups/h", "Avviamenti/h"), r.t("Peak level [m]", "Livello max [m]"),
+             r.t("Within limits", "Entro i limiti")], body, numeric=(1, 2, 3), highlight=highlight)
+
+
 def _time_chart_pair(r, series, before, lines, y_label, hlines=()):
     """Like _time_chart, with the series of two runs that may have different
     report steps: the last len(lines) - k lines belong to ``before``."""
@@ -1585,6 +1637,7 @@ def _optimization_pump_charts(r, record, pumps):
                                    "Stazione dimensionata: riempimento del pozzo {} a confronto con la portata "
                                    "sollevata, in % della profondità del pozzo e della portata della "
                                    "stazione.").format(r.esc(well)), width_pct=92)
+        level_search_table(r, info.get("level_search"), info.get("level_note"))
 
 
 # ------------------------------------------------------ coordinated report --
@@ -1973,6 +2026,7 @@ def _coordinated_pump(r, item, v, check, detail, station):
                                    "loro portata ({}).").format(r.esc(well), r.esc(", ".join(present)),
                                                                 r.n(depth, 2, "m"), r.n(capacity, 1, "L/s")),
                         width_pct=92)
+    level_search_table(r, detail.get("level_search"), detail.get("level_note"))
     trials = _history_trials(detail.get("history"))
     accepted = [t for t in trials if t["accepted"] and t.get("action")]
     if accepted:

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Pump start/stop levels:
+  - the start/stop differential is never below a minimum (0.30 m, or the
+    user's own start - stop when larger): in a large wet well V = 900·Q/Z
+    alone gave 1-2 cm and the pumps cycled on every step;
+  - the stop level is never below the depth where the pump curve starts to
+    deliver flow (PUMP2/PUMP4 dead band);
+  - new optimizer phase 4: every larger differential that still fits below
+    the lowest sewer entering the wet well is simulated; the station keeps
+    the one with the fewest start-ups per hour within the hydraulic limits,
+    then the lowest peak level. The levels tried are listed in the pump and
+    coordinated reports;
+  - warning when the wet well has no room for the minimum differential
+    between the stop level and the incoming sewers (levels not optimized).
+- Italian report texts for the dead-band, residual-instability, level-room
+  and manhole-depth warnings.
 - Reports: stored volume over time with every rectangular storm (critical
   duration in red), in the coordinated and in the storage report; filling
   of the wet well (or of a storage emptied by pumps) against the pumped

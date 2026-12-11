@@ -1280,6 +1280,13 @@ class Coordinator:
                         sid, checks[key]["starts_per_hour"], limit))
         if any(item["kind"] in ("pump", "storage") for item in self.structures):
             warnings.extend(stations.dead_band_warnings(chicago_doc))
+            if self.settings.max_starts_per_hour and getattr(self.settings, "optimize_levels", True):
+                sized = set()
+                for item in self.structures:
+                    if item["kind"] == "pump":
+                        sized.update(self._pump_ids(chicago_doc, item["id"]))
+                warnings.extend(stations.level_band_warnings(
+                    chicago_doc, getattr(self.settings, "min_level_differential_m", 0.0), sized))
         conduit_item = next((s for s in self.structures if s["kind"] == "conduits"), None)
         if conduit_item is not None:
             fills = parse_report(rpt)[0]

@@ -96,6 +96,12 @@ class OptimizerSettings:
     # A station already at the largest factor whose wet well still backs up
     # the sewers entering it gets a larger wet well (phase 1).
     grow_wet_well: bool = True
+    # Start/stop levels of planned stations: smallest start/stop differential
+    # [m] (also never below the user's own start - stop), and a search with
+    # SWMM for the differential with the fewest start-ups that keeps the
+    # sewers entering the wet well free (phase 4).
+    min_level_differential_m: float = 0.30
+    optimize_levels: bool = True
     # Coordinated sizing: the conduits below a pump are sized after it, so
     # a circular conduit too small for more pumped flow does not cap the pump.
     downstream_conduits_sized: bool = False
@@ -564,6 +570,7 @@ class _Network:
         self.min_level = float(settings.wet_well_min_level_m or 0.0)
         self.max_level = float(settings.wet_well_max_level_m or 0.0)
         self.max_fill_pct = float(settings.max_fill_pct or 80.0)
+        self.min_differential = float(getattr(settings, "min_level_differential_m", 0.0) or 0.0)
         options = {t[0].upper(): t[1].upper() for _i, t, _c in base.rows("OPTIONS") if len(t) >= 2}
         self.flow_units = options.get("FLOW_UNITS", "LPS")
         self.flow_to_cms = stations.FLOW_TO_CMS.get(self.flow_units, 0.001)
@@ -640,6 +647,8 @@ class _Network:
                 "startup": stations._float(tokens[5]) if len(tokens) > 5 else None,
                 "shutoff": stations._float(tokens[6]) if len(tokens) > 6 else None,
                 "well": stations.WetWell(self.base, tokens[1], self.flow_units),
+                # Below this depth the curve delivers nothing: stopping lower is meaningless.
+                "dead_band": stations.pump_dead_band(self.base, pump_id),
             }
         minimum = {str(k): float(v) for k, v in (self.min_flow or {}).items()}
         self.min_factor = {p: max(1.0, minimum.get(p, 0.0) / info["max_flow"]) for p, info in self.pumps.items()}
@@ -699,7 +708,15 @@ class _Network:
         """Lowest stop and highest start level [m above the wet-well invert]."""
         info = self.pumps[pump]
         lowest = self.min_level if self.min_level > 0 else (info["shutoff"] or 0.0)
+        lowest = max(lowest, info.get("dead_band") or 0.0)
         return lowest, info["well"].highest_start(self.max_level)
+
+    def differential_floor(self, pump):
+        """Smallest start/stop differential [m]: the setting, or the user's
+        own start - stop when larger."""
+        info = self.pumps[pump]
+        own = (info["startup"] - info["shutoff"]) if info["startup"] and info["shutoff"] is not None else 0.0
+        return max(self.min_differential, own if own > 0 else 0.0)
 
     def station(self, design, pump):
         """How the pump station is built in ``design``; None = as in the base model."""
@@ -708,7 +725,7 @@ class _Network:
         explicit = any(pump + suffix in design for suffix in ("#n", "#k", "#a"))
         if not explicit and abs(factor - 1.0) <= 1e-9:
             return None
-        plain = {"n": 1, "k": 1.0, "a": 1.0, "scale": factor, "levels": None, "fits": True,
+        plain = {"n": 1, "k": 1.0, "a": design.get(pump + "#a", 1.0), "scale": factor, "levels": None, "fits": True,
                  "q_pump": info["max_flow"] * factor, "area_m2": None, "differential": None}
         lowest, highest = self.level_range(pump)
         if self.starts_limit <= 0 or highest is None or highest <= lowest + 0.1:
@@ -718,10 +735,11 @@ class _Network:
         k = design.get(pump + "#k", 1.0)
         q_total = info["max_flow"] * factor * self.flow_to_cms
         area = well.area((lowest + highest) / 2.0, area_factor)
+        floor = self.differential_floor(pump)
         n = int(design.get(pump + "#n") or stations.first_guess_pumps(
-            q_total, self.max_pumps, self.starts_limit, area, lowest, highest))
+            q_total, self.max_pumps, self.starts_limit, area, lowest, highest, floor))
         levels, fits, differential = stations.plan_levels(
-            q_total / n, n, self.starts_limit, area, lowest, highest, k)
+            q_total / n, n, self.starts_limit, area, lowest, highest, k, floor)
         return {"n": n, "k": k, "a": area_factor, "scale": factor / n, "levels": levels, "fits": fits,
                 "q_pump": info["max_flow"] * factor / n, "area_m2": area, "differential": differential}
 
@@ -1245,6 +1263,68 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
                                              else "Would worsen the hydraulic result")
     best = current
 
+    # Phase 4: start/stop levels. Every larger differential that still fits
+    # is simulated; the station keeps the one with the fewest start-ups per
+    # hour whose hydraulics are not worse (no flooding, no conduit - the
+    # sewers entering the wet well included - above the filling limit),
+    # then the lowest peak level.
+    level_search = {}
+    if limit > 0 and getattr(settings, "optimize_levels", True):
+        for pump in network.pumps:
+            station = network.station(current["design"], pump)
+            if station is None or not station["levels"]:
+                continue
+            well = network.pumps[pump]["from"]
+
+            def station_starts(state):
+                ids = network.station_pumps(state["design"], pump)
+                return max((state["starts"].get(i, 0) for i in ids), default=0)
+
+            def hydraulics_ok(state):
+                if current["metrics"]["feasible"]:
+                    return state["metrics"]["feasible"]
+                return state["metrics"]["score"] <= current["metrics"]["score"] + 1e-9
+
+            def peak(state):
+                return (state["metrics"].get("node_depths") or {}).get(well)
+
+            fixed = {pump + "#n": station["n"], pump + "#a": station["a"]}
+            candidates = [current]
+            for k in stations.LEVEL_FACTORS:
+                if k <= station["k"] + 1e-9 or len(trials) >= settings.max_simulations:
+                    continue
+                design = dict(current["design"], **fixed)
+                design[pump + "#k"] = k
+                if not network.station(design, pump)["fits"]:
+                    break
+                state = evaluate(design, "Levels {}: {}".format(pump, network.describe_station(design, pump)))
+                if state is None:
+                    break
+                candidates.append(state)
+            rows = []
+            for state in candidates:
+                built = network.station(state["design"], pump)
+                rows.append({"k": built["k"] if built else 1.0,
+                             "levels": [list(x) for x in (built or {}).get("levels") or []],
+                             "differential_m": (built or {}).get("differential"),
+                             "starts_per_hour": station_starts(state), "peak_m": peak(state),
+                             "backs_up": network.backs_up(state["metrics"], pump),
+                             # The filling limit of the incoming sewers is part
+                             # of the hydraulic check (no conduit above it).
+                             "ok": hydraulics_ok(state) and station_starts(state) <= limit})
+            good = [(row, state) for row, state in zip(rows, candidates) if row["ok"]]
+            if good:
+                chosen_row, chosen = min(good, key=lambda rs: (rs[0]["starts_per_hour"], rs[0]["peak_m"] or 0.0,
+                                                                 rs[0]["k"]))
+                chosen_row["chosen"] = True
+                if chosen is not current:
+                    chosen["trial"].accepted = True
+                    chosen["trial"].reason = chosen["trial"].reason or (
+                        "Fewest start-ups within the hydraulic limits")
+                    current = chosen
+            level_search[pump] = rows
+    best = current
+
     best_inp = os.path.join(output_dir, "modello_swmm_ottimizzato.inp")
     final_rpt = os.path.join(output_dir, "modello_swmm_ottimizzato.rpt")
     final_out = os.path.join(output_dir, "modello_swmm_ottimizzato.out")
@@ -1283,6 +1363,11 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
             "wet_well_area_m2": area,
             "useful_volume_m3": (area * station["differential"]) if area and station["differential"] else None,
             "changed": station is not None,
+            "level_search": level_search.get(pump) or [],
+            "dead_band_m": info.get("dead_band") or 0.0,
+            "level_note": (stations.level_band_warning(pump, network.pumps[pump]["from"], *network.level_range(pump),
+                                                       network.min_differential)
+                           if limit and getattr(settings, "optimize_levels", True) else None),
         }
     return OptimizerResult(best_inp, final_rpt if os.path.isfile(final_rpt) else best["rpt"],
                            final_out if os.path.isfile(final_out) else best["out"],

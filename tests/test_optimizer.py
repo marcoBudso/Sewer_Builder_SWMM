@@ -398,7 +398,8 @@ def pump_rows(inp):
 def test_strengthened_pump_is_split_into_staggered_duty_pumps(tmp_path):
     """400 L/s in a 12 m2 wet well: V = 900 Q / Z does not fit one pump."""
     inp, rpt = pump_model(tmp_path, "station", 40.0, 1.0)
-    settings = optimizer.OptimizerSettings(max_starts_per_hour=10, max_duty_pumps=3)
+    # The wet well keeps its area in phase 1 (tested in test_model_stability).
+    settings = optimizer.OptimizerSettings(max_starts_per_hour=10, max_duty_pumps=3, grow_wet_well=False)
     result = optimizer.optimize(inp, rpt, str(tmp_path / "opt"), settings, _run)
     check_invariants(result, rpt, settings)
     assert result.feasible
@@ -429,7 +430,7 @@ def test_too_many_start_ups_enlarge_the_wet_well(tmp_path):
     """2 starts/h with at most 2 pumps: differential is capped by the inlet,
     so the wet well must grow."""
     inp, rpt = pump_model(tmp_path, "starts", 40.0, 1.0)
-    settings = optimizer.OptimizerSettings(max_starts_per_hour=2, max_duty_pumps=2)
+    settings = optimizer.OptimizerSettings(max_starts_per_hour=2, max_duty_pumps=2, grow_wet_well=False)
     result = optimizer.optimize(inp, rpt, str(tmp_path / "opt"), settings, _run)
     check_invariants(result, rpt, settings)
     station = result.pumps["P1"]

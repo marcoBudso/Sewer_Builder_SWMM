@@ -140,6 +140,18 @@ def downstream_nodes(links, node):
     return found
 
 
+def gravity_upstream(links, node):
+    """Nodes that drain to ``node`` without passing through a pump."""
+    found, todo = set(), [node]
+    while todo:
+        current = todo.pop()
+        for start, end, section in links.values():
+            if end == current and section != "PUMPS" and start not in found and start != node:
+                found.add(start)
+                todo.append(start)
+    return found
+
+
 def upstream_nodes(links, node):
     found, todo = set(), [node]
     while todo:
@@ -289,12 +301,7 @@ def compose(base, state, storm=None, settings=None, skip_pump=None):
     """INP document of ``base`` with every structure at its size in ``state``."""
     doc = base.clone()
     plain = set(state.get("plain_pumps") or ())
-    for pump, design in state["pumps"].items():
-        if pump == skip_pump or not design:
-            continue
-        network = _Network(doc, with_pumps=True, settings=_pump_settings(settings, pump, pump in plain))
-        if pump in network.pumps:
-            doc = network.document(design)
+    skips = {skip_pump} if isinstance(skip_pump, str) else set(skip_pump or ())
     for index, t, comment in list(doc.rows("WEIRS")):
         weir = state["weirs"].get(t[0])
         if weir and len(t) >= 6:
@@ -331,6 +338,24 @@ def compose(base, state, storm=None, settings=None, skip_pump=None):
             tokens = list(t)
             tokens[-2], tokens[-1] = "{:.3f}".format(depth), "{:.3f}".format(area)
             doc.set_tokens("CURVES", index, tokens, comment)
+    # Pump stations last: they may enlarge a wet well written above.
+    # Pumps sharing one wet well: the well is enlarged once, by the largest
+    # area factor of its pumps (not once per pump).
+    wells = {t[0]: t[1] for _i, t, _c in base.rows("PUMPS") if len(t) >= 2}
+    largest = {}
+    for pump, design in state["pumps"].items():
+        if pump not in skips and design and (pump + "#a") in design and pump in wells:
+            well = wells[pump]
+            if well not in largest or design[pump + "#a"] > state["pumps"][largest[well]][largest[well] + "#a"]:
+                largest[well] = pump
+    for pump, design in state["pumps"].items():
+        if pump in skips or not design:
+            continue
+        if (pump + "#a") in design and largest.get(wells.get(pump)) != pump:
+            design = dict(design, **{pump + "#a": 1.0})
+        network = _Network(doc, with_pumps=True, settings=_pump_settings(settings, pump, pump in plain))
+        if pump in network.pumps:
+            doc = network.document(design)
     if storm is not None:
         storm.apply(doc)
     return doc
@@ -879,13 +904,41 @@ class Coordinator:
                 return
 
     # ------------------------------------------------------------ pumps --
+    def station_group(self, pump):
+        """Pumps sized in the loop that leave the same wet well as ``pump``
+        (structure order): they are one station, sized together."""
+        well = self.links[pump][0]
+        plain = set(self.state.get("plain_pumps") or ())
+        return [s["id"] for s in self.structures
+                if s["kind"] == "pump" and s["id"] not in plain and self.links[s["id"]][0] == well]
+
     def size_pump(self, item, pass_no):
         pump = item["id"]
+        group = self.station_group(pump) or [pump]
+        if group[0] != pump:
+            # Already sized with the first pump of its wet well.
+            return
         folder = self._folder("pass_{}".format(pass_no), item["key"].replace(":", "_"))
         self.progress("Pass {} · pump station {}".format(pass_no, pump))
-        base = compose(self.base, self.state, self.chicago, self.settings, skip_pump=pump)
+        # With the conduits sized in the loop, the sewers draining to the wet
+        # well are sized here together with the station, every pass from the
+        # entered diameters: the station grows first (then its wet well), the
+        # sewers only for what they carry. Sized apart, sewers enlarged in one
+        # pass hold the volume and let the station shrink in the next one, and
+        # the backed-up sewers slosh with the wet well.
+        feeders = self.feeder_conduits(pump)
+        state = self.state
+        if feeders:
+            state = copy.deepcopy(self.state)
+            for link in feeders:
+                state["conduits"][link] = max(self.input_diameters[link], self.min_diameters.get(link, 0.0))
+        base = compose(self.base, state, self.chicago, self.settings, skip_pump=group)
         inp, rpt, _out = self.simulate(base, os.path.join(folder, "base"))
         settings = _pump_settings(self.settings, pump, conduits_sized=self.sizes_conduits())
+        settings.pump_ids = tuple(group)
+        if feeders:
+            settings.optimize_conduits = True
+            settings.conduit_ids = tuple(sorted(feeders))
         minimum, weirs = self.passed_on_flow(item)
         if minimum > 0 and self.params.get("pump_takes_weir_flow", True):
             settings.pump_min_flow = {pump: minimum}
@@ -902,21 +955,44 @@ class Coordinator:
             # E.g. an unstable run while the structures upstream are still far
             # from their size: keep the station and try again next pass.
             self.log("Pass {} - pump station {} not sized in this pass: {}".format(pass_no, pump, error))
-            self.details.setdefault(item["key"], {})["error"] = str(error)
+            for member in group:
+                self.details.setdefault("pump:" + member, {})["error"] = str(error)
             shutil.rmtree(folder, ignore_errors=True)
             return
-        design = {k: v for k, v in result.design.items() if k == pump or k.startswith(pump + "#")}
-        self.state["pumps"][pump] = design
-        info = result.pumps.get(pump, {})
-        history = (self.details.get(item["key"]) or {}).get("history") or []
-        self.details[item["key"]] = dict(info, feasible=result.feasible, trials=result.simulations,
-                                         history=history + _trial_history(result.trials, pass_no))
-        if info:
-            self.log("Pass {} - pump station {}: {} duty pump(s) of {:.1f}, total x{:.2f}, start-ups {}/h{}.".format(
-                pass_no, pump, info.get("duty_pumps", 1), info.get("flow_per_pump") or 0.0,
-                info.get("factor") or 1.0, info.get("starts_per_hour"),
-                "" if info.get("starts_ok") in (None, True) else " - LIMIT EXCEEDED"))
+        for link in feeders:
+            self.state["conduits"][link] = float(result.design.get(link, state["conduits"][link]))
+        for member in group:
+            key = "pump:" + member
+            self.state["pumps"][member] = {k: v for k, v in result.design.items()
+                                           if k == member or k.startswith(member + "#")}
+            info = result.pumps.get(member, {})
+            history = (self.details.get(key) or {}).get("history") or []
+            self.details[key] = dict(info, feasible=result.feasible, trials=result.simulations,
+                                     history=history + _trial_history(result.trials, pass_no))
+            if info:
+                self.log("Pass {} - pump station {}: {} duty pump(s) of {:.1f}, total x{:.2f}, wet well x{:.2f}, "
+                         "start-ups {}/h{}.".format(
+                             pass_no, member, info.get("duty_pumps", 1), info.get("flow_per_pump") or 0.0,
+                             info.get("factor") or 1.0, info.get("wet_well_area_factor") or 1.0,
+                             info.get("starts_per_hour"),
+                             "" if info.get("starts_ok") in (None, True) else " - LIMIT EXCEEDED"))
         shutil.rmtree(folder, ignore_errors=True)
+
+    def fed_conduits(self):
+        fed = set()
+        for item in self.structures:
+            if item["kind"] == "pump":
+                fed |= self.feeder_conduits(item["id"])
+        return fed
+
+    def feeder_conduits(self, pump):
+        """Circular conduits draining to the wet well of a pump station sized
+        in the loop (none when the conduits are not sized here)."""
+        if not self.sizes_conduits() or pump in set(self.state.get("plain_pumps") or ()):
+            return set()
+        nodes = gravity_upstream(self.links, self.links[pump][0]) | {self.links[pump][0]}
+        return {link for link in self.input_diameters
+                if self.links[link][0] in nodes and self.links[link][1] in nodes}
 
     def passed_on_flow(self, item):
         """(flow [L/s], weirs): the design flow that the sized overflow weirs
@@ -950,6 +1026,10 @@ class Coordinator:
         settings.pump_ids = ()
         settings.pump_min_flow = {}
         settings.start_diameters = dict(self.state["conduits"])
+        # The sewers draining to a pump station are sized with the station.
+        fed = self.fed_conduits()
+        if fed:
+            settings.conduit_ids = tuple(sorted(set(self.input_diameters) - fed))
         if self.params.get("conduit_max_simulations"):
             settings.max_simulations = int(self.params["conduit_max_simulations"])
         return settings
@@ -961,7 +1041,9 @@ class Coordinator:
         os.makedirs(folder, exist_ok=True)
         # The diameters entered by the user are the smallest allowed.
         floor = copy.deepcopy(self.state)
-        floor["conduits"] = {link: max(d, self.min_diameters.get(link, 0.0))
+        fed = self.fed_conduits()
+        floor["conduits"] = {link: (self.state["conduits"][link] if link in fed
+                                    else max(d, self.min_diameters.get(link, 0.0)))
                              for link, d in self.input_diameters.items()}
         base_inp = os.path.join(folder, "input_diameters.inp")
         compose(self.base, floor, self.chicago, self.settings).write(base_inp)

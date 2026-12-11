@@ -18,6 +18,15 @@
     sewer backed up above its filling limit held the volume and the storage
     was reduced to a manhole. Pumped storages whose pumps start higher keep
     their levels;
+  - the sewers draining to a pump station are sized together with the
+    station in its own step, every pass from the entered diameters (pump
+    first, then a larger wet well when the pumps are at their largest
+    flow and the wet well still backs the sewers up), no longer enlarged
+    afterwards to hold the volume. Pumps leaving the same wet well are
+    sized as one station;
+  - fixed: the wet-well enlargement of a pump station was lost in the
+    coordinated sizing (the storage curve of the wet well was written over
+    it), and two pumps of one wet well scaled it twice;
   - warnings: pump curves (PUMP2/PUMP4) with no flow up to a depth above the
     start level (the wet well never empties and the sewers entering it stay
     submerged), and conduits still oscillating in the final Chicago run

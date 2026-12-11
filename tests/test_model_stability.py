@@ -9,6 +9,7 @@ from SWMM_Sewer_Builder import optimizer
 from SWMM_Sewer_Builder import pump_station as stations
 
 from test_coordinated import network, storms
+from test_optimizer import pump_model
 
 
 def _run(inp, rpt, out):
@@ -129,3 +130,29 @@ def test_storage_is_kept_below_the_filling_limit_of_its_incoming_sewer(tmp_path)
     assert free["details"]["storage:N4"]["limited_by_inlet"] is None
     # Holding the same storms at a lower level takes more volume.
     assert detail["full_volume_m3"] > free["details"]["storage:N4"]["full_volume_m3"]
+
+
+def test_station_at_its_largest_flow_gets_a_larger_wet_well(tmp_path):
+    """40 L/s pump, 12 m² wet well: at x10 the wet well still backs up the
+    sewer C2 (offset 2.0 m, DN600): the wet well grows before C2 does."""
+    inp, rpt = pump_model(tmp_path, "grow", 40.0, 1.0)
+    result = optimizer.optimize(inp, rpt, str(tmp_path / "opt"), optimizer.OptimizerSettings(), _run)
+    assert result.feasible
+    grown = [t for t in result.trials if t.action.startswith("Enlarge: wet well N3")]
+    enlarged_c2 = [t.run for t in result.trials if t.action.startswith("Enlarge") and "C2 " in t.action]
+    assert grown and (not enlarged_c2 or grown[0].run < enlarged_c2[0])
+    assert result.design["P1#a"] > 1.0
+    doc = optimizer.InpDocument.read(result.best_inp)
+    areas = [float(t[-1]) for _i, t, _c in doc.rows("CURVES") if t[0] == "WW"]
+    assert areas == pytest.approx([12.0 * result.design["P1#a"]] * 2)
+
+
+def test_pumps_sharing_a_wet_well_scale_it_once():
+    """Two pumps of one wet well with area factors 4 and 2: the well is 4x, and
+    a storage size written by the coordinated sizing does not undo it."""
+    doc = optimizer.InpDocument(INP)
+    state = co.initial_state(doc)
+    state["pumps"] = {"P1": {"P1": 1.0, "P1#a": 4.0}, "P2": {"P2": 1.0, "P2#a": 2.0}}
+    composed = co.compose(doc, state, None, optimizer.OptimizerSettings())
+    areas = [float(t[-1]) for _i, t, _c in composed.rows("CURVES") if t[0] == "WW"]
+    assert areas == pytest.approx([400.0, 400.0])

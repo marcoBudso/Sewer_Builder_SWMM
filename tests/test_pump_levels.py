@@ -61,3 +61,20 @@ def test_warning_when_the_wet_well_has_no_room_for_the_levels():
     assert "not optimized" in text and "0.00 m" in text
     assert stations.level_band_warning("C_15", "17", 0.2, 1.5, 0.3) is None
     assert stations.level_band_warning("C_15", "17", 0.2, None, 0.3) is None
+
+
+def test_weir_flow_does_not_reach_a_station_through_a_detention_storage():
+    from SWMM_Sewer_Builder import coordinated as co
+    c = co.Coordinator.__new__(co.Coordinator)
+    c.links = {"C1": ("J1", "J3", "CONDUITS"), "W1": ("J3", "OF2", "WEIRS"), "C3": ("J3", "S1", "CONDUITS"),
+               "OR1": ("S1", "J4", "ORIFICES"), "C4": ("J4", "S3", "CONDUITS"), "P1": ("S3", "J9", "PUMPS"),
+               "C5": ("J5", "S3", "CONDUITS")}
+    c.state = {"weirs": {"W1": {}}}
+    c.details = {"weir:W1": {"design": {"q_down_design_lps": 800.0}}}
+    station = {"kind": "storage", "id": "S3", "node": "S3"}
+    c.structures = [{"kind": "weir", "id": "W1", "node": "J3"}, {"kind": "storage", "id": "S1", "node": "S1"},
+                    station]
+    # S1 and its orifice limit what reaches S3: the weir does not count.
+    assert c.passed_on_flow(station) == (0, [])
+    c.structures = [{"kind": "weir", "id": "W1", "node": "J3"}, station]
+    assert c.passed_on_flow(station) == (800.0, ["W1"])

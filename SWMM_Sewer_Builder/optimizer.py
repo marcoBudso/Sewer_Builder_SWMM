@@ -88,6 +88,12 @@ class OptimizerSettings:
     # the coordinated sizing, where a later pass may shrink a conduit that an
     # earlier pass enlarged). The initial report must be a run of them.
     start_diameters: dict = field(default_factory=dict)
+    # A conduit is never enlarged beyond the depth of the manholes at its
+    # ends (its crown would rise above the ground).
+    fit_node_depth: bool = True
+    # Coordinated sizing: the conduits below a pump are sized after it, so
+    # a circular conduit too small for more pumped flow does not cap the pump.
+    downstream_conduits_sized: bool = False
 
 
 @dataclass
@@ -549,14 +555,20 @@ class _Network:
                 except ValueError:
                     self.length[tokens[0]] = 0.0
         self.original = {}
+        # Every circular conduit, also when the conduits are not optimised
+        # here (the coordinated sizing sizes them in a later step).
+        self.circular = set()
         for _i, tokens, _c in base.rows("XSECTIONS"):
-            if not settings.optimize_conduits:
-                break
             if len(tokens) >= 3 and tokens[0] in self.ends and tokens[1].upper() == "CIRCULAR":
+                self.circular.add(tokens[0])
+                if not settings.optimize_conduits:
+                    continue
                 try:
                     self.original[tokens[0]] = float(tokens[2])
                 except ValueError:
                     pass
+        self.max_diameter = conduit_depth_limits(base) if getattr(settings, "fit_node_depth", True) else {}
+        self.downstream_conduits_sized = bool(getattr(settings, "downstream_conduits_sized", False))
         # Every link, to know what lies upstream and downstream of a pump.
         self.link_ends = {}
         for section in _LINK_SECTIONS:
@@ -771,10 +783,27 @@ class _Network:
         return sum(info["max_flow"] * max(0.0, design.get(pump, 1.0) - 1.0) for pump, info in self.pumps.items())
 
     def downstream_ok(self, metrics, pump):
-        """No flooding and no conduit above the filling limit below the pump."""
+        """No flooding and no conduit above the filling limit below the pump.
+
+        With ``downstream_conduits_sized`` (coordinated sizing, where the
+        conduits are sized after the pumps) a circular conduit below the pump
+        that is too small, or a node that floods only into such conduits,
+        does not hold the pump back: the conduit step enlarges them for the
+        pumped flow. Otherwise a station that is too small stays so, and the
+        conduits upstream of it are enlarged to store what it cannot pump."""
         nodes, links = self.downstream[pump]
-        return (not set(metrics["flooded_nodes"]) & nodes and
-                not set(metrics["critical_links"]) & links)
+        flooded = set(metrics["flooded_nodes"]) & nodes
+        critical = set(metrics["critical_links"]) & links
+        if self.downstream_conduits_sized:
+            critical -= self.circular
+            flooded = {node for node in flooded
+                       if not self._drains_into_circular(node)}
+        return not flooded and not critical
+
+    def _drains_into_circular(self, node):
+        """True when every link leaving ``node`` is a circular conduit."""
+        leaving = [link for link, (a, _b, _s) in self.link_ends.items() if a == node]
+        return bool(leaving) and all(link in self.circular for link in leaving)
 
     def describe_station(self, design, pump):
         station = self.station(design, pump)
@@ -819,6 +848,42 @@ def _next_station_config(network, design, pump, cursor):
         if bigger:
             return n, 1.0, bigger[0]
     return None
+
+
+def conduit_depth_limits(document):
+    """{conduit: largest diameter [m] that fits in its end nodes}: the crown
+    of the pipe stays within the depth of the manhole (or storage) at both
+    ends, offsets included. Nodes without a depth (outfalls, depth 0 = set by
+    SWMM) do not limit the pipe. A larger pipe would rise above the ground
+    and, upstream of a flow limit, turn into storage."""
+    depth, invert = {}, {}
+    for section in ("JUNCTIONS", "STORAGE"):
+        for _i, tokens, _c in document.rows(section):
+            if len(tokens) >= 3:
+                try:
+                    invert[tokens[0]], depth[tokens[0]] = float(tokens[1]), float(tokens[2])
+                except ValueError:
+                    pass
+    options = {t[0].upper(): t[1].upper() for _i, t, _c in document.rows("OPTIONS") if len(t) >= 2}
+    elevation = options.get("LINK_OFFSETS", "DEPTH") == "ELEVATION"
+    limits = {}
+    for _i, tokens, _c in document.rows("CONDUITS"):
+        if len(tokens) < 7:
+            continue
+        room = []
+        for node, value in ((tokens[1], tokens[5]), (tokens[2], tokens[6])):
+            if depth.get(node, 0.0) <= 0:
+                continue
+            try:
+                offset = float(value)
+            except ValueError:
+                offset = 0.0
+            if elevation and value != "*":
+                offset -= invert[node]
+            room.append(depth[node] - max(0.0, offset))
+        if room:
+            limits[tokens[0]] = max(0.0, min(room))
+    return limits
 
 
 def _next_size(sizes, diameter):
@@ -981,7 +1046,8 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
             conduits = [link for link in critical if not (set(network.ends[link]) <= hold)]
             for link in conduits + pumps:
                 bigger = _next_size(catalogue(link), design[link])
-                if bigger is not None and bigger <= capped.get(link, float("inf")) + 1e-9:
+                if bigger is not None and bigger <= min(capped.get(link, float("inf")),
+                                                        network.max_diameter.get(link, float("inf"))) + 1e-9:
                     upgrades.append((link, design[link], bigger))
                     design[link] = bigger
             if upgrades:

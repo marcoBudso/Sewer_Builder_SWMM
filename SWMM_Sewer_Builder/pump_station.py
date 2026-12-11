@@ -236,3 +236,48 @@ def startups_per_hour(rpt_path, out_path, pump_ids):
         elif total is not None:
             result[pump] = total
     return result
+
+
+_NUMBER_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?$")
+
+
+def dead_band_warnings(doc):
+    """Warnings for pumps whose depth curve (PUMP2/PUMP4: flow against the
+    depth in the wet well) delivers no flow up to a depth above the pump's
+    start level: the pump is "on" but does not pump, the wet well never
+    drops below that depth and the sewers entering below it stay
+    submerged, which makes them slosh after every rain."""
+    types, points = {}, {}
+    for _i, tokens, _c in doc.rows("CURVES"):
+        if len(tokens) >= 4 and not _NUMBER_RE.match(tokens[1]):
+            types[tokens[0]] = tokens[1].upper()
+            values = tokens[2:4]
+        elif len(tokens) >= 3:
+            values = tokens[1:3]
+        else:
+            continue
+        x, y = _float(values[0]), _float(values[1])
+        if x is not None and y is not None:
+            points.setdefault(tokens[0], []).append((x, y))
+    warnings = []
+    for _i, tokens, _c in doc.rows("PUMPS"):
+        if len(tokens) < 4 or types.get(tokens[3]) not in ("PUMP2", "PUMP4"):
+            continue
+        curve = sorted(points.get(tokens[3]) or [])
+        first = next((x for x, y in curve if y > 0), None)
+        if first is None:
+            continue
+        if types[tokens[3]] == "PUMP2":
+            # Stepwise: the flow of a point applies up to its depth, so the
+            # first flow starts at the depth of the point before it.
+            before = [x for x, _y in curve if x < first]
+            first = before[-1] if before else 0.0
+        start = _float(tokens[5]) if len(tokens) > 5 else None
+        level = start if start is not None and start > 0 else 0.0
+        if first > level + 0.05:
+            warnings.append(
+                "Pump {}: its curve {} delivers no flow up to {:.2f} m of depth in wet well {}, above its start level "
+                "{:.2f} m: the wet well never drops below {:.2f} m and the sewers entering it lower stay "
+                "submerged (they slosh). Give the curve a flow from the stop level, or raise the start/stop "
+                "levels.".format(tokens[0], tokens[3], first, tokens[1], level, first))
+    return warnings

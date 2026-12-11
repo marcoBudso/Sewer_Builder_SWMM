@@ -144,7 +144,9 @@ def test_weir_and_storage_are_sized_consistently(tmp_path):
     """The storage would fill above the weir crest upstream: it is sized
     below the crest, and the weir is corrected for the new storage."""
     doc, chicago, rect = storms(network())
-    params = {"weirs": {"W1": {"q_att_lps": 60.0, "max_head_m": 0.3}}, "max_passes": 5}
+    # Only the crest rule here (the inlet rule is tested below).
+    params = {"weirs": {"W1": {"q_att_lps": 60.0, "max_head_m": 0.3}}, "max_passes": 5,
+              "limit_storage_to_inlet": False}
     result = co.Coordinator(doc, str(tmp_path / "work"), chicago, rect, params, _run).run()
     assert result["converged"], result["warnings"]
     assert len(result["passes"]) >= 2
@@ -340,7 +342,9 @@ def test_storage_that_needs_no_volume_becomes_a_manhole(tmp_path):
     model = network()
     model[6][0]["qmax_lps"] = 400.0
     doc, chicago, rect = storms(model, durations=(60, 240))
-    params = {"max_passes": 3}
+    # The storage may fill up to its top (below the filling limit of its
+    # DN600 inlet the bottom orifice cannot pass 400 L/s).
+    params = {"max_passes": 3, "limit_storage_to_inlet": False}
     result = co.Coordinator(doc, str(tmp_path / "work"), chicago, rect, params, _run,
                             include={"storage:N4"}).run()
     detail = result["details"]["storage:N4"]

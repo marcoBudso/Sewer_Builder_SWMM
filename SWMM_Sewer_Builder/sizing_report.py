@@ -1718,7 +1718,9 @@ def _coordinated_storage(r, item, v, check, detail):
         (r.t("Useful depth", "Profondità utile"), "{}{}".format(
             r.n(detail.get("useful_depth_m"), 2, "m"),
             r.t(", below the crest of weir {}", ", sotto la soglia dello sfioro {}").format(r.esc(detail["limited_by_weir"]))
-            if detail.get("limited_by_weir") else "")) if detail.get("useful_depth_m") is not None else None,
+            if detail.get("limited_by_weir") else
+            r.t(", filling limit of the incoming sewer {}", ", riempimento ammesso della condotta in arrivo {}").format(
+                r.esc(detail["limited_by_inlet"])) if detail.get("limited_by_inlet") else "")) if detail.get("useful_depth_m") is not None else None,
         (r.t("Critical duration · max stored volume", "Durata critica · volume massimo invasato"), "{} · {}".format(
             r.dur_label(check["critical_duration_min"]) if check.get("critical_duration_min") else "-",
             r.n(check.get("max_volume_m3"), 1, "m³"))) if check else None,
@@ -1992,11 +1994,16 @@ def build_coordinated(record, folder, lang="en"):
         r.t("The pass is repeated starting from the sizes found until no structure changes any more (at most {} passes).",
             "La passata si ripete partendo dalle dimensioni trovate finché nessuna opera cambia più (al massimo {} "
             "passate).").format(params.get("max_passes", "-")),
-        r.t("Consistency rules: {}; {}.", "Regole di coerenza: {}; {}.").format(
+        r.t("Consistency rules: {}; {}; {}.", "Regole di coerenza: {}; {}; {}.").format(
             r.t("a storage stays below the crest of the weirs upstream" if params.get("limit_storage_to_crest", True)
                 else "storage level not limited by the weirs upstream",
                 "l'invaso resta sotto la soglia degli sfiori a monte" if params.get("limit_storage_to_crest", True)
                 else "livello dell'invaso non limitato dagli sfiori a monte"),
+            r.t("a storage stays below the filling limit of the sewers entering it"
+                if params.get("limit_storage_to_inlet", True) else "storage level not limited by its incoming sewers",
+                "l'invaso resta sotto il riempimento ammesso delle condotte in arrivo"
+                if params.get("limit_storage_to_inlet", True) else
+                "livello dell'invaso non limitato dalle condotte in arrivo"),
             r.t("a pump station below a weir pumps at least the flow that the weir passes on",
                 "un sollevamento a valle di uno sfioro solleva almeno la portata che lo sfioro lascia passare")),
     ])

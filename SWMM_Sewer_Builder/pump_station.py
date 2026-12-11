@@ -35,6 +35,8 @@ STAGGER_M = 0.10          # level step between successive duty pumps
 FREEBOARD_M = 0.30        # below the wet-well top when no inlet sewer is found
 DIFFERENTIAL_FACTORS = (1.0, 1.25, 1.5, 2.0, 3.0)
 AREA_FACTORS = (1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+# Start/stop differentials tried by the level search (times the smallest one).
+LEVEL_FACTORS = (1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0)
 # SWMM 5.2 default MIN_SURFAREA (12.566 ft²) for a junction used as wet well.
 DEFAULT_JUNCTION_AREA_M2 = 1.167
 
@@ -137,13 +139,17 @@ def staggered_levels(stop, differential, n):
     return [(stop + differential + i * STAGGER_M, stop + i * STAGGER_M) for i in range(n)]
 
 
-def plan_levels(q_pump_cms, n, starts_per_hour, area, lowest_stop, highest_start, k=1.0):
+def plan_levels(q_pump_cms, n, starts_per_hour, area, lowest_stop, highest_start, k=1.0, min_differential=0.0):
     """Start/stop levels of ``n`` duty pumps from V = 900·Q/Z.
+
+    The start/stop differential is the one of V = 900·Q/Z, at least
+    ``min_differential`` [m] (in a large wet well the rule alone gives a few
+    centimetres and the pump starts and stops all the time), times ``k``.
 
     Returns ``(levels, fits, differential)``: ``fits`` is False when the
     differential had to be cut to keep the last start below ``highest_start``.
     """
-    differential = k * 900.0 * q_pump_cms / starts_per_hour / area
+    differential = k * max(900.0 * q_pump_cms / starts_per_hour / area, float(min_differential or 0.0))
     room = highest_start - lowest_stop - (n - 1) * STAGGER_M
     fits = differential <= room + 1e-9
     if not fits:
@@ -151,10 +157,12 @@ def plan_levels(q_pump_cms, n, starts_per_hour, area, lowest_stop, highest_start
     return staggered_levels(lowest_stop, differential, n), fits, differential
 
 
-def first_guess_pumps(q_total_cms, max_pumps, starts_per_hour, area, lowest_stop, highest_start):
+def first_guess_pumps(q_total_cms, max_pumps, starts_per_hour, area, lowest_stop, highest_start,
+                      min_differential=0.0):
     """Fewest duty pumps whose levels from V = 900·Q/Z fit in the wet well."""
     for n in range(1, max(1, max_pumps) + 1):
-        _levels, fits, _dh = plan_levels(q_total_cms / n, n, starts_per_hour, area, lowest_stop, highest_start)
+        _levels, fits, _dh = plan_levels(q_total_cms / n, n, starts_per_hour, area, lowest_stop, highest_start,
+                                         min_differential=min_differential)
         if fits:
             return n
     return max(1, max_pumps)
@@ -241,12 +249,7 @@ def startups_per_hour(rpt_path, out_path, pump_ids):
 _NUMBER_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?$")
 
 
-def dead_band_warnings(doc):
-    """Warnings for pumps whose depth curve (PUMP2/PUMP4: flow against the
-    depth in the wet well) delivers no flow up to a depth above the pump's
-    start level: the pump is "on" but does not pump, the wet well never
-    drops below that depth and the sewers entering below it stay
-    submerged, which makes them slosh after every rain."""
+def _curve_points(doc):
     types, points = {}, {}
     for _i, tokens, _c in doc.rows("CURVES"):
         if len(tokens) >= 4 and not _NUMBER_RE.match(tokens[1]):
@@ -259,19 +262,82 @@ def dead_band_warnings(doc):
         x, y = _float(values[0]), _float(values[1])
         if x is not None and y is not None:
             points.setdefault(tokens[0], []).append((x, y))
+    return types, points
+
+
+def _dead_band(kind, points):
+    """Depth [m] up to which a PUMP2/PUMP4 curve delivers no flow (None for
+    other curves or a curve with no flow at all)."""
+    if kind not in ("PUMP2", "PUMP4"):
+        return None
+    curve = sorted(points or [])
+    first = next((x for x, y in curve if y > 0), None)
+    if first is None:
+        return None
+    if kind == "PUMP2":
+        # Stepwise: the flow of a point applies up to its depth, so the
+        # first flow starts at the depth of the point before it.
+        before = [x for x, _y in curve if x < first]
+        return before[-1] if before else 0.0
+    # PUMP4: linear from the last zero point.
+    zeros = [x for x, y in curve if y <= 0 and x < first]
+    return zeros[-1] if zeros else 0.0
+
+
+def pump_dead_band(doc, pump):
+    """Depth [m] in the wet well below which ``pump`` delivers nothing."""
+    types, points = _curve_points(doc)
+    for _i, tokens, _c in doc.rows("PUMPS"):
+        if len(tokens) >= 4 and tokens[0] == pump:
+            return _dead_band(types.get(tokens[3]), points.get(tokens[3])) or 0.0
+    return 0.0
+
+
+def level_band_warning(pump, well, lowest, highest, min_differential):
+    """Warning when the room between the lowest stop level and the highest
+    start level (the lowest sewer entering the wet well) is smaller than the
+    minimum start/stop differential: the levels cannot be optimized."""
+    if highest is None or not min_differential or highest - lowest >= min_differential - 1e-6:
+        return None
+    return ("Pump {}: only {:.2f} m between its lowest stop level {:.2f} m and the lowest sewer entering wet well "
+            "{} ({:.2f} m), less than the minimum start/stop differential {:.2f} m: the start/stop levels are not "
+            "optimized. Lower the stop level (and the curve's first flow) or let the sewers enter the wet well "
+            "higher.".format(pump, max(highest - lowest, 0.0), lowest, well, highest, min_differential))
+
+
+def level_band_warnings(doc, min_differential, pumps=None):
+    """level_band_warning for every pump of ``doc`` (only ``pumps`` when given)."""
+    types, points = _curve_points(doc)
+    units = {t[0].upper(): t[1].upper() for _i, t, _c in doc.rows("OPTIONS") if len(t) >= 2}.get("FLOW_UNITS", "LPS")
+    length = LENGTH_TO_M.get(units, 1.0)
     warnings = []
     for _i, tokens, _c in doc.rows("PUMPS"):
-        if len(tokens) < 4 or types.get(tokens[3]) not in ("PUMP2", "PUMP4"):
+        if len(tokens) < 4 or (pumps is not None and tokens[0] not in pumps):
             continue
-        curve = sorted(points.get(tokens[3]) or [])
-        first = next((x for x, y in curve if y > 0), None)
+        shutoff = _float(tokens[6]) if len(tokens) > 6 else None
+        dead = _dead_band(types.get(tokens[3]), points.get(tokens[3])) or 0.0
+        lowest = max((shutoff or 0.0) * length, dead * length)
+        well = WetWell(doc, tokens[1], units)
+        text = level_band_warning(tokens[0], tokens[1], lowest, well.highest_start(), min_differential)
+        if text:
+            warnings.append(text)
+    return warnings
+
+
+def dead_band_warnings(doc):
+    """Warnings for pumps whose depth curve (PUMP2/PUMP4: flow against the
+    depth in the wet well) delivers no flow up to a depth above the pump's
+    start level: the pump is "on" but does not pump, the wet well never
+    drops below that depth and the sewers entering below it stay
+    submerged, which makes them slosh after every rain."""
+    types, points = _curve_points(doc)
+    warnings = []
+    for _i, tokens, _c in doc.rows("PUMPS"):
+        if len(tokens) < 4:
+            continue
+        first = _dead_band(types.get(tokens[3]), points.get(tokens[3]))
         if first is None:
             continue
-        if types[tokens[3]] == "PUMP2":
-            # Stepwise: the flow of a point applies up to its depth, so the
-            # first flow starts at the depth of the point before it.
-            before = [x for x, _y in curve if x < first]
-            first = before[-1] if before else 0.0
         start = _float(tokens[5]) if len(tokens) > 5 else None
         level = start if start is not None and start > 0 else 0.0
         if first > level + 0.05:

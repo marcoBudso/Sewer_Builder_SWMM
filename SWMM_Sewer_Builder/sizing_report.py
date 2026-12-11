@@ -1025,6 +1025,23 @@ def build_storage(record, folder, lang="en"):
                                                               "Capacità dell'invaso alla profondità massima"),
                                crit_d, r.t("{} · max stored volume vs storm duration",
                                            "{} · volume massimo invasato per durata").format(name), r), width_pct=92)
+        volumes = []
+        for run in runs:
+            out = Path(run.get("folder") or "") / (run.get("out") or "")
+            if run.get("out") and out.is_file():
+                from .out_series import read_series as _read_series
+
+                ts = _read_series(str(out), nodes=[name], max_points=300)
+                node = ((ts or {}).get("nodes") or {}).get(name) or {}
+                if node.get("volume_m3"):
+                    volumes.append((run["duration_min"], list(zip(ts["t_h"], node["volume_m3"]))))
+        chart = volume_time_chart(r, volumes, crit_d, values.get("capacity_m3"),
+                                  r.t("Storage capacity", "Capacità dell'invaso")) if volumes else None
+        if chart is not None:
+            r.image(chart, r.t("Volume stored in {} over time with every rectangular storm: the critical duration is the "
+                               "one that fills it most.",
+                               "Volume invasato in {} nel tempo con ogni pioggia rettangolare: la durata critica è "
+                               "quella che lo riempie di più.").format(r.esc(name)), width_pct=92)
         if any(p[1] for p in pts("outlet_lps")):
             limit = sum(o["qmax_lps"] for o in orifices if outlet_of.get(o["link_id"], name) == name) or None
             r.image(_storage_chart(pts("outlet_lps"), r.t("Outlet max discharge [L/s]", "Portata uscente massima [L/s]"),
@@ -1445,6 +1462,51 @@ def pump_charts(r, station, series, levels=(), well_depth=None, before=None):
     return level_image, flow_image
 
 
+def volume_time_chart(r, runs, critical=None, capacity=None, capacity_label=""):
+    """Stored volume over time, one line per storm duration.
+    runs: [(duration_min, [(t_h, volume_m3)])]; the critical duration is
+    drawn in red, the others in shades of blue from short to long."""
+    runs = [(d, pts) for d, pts in sorted(runs, key=lambda x: x[0]) if len(pts) > 1]
+    if not runs:
+        return None
+    end = 0.0
+    for _d, pts in runs:
+        peak = max(v for _t, v in pts)
+        active = [t for t, v in pts if v > 0.01 * peak] if peak > 0 else []
+        end = max(end, active[-1] if active else 0.0)
+    lines = []
+    count = len(runs)
+    for i, (duration, pts) in enumerate(runs):
+        if duration == critical:
+            colour = RED
+        else:
+            shade = i / max(1, count - 1)
+            colour = QColor(int(140 - 120 * shade), int(185 - 110 * shade), int(230 - 90 * shade))
+        label = "D {}".format(r.dur_label(duration)) + (r.t(" (critical)", " (critica)") if duration == critical else "")
+        lines.append((label, colour, [(t, v) for t, v in pts if t <= end * 1.05 + 1e-9], False))
+    hlines = [(capacity_label, GREEN, capacity)] if capacity else []
+    return line_chart(lines, r.t("Time from the start of the rain [h]", "Tempo dall'inizio della pioggia [h]"),
+                      r.t("Stored volume [m³]", "Volume invasato [m³]"), markers=False, hlines=hlines)
+
+
+def fill_and_pumped_chart(r, t_h, filling_pct, pumped_pct, inflow_pct=None, fill_label=None):
+    """Filling of a wet well or storage and pumped flow on one axis, both in
+    % (of the depth or volume, and of the station capacity)."""
+    if len(t_h) < 2:
+        return None
+    lines = [(fill_label or r.t("Filling of the wet well", "Riempimento del pozzo"),
+              BLUE, filling_pct, False),
+             (r.t("Pumped flow", "Portata sollevata"),
+              RED, pumped_pct, False)]
+    if inflow_pct:
+        lines.append((r.t("Inflow [% of the station capacity]", "Portata in arrivo [% della portata della stazione]"),
+                      GREY, inflow_pct, True))
+    end = _active_end(t_h, pumped_pct, inflow_pct or []) + 1
+    return line_chart([(label, colour, list(zip(t_h[:end], values[:end])), dashed)
+                       for label, colour, values, dashed in lines if values],
+                      r.t("Time [h]", "Tempo [h]"), "%", markers=False, hlines=[("100 %", GREY, 100.0)])
+
+
 def _time_chart_pair(r, series, before, lines, y_label, hlines=()):
     """Like _time_chart, with the series of two runs that may have different
     report steps: the last len(lines) - k lines belong to ``before``."""
@@ -1505,6 +1567,24 @@ def _optimization_pump_charts(r, record, pumps):
         r.image(flow, r.t("Flow reaching the wet well and flow pumped by the station, sized and starting model.",
                           "Portata in arrivo al pozzo e portata sollevata dalla stazione, dimensionata e di partenza."),
                 width_pct=92)
+        node = ((series or {}).get("nodes") or {}).get(well) or {}
+        links = (series or {}).get("links") or {}
+        present = [p for p in ids if p in links]
+        from .pump_station import FLOW_TO_CMS
+
+        units = {t[0].upper(): t[1].upper() for _i, t, _c in doc.rows("OPTIONS") if len(t) >= 2}.get("FLOW_UNITS", "LPS")
+        capacity = (info.get("new_max_flow") or 0.0) * FLOW_TO_CMS.get(units, 0.001) * 1000.0
+        depth = nodes.get(well, {}).get("depth")
+        if node.get("depth_m") and present and capacity and depth:
+            chart = fill_and_pumped_chart(
+                r, series.get("t_h") or [], [100.0 * d / depth for d in node["depth_m"]],
+                [100.0 * sum(x) / capacity for x in zip(*[links[p] for p in present])])
+            if chart is not None:
+                r.image(chart, r.t("Sized station: filling of wet well {} against the pumped flow, in % of the well "
+                                   "depth and of the station capacity.",
+                                   "Stazione dimensionata: riempimento del pozzo {} a confronto con la portata "
+                                   "sollevata, in % della profondità del pozzo e della portata della "
+                                   "stazione.").format(r.esc(well)), width_pct=92)
 
 
 # ------------------------------------------------------ coordinated report --
@@ -1778,6 +1858,16 @@ def _coordinated_storage(r, item, v, check, detail):
                                    limit, "Qlim" if limit else "", check.get("critical_duration_min"),
                                    r.t("{} · outflow vs storm duration", "{} · portata uscente per durata").format(sid), r),
                     width_pct=92)
+    volumes = check.get("volume_series") or []
+    if volumes:
+        chart = volume_time_chart(r, [(x["duration_min"], list(zip(x["t_h"], x["volume_m3"]))) for x in volumes],
+                                  check.get("critical_duration_min"), v.get("useful_volume_m3") or v.get("volume_m3"),
+                                  r.t("Storage volume", "Volume dell'invaso"))
+        if chart is not None:
+            r.image(chart, r.t("Volume stored in {} over time with every rectangular storm: the critical duration is the "
+                               "one that fills it most.",
+                               "Volume invasato in {} nel tempo con ogni pioggia rettangolare: la durata critica è "
+                               "quella che lo riempie di più.").format(r.esc(sid)), width_pct=92)
     ts = check.get("series") or {}
     node = (ts.get("nodes") or {}).get(sid)
     if node:
@@ -1785,7 +1875,9 @@ def _coordinated_storage(r, item, v, check, detail):
         top = max((d for d, _a in curve), default=None)
         hlines = []
         if detail.get("useful_depth_m") is not None and top and detail["useful_depth_m"] < top - 1e-3:
-            hlines.append((r.t("Useful depth (weir crest)", "Profondità utile (soglia sfioro)"), GREEN,
+            hlines.append((r.t("Useful depth (incoming sewer)", "Profondità utile (condotta in arrivo)")
+                           if detail.get("limited_by_inlet") else
+                           r.t("Useful depth (weir crest)", "Profondità utile (soglia sfioro)"), GREEN,
                            detail["useful_depth_m"]))
         if top:
             hlines.append((r.t("Storage depth", "Profondità dell'invaso"), RED, top))
@@ -1805,6 +1897,23 @@ def _coordinated_storage(r, item, v, check, detail):
                 r.t("Critical rectangular storm ({}): flow reaching storage {} and flow leaving it.",
                     "Pioggia rettangolare critica ({}): portata in arrivo all'invaso {} e portata uscente.").format(
                     duration, r.esc(sid)), width_pct=92)
+        # Storage emptied by pumps: filling against the pumped flow.
+        pump_ids = [p for p in ((pumps or {}).get("ids") or []) if p in links]
+        capacity = sum(((pumps or {}).get("flow_lps") or {}).values())
+        useful = v.get("useful_volume_m3") or v.get("volume_m3")
+        if pump_ids and capacity and useful and node.get("volume_m3"):
+            pumped = [sum(x) for x in zip(*[links[p] for p in pump_ids])]
+            chart = fill_and_pumped_chart(
+                r, ts.get("t_h") or [], [100.0 * x / useful for x in node["volume_m3"]],
+                [100.0 * q / capacity for q in pumped], None,
+                r.t("Filling of the storage", "Riempimento dell'invaso"))
+            if chart is not None:
+                r.image(chart, r.t("Critical rectangular storm ({}): filling of storage {} against the pumped flow, in % "
+                                   "of the useful volume ({}) and of the pumps all running ({}).",
+                                   "Pioggia rettangolare critica ({}): riempimento dell'invaso {} a confronto con la "
+                                   "portata sollevata, in % del volume utile ({}) e delle pompe tutte in funzione "
+                                   "({}).").format(duration, r.esc(sid), r.n(useful, 0, "m³"), r.n(capacity, 1, "L/s")),
+                        width_pct=92)
 
 
 def _coordinated_pump(r, item, v, check, detail, station):
@@ -1822,6 +1931,9 @@ def _coordinated_pump(r, item, v, check, detail, station):
         (r.t("Start / stop above the wet-well invert", "Avvio / arresto sul fondo del pozzo"), "; ".join(
             "{} {} / {} m".format(r.esc(p), r.n(lv[0], 2), r.n(lv[1], 2)) for p, lv in zip(ids, levels)
             if lv and lv[0] is not None) or "-"),
+        (r.t("Wet well · plan area", "Pozzo · area in pianta"), "{} · {}".format(
+            r.esc(check.get("wet_well") or station.get("wet_well") or "-"), r.n(check["wet_well_area_m2"], 0, "m²")))
+        if check.get("wet_well_area_m2") else
         (r.t("Wet well · area factor", "Pozzo · fattore sull'area"), "{} · ×{}".format(
             r.esc(check.get("wet_well") or station.get("wet_well") or "-"), r.n(station.get("area_factor"), 2))),
         (r.t("Start-ups per hour (final check)", "Avviamenti orari (verifica finale)"),
@@ -1841,6 +1953,26 @@ def _coordinated_pump(r, item, v, check, detail, station):
         r.image(flow, r.t("Chicago storm, final station: flow reaching the wet well and flow pumped.",
                           "Pioggia Chicago, stazione finale: portata in arrivo al pozzo e portata sollevata."),
                 width_pct=92)
+        node = (series.get("nodes") or {}).get(well) or {}
+        links = series.get("links") or {}
+        every = check.get("well_pump_ids") or ids
+        capacity = check.get("well_capacity_lps") or station.get("total_flow") or \
+            (v.get("flow_per_pump") or 0.0) * v.get("duty_pumps", 1)
+        depth = check.get("wet_well_depth_m")
+        present = [p for p in every if p in links]
+        if node.get("depth_m") and present and capacity and depth:
+            pumped = [sum(x) for x in zip(*[links[p] for p in present])]
+            chart = fill_and_pumped_chart(
+                r, series.get("t_h") or [], [100.0 * d / depth for d in node["depth_m"]],
+                [100.0 * q / capacity for q in pumped])
+            if chart is not None:
+                r.image(chart, r.t("Chicago storm, final station: filling of wet well {} against the flow pumped by all "
+                                   "its pumps ({}), in % of the well depth ({}) and of their capacity ({}).",
+                                   "Pioggia Chicago, stazione finale: riempimento del pozzo {} a confronto con la portata "
+                                   "sollevata da tutte le sue pompe ({}), in % della profondità del pozzo ({}) e della "
+                                   "loro portata ({}).").format(r.esc(well), r.esc(", ".join(present)),
+                                                                r.n(depth, 2, "m"), r.n(capacity, 1, "L/s")),
+                        width_pct=92)
     trials = _history_trials(detail.get("history"))
     accepted = [t for t in trials if t["accepted"] and t.get("action")]
     if accepted:

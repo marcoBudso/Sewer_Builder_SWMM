@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Reports: stored volume over time with every rectangular storm (critical
+  duration in red), in the coordinated and in the storage report; filling
+  of the wet well (or of a storage emptied by pumps) against the pumped
+  flow, both in %, in the coordinated and in the pump optimization report.
+  The coordinated report shows the plan area of the wet well.
 - Coordinated sizing no longer turns sewers into storage (which made the
   model slosh: inflows to wet wells and storages oscillating for hours):
   - a conduit is never enlarged beyond the depth of the manholes at its ends

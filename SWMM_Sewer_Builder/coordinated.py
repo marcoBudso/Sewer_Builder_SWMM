@@ -1255,10 +1255,25 @@ class Coordinator:
                 ids = [p for p in self._pump_ids(chicago_doc, sid)]
                 starts = stations.startups_per_hour(rpt, out, ids)
                 wet_well = self.links[sid][0]
+                # Every pump leaving the wet well (other stations sharing it
+                # included): the filling of the well against all it pumps.
+                well_ids = [t[0] for _i, t, _c in chicago_doc.rows("PUMPS") if len(t) >= 4 and t[1] == wet_well]
+                units = {t[0].upper(): t[1].upper() for _i, t, _c in chicago_doc.rows("OPTIONS")
+                         if len(t) >= 2}.get("FLOW_UNITS", "LPS")
+                curve_max = {}
+                for _i, t, _c in chicago_doc.rows("CURVES"):
+                    value = _float(t[-1]) if len(t) >= 3 else None
+                    if value is not None:
+                        curve_max[t[0]] = max(curve_max.get(t[0], 0.0), value)
+                well_capacity = sum(curve_max.get(t[3], 0.0) for _i, t, _c in chicago_doc.rows("PUMPS")
+                                    if len(t) >= 4 and t[1] == wet_well) * stations.FLOW_TO_CMS.get(units, 0.001) * 1000
+                well_area = stations.WetWell(chicago_doc, wet_well, units)
                 checks[key] = {"starts_per_hour": max((starts.get(i, 0) for i in ids), default=0),
                                "pump_ids": ids, "wet_well": wet_well,
                                "wet_well_depth_m": self.nodes.get(wet_well, {}).get("depth"),
-                               "series": read_series(out, nodes=[wet_well], links=ids)}
+                               "well_pump_ids": well_ids, "well_capacity_lps": well_capacity,
+                               "wet_well_area_m2": well_area.area(0.0) if well_area.storage_row is not None else None,
+                               "series": read_series(out, nodes=[wet_well], links=sorted(set(ids) | set(well_ids)))}
                 limit = self.settings.max_starts_per_hour
                 if limit and checks[key]["starts_per_hour"] > limit:
                     warnings.append("Pump station {}: {} start-ups per hour (limit {:g}).".format(
@@ -1334,6 +1349,17 @@ class Coordinator:
                                                                   default=0.0),
                            "orifices": {o: max(r["peaks"].get(o.casefold(), 0.0) for r in rect_runs)
                                         for o in item["outlets"]}}
+            # Stored volume in time with every duration: which one fills the
+            # storage most, and when.
+            volumes = []
+            for f in files["rectangular"]:
+                ts = read_series(f["out"], nodes=[sid], max_points=300)
+                node_ts = ((ts or {}).get("nodes") or {}).get(sid) or {}
+                if node_ts.get("volume_m3"):
+                    volumes.append({"duration_min": f["duration_min"], "t_h": ts["t_h"],
+                                    "volume_m3": node_ts["volume_m3"]})
+            if volumes:
+                checks[key]["volume_series"] = volumes
             # Level and outflow in time with the critical duration.
             run = next((f for f in files["rectangular"] if f["duration_min"] == critical.get("duration_min")), None)
             if run is not None:

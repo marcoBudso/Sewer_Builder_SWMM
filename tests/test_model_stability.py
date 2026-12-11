@@ -125,6 +125,10 @@ def test_storage_is_kept_below_the_filling_limit_of_its_incoming_sewer(tmp_path)
     assert detail["limited_by_inlet"] == "C3" and detail["limited_by_weir"] is None
     assert detail["useful_depth_m"] == pytest.approx(0.48, abs=1e-6)
     assert detail["converged"]
+    # The stored volume in time of every duration, for the report chart.
+    volumes = result["checks"]["storage:N4"]["volume_series"]
+    assert [v["duration_min"] for v in volumes] == [60, 240]
+    assert all(max(v["volume_m3"]) > 0 for v in volumes)
     free = co.Coordinator(doc, str(tmp_path / "free"), chicago, rect, dict(params, limit_storage_to_inlet=False),
                           _run, include={"storage:N4"}).run()
     assert free["details"]["storage:N4"]["limited_by_inlet"] is None

@@ -39,7 +39,9 @@ def read_series(out_path, nodes=(), links=(), max_points=MAX_POINTS):
                   "step_s": step, "nodes": {}, "links": {}, "peaks": {}}
         attrs = (("depth_m", shared_enum.NodeAttribute.INVERT_DEPTH, length),
                  ("inflow_lps", shared_enum.NodeAttribute.TOTAL_INFLOW, factor),
-                 ("flooding_lps", shared_enum.NodeAttribute.FLOODING_LOSSES, factor))
+                 ("flooding_lps", shared_enum.NodeAttribute.FLOODING_LOSSES, factor),
+                 # Stored (and ponded) volume: of a storage unit, its content.
+                 ("volume_m3", shared_enum.NodeAttribute.PONDED_VOLUME, length ** 3))
         for node in nodes:
             index = node_index.get(str(node).casefold())
             if index is None:

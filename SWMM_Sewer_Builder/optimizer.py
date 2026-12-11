@@ -88,6 +88,17 @@ class OptimizerSettings:
     # the coordinated sizing, where a later pass may shrink a conduit that an
     # earlier pass enlarged). The initial report must be a run of them.
     start_diameters: dict = field(default_factory=dict)
+    # A conduit is never enlarged beyond the depth of the manholes at its
+    # ends (its crown would rise above the ground).
+    fit_node_depth: bool = True
+    # Only these circular conduits are optimised (empty = all of them).
+    conduit_ids: tuple = ()
+    # A station already at the largest factor whose wet well still backs up
+    # the sewers entering it gets a larger wet well (phase 1).
+    grow_wet_well: bool = True
+    # Coordinated sizing: the conduits below a pump are sized after it, so
+    # a circular conduit too small for more pumped flow does not cap the pump.
+    downstream_conduits_sized: bool = False
 
 
 @dataclass
@@ -286,6 +297,21 @@ def parse_report(path):
             raw_volume = values[3]
             nodes[parts[0]] = {"flood_m3": max(0.0, raw_volume * 1000.0)}
     return links, nodes
+
+
+def node_max_depths(path):
+    """{node: maximum depth [m]} from the "Node Depth Summary" of a report."""
+    with open(path, "r", encoding="utf-8", errors="ignore") as handle:
+        lines = handle.readlines()
+    depths = {}
+    for line in _section_data(lines, "Node Depth Summary"):
+        parts = line.split()
+        if len(parts) >= 4:
+            try:
+                depths[parts[0]] = float(parts[3])
+            except ValueError:
+                pass
+    return depths
 
 
 def routing_continuity_error(path):
@@ -496,6 +522,7 @@ def hydraulic_metrics(report_path, settings, conduit_ids=None):
         "overload_by_link": overload,
         "flooded_nodes": sorted(key for key, value in flooding.items() if value > 1e-9),
         "flood_by_node": flooding,
+        "node_depths": node_max_depths(report_path),
         "feasible": reliable and flood_sum <= 1e-9 and overload_sum <= 1e-9,
         # Reported only: not part of the score or of the feasibility.
         "slow_links": sorted(velocity["slow"]),
@@ -536,6 +563,7 @@ class _Network:
         self.max_pumps = max(1, int(settings.max_duty_pumps))
         self.min_level = float(settings.wet_well_min_level_m or 0.0)
         self.max_level = float(settings.wet_well_max_level_m or 0.0)
+        self.max_fill_pct = float(settings.max_fill_pct or 80.0)
         options = {t[0].upper(): t[1].upper() for _i, t, _c in base.rows("OPTIONS") if len(t) >= 2}
         self.flow_units = options.get("FLOW_UNITS", "LPS")
         self.flow_to_cms = stations.FLOW_TO_CMS.get(self.flow_units, 0.001)
@@ -549,14 +577,22 @@ class _Network:
                 except ValueError:
                     self.length[tokens[0]] = 0.0
         self.original = {}
+        # Every circular conduit, also when the conduits are not optimised
+        # here (the coordinated sizing sizes them in a later step).
+        self.circular = set()
         for _i, tokens, _c in base.rows("XSECTIONS"):
-            if not settings.optimize_conduits:
-                break
             if len(tokens) >= 3 and tokens[0] in self.ends and tokens[1].upper() == "CIRCULAR":
+                self.circular.add(tokens[0])
+                if not settings.optimize_conduits:
+                    continue
+                if settings.conduit_ids and tokens[0] not in set(settings.conduit_ids):
+                    continue
                 try:
                     self.original[tokens[0]] = float(tokens[2])
                 except ValueError:
                     pass
+        self.max_diameter = conduit_depth_limits(base) if getattr(settings, "fit_node_depth", True) else {}
+        self.downstream_conduits_sized = bool(getattr(settings, "downstream_conduits_sized", False))
         # Every link, to know what lies upstream and downstream of a pump.
         self.link_ends = {}
         for section in _LINK_SECTIONS:
@@ -613,6 +649,18 @@ class _Network:
         # they are backed up by a pump that is too small.
         self.inflow_links = {p: {link for link, (_a, b, _s) in self.link_ends.items() if b == info["from"]}
                              for p, info in self.pumps.items()}
+        # Water level in each wet well [m above its invert] above which the
+        # sewers entering it are backed up beyond the filling limit.
+        heights = {t[0]: _float_or(t[2]) for _i, t, _c in self.base.rows("XSECTIONS") if len(t) >= 3}
+        fill = float(self.max_fill_pct) / 100.0
+        self.backwater_level = {}
+        for p, info in self.pumps.items():
+            levels = []
+            for _i, t, _c in self.base.rows("CONDUITS"):
+                if len(t) >= 7 and t[2] == info["from"] and heights.get(t[0]):
+                    levels.append(max(0.0, _float_or(t[6]) or 0.0) + fill * heights[t[0]])
+            if levels:
+                self.backwater_level[p] = min(levels)
         self.downstream = {}
         for p, info in self.pumps.items():
             nodes = self._walk(info["to"], upstream=False) | {info["to"]}
@@ -643,6 +691,8 @@ class _Network:
         return design
 
     def floor(self, link):
+        if link.endswith("#a"):
+            return 1.0
         return self.min_factor.get(link, 1.0) if link in self.pumps else self.original[link]
 
     def level_range(self, pump):
@@ -695,6 +745,7 @@ class _Network:
                 new_tokens[2] = "{:.3f}".format(design[link])
                 doc.set_tokens("XSECTIONS", index, new_tokens, comment)
         new_curves, new_pumps = [], []
+        scaled_wells = set()
         for pump, info in self.pumps.items():
             station = self.station(design, pump)
             if station is None:
@@ -728,8 +779,13 @@ class _Network:
                 extra[0] = "{}_{}".format(pump, number)
                 extra[5], extra[6] = "{:.3f}".format(start), "{:.3f}".format(stop)
                 new_pumps.append("  ".join(extra) + "  ;duty pump {} of station {}".format(number, pump))
-            if abs(station["a"] - 1.0) > 1e-9:
-                self._scale_wet_well(doc, info["well"], pump, station["a"], new_curves)
+            if abs(station["a"] - 1.0) > 1e-9 and info["from"] not in scaled_wells:
+                # Pumps sharing a wet well: it is enlarged once, by the
+                # largest area factor among them.
+                factor = max(design.get(other + "#a", 1.0) for other, o in self.pumps.items()
+                             if o["from"] == info["from"])
+                scaled_wells.add(info["from"])
+                self._scale_wet_well(doc, info["well"], pump, factor, new_curves)
         if new_curves:
             doc.body("CURVES").extend(new_curves)
         if new_pumps:
@@ -771,10 +827,27 @@ class _Network:
         return sum(info["max_flow"] * max(0.0, design.get(pump, 1.0) - 1.0) for pump, info in self.pumps.items())
 
     def downstream_ok(self, metrics, pump):
-        """No flooding and no conduit above the filling limit below the pump."""
+        """No flooding and no conduit above the filling limit below the pump.
+
+        With ``downstream_conduits_sized`` (coordinated sizing, where the
+        conduits are sized after the pumps) a circular conduit below the pump
+        that is too small, or a node that floods only into such conduits,
+        does not hold the pump back: the conduit step enlarges them for the
+        pumped flow. Otherwise a station that is too small stays so, and the
+        conduits upstream of it are enlarged to store what it cannot pump."""
         nodes, links = self.downstream[pump]
-        return (not set(metrics["flooded_nodes"]) & nodes and
-                not set(metrics["critical_links"]) & links)
+        flooded = set(metrics["flooded_nodes"]) & nodes
+        critical = set(metrics["critical_links"]) & links
+        if self.downstream_conduits_sized:
+            critical -= self.circular
+            flooded = {node for node in flooded
+                       if not self._drains_into_circular(node)}
+        return not flooded and not critical
+
+    def _drains_into_circular(self, node):
+        """True when every link leaving ``node`` is a circular conduit."""
+        leaving = [link for link, (a, _b, _s) in self.link_ends.items() if a == node]
+        return bool(leaving) and all(link in self.circular for link in leaving)
 
     def describe_station(self, design, pump):
         station = self.station(design, pump)
@@ -784,7 +857,19 @@ class _Network:
         return "station {}: {} x {:.1f}, start/stop {} m, wet well x{:.2f}".format(
             pump, station["n"], station["q_pump"], levels, station["a"])
 
+    def backs_up(self, metrics, pump):
+        """True when the wet well of ``pump`` floods or its level rises above
+        the filling limit of the sewers entering it (they are backed up)."""
+        well = self.pumps[pump]["from"]
+        if well in set(metrics["flooded_nodes"]):
+            return True
+        limit = self.backwater_level.get(pump)
+        depth = (metrics.get("node_depths") or {}).get(well)
+        return limit is not None and depth is not None and depth > limit + 0.01
+
     def describe(self, link, old, new):
+        if link.endswith("#a") and link[:-2] in self.pumps:
+            return "wet well {} area x{:.2f}->x{:.2f}".format(self.pumps[link[:-2]]["from"], old, new)
         if link in self.pumps:
             q = self.pumps[link]["max_flow"]
             return "pump {} x{:.2f}->x{:.2f} (max {:.1f}->{:.1f})".format(link, old, new, q * old, q * new)
@@ -819,6 +904,49 @@ def _next_station_config(network, design, pump, cursor):
         if bigger:
             return n, 1.0, bigger[0]
     return None
+
+
+def conduit_depth_limits(document):
+    """{conduit: largest diameter [m] that fits in its end nodes}: the crown
+    of the pipe stays within the depth of the manhole (or storage) at both
+    ends, offsets included. Nodes without a depth (outfalls, depth 0 = set by
+    SWMM) do not limit the pipe. A larger pipe would rise above the ground
+    and, upstream of a flow limit, turn into storage."""
+    depth, invert = {}, {}
+    for section in ("JUNCTIONS", "STORAGE"):
+        for _i, tokens, _c in document.rows(section):
+            if len(tokens) >= 3:
+                try:
+                    invert[tokens[0]], depth[tokens[0]] = float(tokens[1]), float(tokens[2])
+                except ValueError:
+                    pass
+    options = {t[0].upper(): t[1].upper() for _i, t, _c in document.rows("OPTIONS") if len(t) >= 2}
+    elevation = options.get("LINK_OFFSETS", "DEPTH") == "ELEVATION"
+    limits = {}
+    for _i, tokens, _c in document.rows("CONDUITS"):
+        if len(tokens) < 7:
+            continue
+        room = []
+        for node, value in ((tokens[1], tokens[5]), (tokens[2], tokens[6])):
+            if depth.get(node, 0.0) <= 0:
+                continue
+            try:
+                offset = float(value)
+            except ValueError:
+                offset = 0.0
+            if elevation and value != "*":
+                offset -= invert[node]
+            room.append(depth[node] - max(0.0, offset))
+        if room:
+            limits[tokens[0]] = max(0.0, min(room))
+    return limits
+
+
+def _float_or(value, default=None):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _next_size(sizes, diameter):
@@ -887,6 +1015,8 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
     check_qmax = _flow_limited_outlets_ok(base, initial_rpt)
 
     def catalogue(link):
+        if link.endswith("#a"):
+            return stations.AREA_FACTORS
         return factors if link in network.pumps else sizes
 
     trials = []
@@ -976,12 +1106,29 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
             if (pump_short(network, current["metrics"], p) and design[p] < capped.get(p, float("inf")) - 1e-9
                     and _next_size(factors, design[p]) is not None):
                 waiting |= network.upstream_nodes[p]
+        # A station already at its largest flow whose wet well still backs
+        # the sewers up (or floods): the wet well grows, so the volume is
+        # held there and not in enlarged sewers upstream (they slosh).
+        wells = []
+        for p in network.pumps:
+            at_top = (_next_size(factors, design[p]) is None or design[p] >= capped.get(p, float("inf")) - 1e-9)
+            if (settings.grow_wet_well and at_top and pump_short(network, current["metrics"], p) and network.backs_up(current["metrics"], p)
+                    and network.pumps[p]["well"].can_grow):
+                bigger = _next_size(stations.AREA_FACTORS, design.get(p + "#a", 1.0))
+                if bigger is not None:
+                    wells.append(p + "#a")
+                    waiting |= network.upstream_nodes[p]
         critical = critical_conduits(network, current["metrics"])
+        for well_key in wells:
+            old_area = design.get(well_key, 1.0)
+            design[well_key] = _next_size(stations.AREA_FACTORS, old_area)
+            upgrades.append((well_key, old_area, design[well_key]))
         for hold in (waiting, set()):
             conduits = [link for link in critical if not (set(network.ends[link]) <= hold)]
             for link in conduits + pumps:
                 bigger = _next_size(catalogue(link), design[link])
-                if bigger is not None and bigger <= capped.get(link, float("inf")) + 1e-9:
+                if bigger is not None and bigger <= min(capped.get(link, float("inf")),
+                                                        network.max_diameter.get(link, float("inf"))) + 1e-9:
                     upgrades.append((link, design[link], bigger))
                     design[link] = bigger
             if upgrades:
@@ -1026,12 +1173,14 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
         def saving(link):
             d = current["design"][link]
             smaller = _previous_size(catalogue(link), d, network.floor(link)) or 0.0
-            if link in network.pumps:
+            if link in network.pumps or link.endswith("#a"):
                 return (1, -(d - smaller))
             return (0, -network.length.get(link, 0.0) * (d ** 2 - smaller ** 2))
 
         enlarged = sorted((link for link, d in current["design"].items()
-                           if (link in network.pumps or link in network.original) and d > network.floor(link) + 1e-9),
+                           if (link in network.pumps or link in network.original or
+                               (link.endswith("#a") and link[:-2] in network.pumps))
+                           and d > network.floor(link) + 1e-9),
                           key=saving)
         for link in enlarged:
             smaller = _previous_size(catalogue(link), current["design"][link], network.floor(link))

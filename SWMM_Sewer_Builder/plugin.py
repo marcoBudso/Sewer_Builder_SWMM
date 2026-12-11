@@ -11795,6 +11795,12 @@ class SewerSWMMBuilderDialog(QDialog):
         self.chk_co_crest = QCheckBox("Keep each storage below the crest of the overflow weirs upstream of it")
         self.chk_co_crest.setChecked(memory.get("limit_storage_to_crest", True))
         form.addRow(self.chk_co_crest)
+        self.chk_co_inlet = QCheckBox("Keep each storage below the filling limit of the sewers entering it")
+        self.chk_co_inlet.setToolTip(
+            "A storage filled above the filling limit of its incoming sewer backs water up into the network: "
+            "the sewers hold the volume (and are enlarged for it) and slosh with the storage.")
+        self.chk_co_inlet.setChecked(memory.get("limit_storage_to_inlet", True))
+        form.addRow(self.chk_co_inlet)
         self.chk_co_overflow = QCheckBox("Count the water spilled by weirs upstream as missing storage volume")
         self.chk_co_overflow.setChecked(memory.get("count_overflow", False))
         self.chk_co_overflow.setToolTip("Off: the weirs being sized are designed overflows, their spill is wanted.")
@@ -11882,6 +11888,7 @@ class SewerSWMMBuilderDialog(QDialog):
             "durations": self.txt_co_durations.text(),
             "duration_list": parse_durations(self.txt_co_durations.text()),
             "limit_storage_to_crest": self.chk_co_crest.isChecked(),
+            "limit_storage_to_inlet": self.chk_co_inlet.isChecked(),
             "count_overflow": self.chk_co_overflow.isChecked(),
             "emptying_limit_h": float(self.spn_co_emptying.value()),
             "idf": self._idf().as_dict(),

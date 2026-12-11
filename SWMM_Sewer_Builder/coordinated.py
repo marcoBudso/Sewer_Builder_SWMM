@@ -61,7 +61,8 @@ from . import storage_verification as sv
 from . import weir_sizing as ws
 from .out_series import read_series, thin_series
 from .velocity_checks import velocity_warnings, status as velocity_status
-from .optimizer import InpDocument, OptimizerSettings, _Network, hydraulic_metrics, optimize, parse_report
+from .optimizer import (InpDocument, OptimizerSettings, STABLE_INSTABILITY_INDEX, _Network, _next_size,
+                        conduit_depth_limits, flow_instability, hydraulic_metrics, optimize, parse_report)
 
 CHICAGO = "chicago"
 RECTANGULAR = "rectangular"
@@ -136,6 +137,18 @@ def downstream_nodes(links, node):
                 found.add(end)
                 todo.append(end)
     found.discard(node)
+    return found
+
+
+def gravity_upstream(links, node):
+    """Nodes that drain to ``node`` without passing through a pump."""
+    found, todo = set(), [node]
+    while todo:
+        current = todo.pop()
+        for start, end, section in links.values():
+            if end == current and section != "PUMPS" and start not in found and start != node:
+                found.add(start)
+                todo.append(start)
     return found
 
 
@@ -288,12 +301,7 @@ def compose(base, state, storm=None, settings=None, skip_pump=None):
     """INP document of ``base`` with every structure at its size in ``state``."""
     doc = base.clone()
     plain = set(state.get("plain_pumps") or ())
-    for pump, design in state["pumps"].items():
-        if pump == skip_pump or not design:
-            continue
-        network = _Network(doc, with_pumps=True, settings=_pump_settings(settings, pump, pump in plain))
-        if pump in network.pumps:
-            doc = network.document(design)
+    skips = {skip_pump} if isinstance(skip_pump, str) else set(skip_pump or ())
     for index, t, comment in list(doc.rows("WEIRS")):
         weir = state["weirs"].get(t[0])
         if weir and len(t) >= 6:
@@ -330,12 +338,30 @@ def compose(base, state, storm=None, settings=None, skip_pump=None):
             tokens = list(t)
             tokens[-2], tokens[-1] = "{:.3f}".format(depth), "{:.3f}".format(area)
             doc.set_tokens("CURVES", index, tokens, comment)
+    # Pump stations last: they may enlarge a wet well written above.
+    # Pumps sharing one wet well: the well is enlarged once, by the largest
+    # area factor of its pumps (not once per pump).
+    wells = {t[0]: t[1] for _i, t, _c in base.rows("PUMPS") if len(t) >= 2}
+    largest = {}
+    for pump, design in state["pumps"].items():
+        if pump not in skips and design and (pump + "#a") in design and pump in wells:
+            well = wells[pump]
+            if well not in largest or design[pump + "#a"] > state["pumps"][largest[well]][largest[well] + "#a"]:
+                largest[well] = pump
+    for pump, design in state["pumps"].items():
+        if pump in skips or not design:
+            continue
+        if (pump + "#a") in design and largest.get(wells.get(pump)) != pump:
+            design = dict(design, **{pump + "#a": 1.0})
+        network = _Network(doc, with_pumps=True, settings=_pump_settings(settings, pump, pump in plain))
+        if pump in network.pumps:
+            doc = network.document(design)
     if storm is not None:
         storm.apply(doc)
     return doc
 
 
-def _pump_settings(settings, pump, plain=False):
+def _pump_settings(settings, pump, plain=False, conduits_sized=False):
     """Settings of the optimizer for one pump.  ``plain``: only the flows of
     the pump curve are scaled (pumps of a storage emptied by pumps): the
     number of pumps and the start/stop levels stay as entered."""
@@ -343,6 +369,8 @@ def _pump_settings(settings, pump, plain=False):
     settings.optimize_conduits = False
     settings.optimize_pumps = True
     settings.pump_ids = (pump,) if pump is not None else ()
+    if conduits_sized:
+        settings.downstream_conduits_sized = True
     if plain:
         settings.max_starts_per_hour = 0.0
     return settings
@@ -382,7 +410,7 @@ class Coordinator:
     chicago: Storm; rectangular: [Storm] (one per duration).
     params: {"weirs": {weir: {"q_att_lps", "max_head_m", "kind", "cd",
     "q_design_lps", "q_down_max_lps", "width_m"}}, "count_overflow": bool,
-    "limit_storage_to_crest": bool, "max_passes": int, "storage_roles": {}}
+    "limit_storage_to_crest": bool, "limit_storage_to_inlet": bool, "max_passes": int, "storage_roles": {}}
     run_solver(inp, rpt, out) runs SWMM; progress(text) may raise
     InterruptedError to cancel; log(text) records a line.
     """
@@ -665,6 +693,41 @@ class Coordinator:
             return None, None
         return best
 
+    def inlet_limit(self, storage):
+        """(useful depth [m], conduit) when a sewer entering the storage would
+        be filled above the filling limit before the storage is full, else
+        (None, None).  The storage level is the water level at the outlet of
+        the incoming sewers: above their filling limit they are backed up and
+        hold the volume that the storage should hold (a large sewer upstream
+        of a small storage makes the storage look unnecessary and then
+        sloshes with it)."""
+        if not self.params.get("limit_storage_to_inlet", True):
+            return None, None
+        fill = float(self.settings.max_fill_pct or 0.0) / 100.0
+        if fill <= 0:
+            return None, None
+        heights = {t[0]: _float(t[2], 0.0) for _i, t, _c in self.base.rows("XSECTIONS") if len(t) >= 3}
+        options = {t[0].upper(): t[1].upper() for _i, t, _c in self.base.rows("OPTIONS") if len(t) >= 2}
+        elevation = options.get("LINK_OFFSETS", "DEPTH") == "ELEVATION"
+        invert = self.nodes[storage]["invert"]
+        best = (None, None)
+        for _i, t, _c in self.base.rows("CONDUITS"):
+            if len(t) < 7 or t[2] != storage:
+                continue
+            height = self.state["conduits"].get(t[0], heights.get(t[0], 0.0))
+            if not height:
+                continue
+            offset = 0.0 if t[6] == "*" else _float(t[6], 0.0)
+            if elevation and t[6] != "*":
+                offset -= invert
+            depth = max(0.0, offset) + fill * height
+            if best[0] is None or depth < best[0]:
+                best = (depth, t[0])
+        top = max(d for d, _a in self.state["storages"][storage])
+        if best[0] is None or best[0] >= top - 1e-3 or best[0] <= 0.05:
+            return None, None
+        return best
+
     def run_durations(self, folder, label):
         from .flow_direction import peak_forward_flows
 
@@ -684,12 +747,29 @@ class Coordinator:
         count_overflow = bool(self.params.get("count_overflow", False))
         folder = self._folder("pass_{}".format(pass_no), item["key"].replace(":", "_"))
         depth_limit, weir = self.crest_limit(storage)
+        inlet_depth, inlet = self.inlet_limit(storage)
+        starts = [_float(t[5], 0.0) for _i, t, _c in self.base.rows("PUMPS")
+                  if len(t) > 5 and t[0] in (item.get("pumps") or ())]
+        if inlet_depth is not None and starts and max(starts) > inlet_depth:
+            # The user's pump levels come first: a storage emptied by pumps
+            # that start higher must fill up to them.
+            self.log("Pass {} - storage {}: its pumps start at {:.2f} m, above the filling limit of the incoming "
+                     "sewer {} ({:.2f} m): the sewer is backed up when they run.".format(
+                         pass_no, storage, max(starts), inlet, inlet_depth))
+            inlet_depth, inlet = None, None
+        if inlet_depth is not None and (depth_limit is None or inlet_depth < depth_limit):
+            depth_limit, weir = inlet_depth, None
+        else:
+            inlet = None
         curve = self.state["storages"][storage]
         top = max(d for d, _a in curve)
         useful = depth_limit if depth_limit is not None else top
-        if depth_limit is not None:
+        if weir is not None:
             self.log("Pass {} - storage {}: useful depth limited to {:.2f} m of {:.2f} m, below the crest of "
                      "weir {} upstream.".format(pass_no, storage, depth_limit, top, weir))
+        if inlet is not None:
+            self.log("Pass {} - storage {}: useful depth limited to {:.2f} m of {:.2f} m, the filling limit of "
+                     "the incoming sewer {}.".format(pass_no, storage, depth_limit, top, inlet))
         pumps, pump_qlim = item.get("pumps") or [], float(item.get("pump_qlim_lps") or 0.0)
         weir_flow = self.pump_limit_check(item, pass_no) if pumps and pump_qlim > 0 else None
         history, record, runs, orifice_rounds, pump_rounds = [], None, [], [], []
@@ -745,6 +825,7 @@ class Coordinator:
             record = {"volume_m3": capacity, "full_volume_m3": curve_volume(self.state["storages"][storage], top),
                       "required_m3": required, "flooding_m3": flooding, "max_depth_m": max_level,
                       "useful_depth_m": useful, "limited_by_weir": weir,
+                      "limited_by_inlet": inlet,
                       "critical_duration_min": governing["duration_min"], "converged": ok,
                       "not_needed": manhole, "max_volume_m3": values["max_volume_m3"],
                       "rounds": [{"volume_m3": v, "required_m3": r} for v, r in history],
@@ -823,13 +904,41 @@ class Coordinator:
                 return
 
     # ------------------------------------------------------------ pumps --
+    def station_group(self, pump):
+        """Pumps sized in the loop that leave the same wet well as ``pump``
+        (structure order): they are one station, sized together."""
+        well = self.links[pump][0]
+        plain = set(self.state.get("plain_pumps") or ())
+        return [s["id"] for s in self.structures
+                if s["kind"] == "pump" and s["id"] not in plain and self.links[s["id"]][0] == well]
+
     def size_pump(self, item, pass_no):
         pump = item["id"]
+        group = self.station_group(pump) or [pump]
+        if group[0] != pump:
+            # Already sized with the first pump of its wet well.
+            return
         folder = self._folder("pass_{}".format(pass_no), item["key"].replace(":", "_"))
         self.progress("Pass {} · pump station {}".format(pass_no, pump))
-        base = compose(self.base, self.state, self.chicago, self.settings, skip_pump=pump)
+        # With the conduits sized in the loop, the sewers draining to the wet
+        # well are sized here together with the station, every pass from the
+        # entered diameters: the station grows first (then its wet well), the
+        # sewers only for what they carry. Sized apart, sewers enlarged in one
+        # pass hold the volume and let the station shrink in the next one, and
+        # the backed-up sewers slosh with the wet well.
+        feeders = self.feeder_conduits(pump)
+        state = self.state
+        if feeders:
+            state = copy.deepcopy(self.state)
+            for link in feeders:
+                state["conduits"][link] = max(self.input_diameters[link], self.min_diameters.get(link, 0.0))
+        base = compose(self.base, state, self.chicago, self.settings, skip_pump=group)
         inp, rpt, _out = self.simulate(base, os.path.join(folder, "base"))
-        settings = _pump_settings(self.settings, pump)
+        settings = _pump_settings(self.settings, pump, conduits_sized=self.sizes_conduits())
+        settings.pump_ids = tuple(group)
+        if feeders:
+            settings.optimize_conduits = True
+            settings.conduit_ids = tuple(sorted(feeders))
         minimum, weirs = self.passed_on_flow(item)
         if minimum > 0 and self.params.get("pump_takes_weir_flow", True):
             settings.pump_min_flow = {pump: minimum}
@@ -846,21 +955,44 @@ class Coordinator:
             # E.g. an unstable run while the structures upstream are still far
             # from their size: keep the station and try again next pass.
             self.log("Pass {} - pump station {} not sized in this pass: {}".format(pass_no, pump, error))
-            self.details.setdefault(item["key"], {})["error"] = str(error)
+            for member in group:
+                self.details.setdefault("pump:" + member, {})["error"] = str(error)
             shutil.rmtree(folder, ignore_errors=True)
             return
-        design = {k: v for k, v in result.design.items() if k == pump or k.startswith(pump + "#")}
-        self.state["pumps"][pump] = design
-        info = result.pumps.get(pump, {})
-        history = (self.details.get(item["key"]) or {}).get("history") or []
-        self.details[item["key"]] = dict(info, feasible=result.feasible, trials=result.simulations,
-                                         history=history + _trial_history(result.trials, pass_no))
-        if info:
-            self.log("Pass {} - pump station {}: {} duty pump(s) of {:.1f}, total x{:.2f}, start-ups {}/h{}.".format(
-                pass_no, pump, info.get("duty_pumps", 1), info.get("flow_per_pump") or 0.0,
-                info.get("factor") or 1.0, info.get("starts_per_hour"),
-                "" if info.get("starts_ok") in (None, True) else " - LIMIT EXCEEDED"))
+        for link in feeders:
+            self.state["conduits"][link] = float(result.design.get(link, state["conduits"][link]))
+        for member in group:
+            key = "pump:" + member
+            self.state["pumps"][member] = {k: v for k, v in result.design.items()
+                                           if k == member or k.startswith(member + "#")}
+            info = result.pumps.get(member, {})
+            history = (self.details.get(key) or {}).get("history") or []
+            self.details[key] = dict(info, feasible=result.feasible, trials=result.simulations,
+                                     history=history + _trial_history(result.trials, pass_no))
+            if info:
+                self.log("Pass {} - pump station {}: {} duty pump(s) of {:.1f}, total x{:.2f}, wet well x{:.2f}, "
+                         "start-ups {}/h{}.".format(
+                             pass_no, member, info.get("duty_pumps", 1), info.get("flow_per_pump") or 0.0,
+                             info.get("factor") or 1.0, info.get("wet_well_area_factor") or 1.0,
+                             info.get("starts_per_hour"),
+                             "" if info.get("starts_ok") in (None, True) else " - LIMIT EXCEEDED"))
         shutil.rmtree(folder, ignore_errors=True)
+
+    def fed_conduits(self):
+        fed = set()
+        for item in self.structures:
+            if item["kind"] == "pump":
+                fed |= self.feeder_conduits(item["id"])
+        return fed
+
+    def feeder_conduits(self, pump):
+        """Circular conduits draining to the wet well of a pump station sized
+        in the loop (none when the conduits are not sized here)."""
+        if not self.sizes_conduits() or pump in set(self.state.get("plain_pumps") or ()):
+            return set()
+        nodes = gravity_upstream(self.links, self.links[pump][0]) | {self.links[pump][0]}
+        return {link for link in self.input_diameters
+                if self.links[link][0] in nodes and self.links[link][1] in nodes}
 
     def passed_on_flow(self, item):
         """(flow [L/s], weirs): the design flow that the sized overflow weirs
@@ -894,6 +1026,10 @@ class Coordinator:
         settings.pump_ids = ()
         settings.pump_min_flow = {}
         settings.start_diameters = dict(self.state["conduits"])
+        # The sewers draining to a pump station are sized with the station.
+        fed = self.fed_conduits()
+        if fed:
+            settings.conduit_ids = tuple(sorted(set(self.input_diameters) - fed))
         if self.params.get("conduit_max_simulations"):
             settings.max_simulations = int(self.params["conduit_max_simulations"])
         return settings
@@ -905,7 +1041,9 @@ class Coordinator:
         os.makedirs(folder, exist_ok=True)
         # The diameters entered by the user are the smallest allowed.
         floor = copy.deepcopy(self.state)
-        floor["conduits"] = {link: max(d, self.min_diameters.get(link, 0.0))
+        fed = self.fed_conduits()
+        floor["conduits"] = {link: (self.state["conduits"][link] if link in fed
+                                    else max(d, self.min_diameters.get(link, 0.0)))
                              for link, d in self.input_diameters.items()}
         base_inp = os.path.join(folder, "input_diameters.inp")
         compose(self.base, floor, self.chicago, self.settings).write(base_inp)
@@ -1117,14 +1255,31 @@ class Coordinator:
                 ids = [p for p in self._pump_ids(chicago_doc, sid)]
                 starts = stations.startups_per_hour(rpt, out, ids)
                 wet_well = self.links[sid][0]
+                # Every pump leaving the wet well (other stations sharing it
+                # included): the filling of the well against all it pumps.
+                well_ids = [t[0] for _i, t, _c in chicago_doc.rows("PUMPS") if len(t) >= 4 and t[1] == wet_well]
+                units = {t[0].upper(): t[1].upper() for _i, t, _c in chicago_doc.rows("OPTIONS")
+                         if len(t) >= 2}.get("FLOW_UNITS", "LPS")
+                curve_max = {}
+                for _i, t, _c in chicago_doc.rows("CURVES"):
+                    value = _float(t[-1]) if len(t) >= 3 else None
+                    if value is not None:
+                        curve_max[t[0]] = max(curve_max.get(t[0], 0.0), value)
+                well_capacity = sum(curve_max.get(t[3], 0.0) for _i, t, _c in chicago_doc.rows("PUMPS")
+                                    if len(t) >= 4 and t[1] == wet_well) * stations.FLOW_TO_CMS.get(units, 0.001) * 1000
+                well_area = stations.WetWell(chicago_doc, wet_well, units)
                 checks[key] = {"starts_per_hour": max((starts.get(i, 0) for i in ids), default=0),
                                "pump_ids": ids, "wet_well": wet_well,
                                "wet_well_depth_m": self.nodes.get(wet_well, {}).get("depth"),
-                               "series": read_series(out, nodes=[wet_well], links=ids)}
+                               "well_pump_ids": well_ids, "well_capacity_lps": well_capacity,
+                               "wet_well_area_m2": well_area.area(0.0) if well_area.storage_row is not None else None,
+                               "series": read_series(out, nodes=[wet_well], links=sorted(set(ids) | set(well_ids)))}
                 limit = self.settings.max_starts_per_hour
                 if limit and checks[key]["starts_per_hour"] > limit:
                     warnings.append("Pump station {}: {} start-ups per hour (limit {:g}).".format(
                         sid, checks[key]["starts_per_hour"], limit))
+        if any(item["kind"] in ("pump", "storage") for item in self.structures):
+            warnings.extend(stations.dead_band_warnings(chicago_doc))
         conduit_item = next((s for s in self.structures if s["kind"] == "conduits"), None)
         if conduit_item is not None:
             fills = parse_report(rpt)[0]
@@ -1145,8 +1300,25 @@ class Coordinator:
             if at_top:
                 warnings.append("Conduits already at the largest diameter of the catalogue ({:.2f} m): {}.".format(
                     largest, ", ".join(at_top)))
+            room = conduit_depth_limits(self.base)
+            boxed = sorted(c for c in metrics["critical_links"] if c not in at_top and c in room and
+                           _next_size(sorted(self.settings.diameters_m), circular.get(c, 0.0)) is not None and
+                           _next_size(sorted(self.settings.diameters_m), circular.get(c, 0.0)) > room[c] + 1e-9)
+            if boxed:
+                warnings.append("Conduits that cannot be enlarged further because a larger pipe would not fit in the "
+                                "depth of the manholes at their ends: {}. Deepen those manholes or lower the "
+                                "pipes.".format(", ".join("{} (max {:.2f} m)".format(c, room[c]) for c in boxed)))
             if (self.details.get(CONDUITS_KEY) or {}).get("error"):
                 warnings.append("Conduits not sized in the last pass: {}".format(self.details[CONDUITS_KEY]["error"]))
+        unstable = {k: v for k, v in flow_instability(rpt, {t[0].casefold() for _i, t, _c in
+                                                            self.base.rows("CONDUITS") if t}).items()
+                    if v >= STABLE_INSTABILITY_INDEX}
+        if unstable:
+            warnings.append("Chicago storm: the flow still oscillates in {} (SWMM flow instability index {}) "
+                            "after the automatic repetition with a 5 s step and full inertial damping: look for sewers backed up by a "
+                            "storage or wet well and check the hydrographs before using the results.".format(
+                                ", ".join(sorted(unstable)), ", ".join("{:g} %".format(v) for _k, v in
+                                                                       sorted(unstable.items()))))
         if metrics["flooded_nodes"]:
             warnings.append("Chicago storm: flooding {:.1f} m³ at {}.".format(
                 metrics["flood_m3"], ", ".join(metrics["flooded_nodes"])))
@@ -1177,6 +1349,17 @@ class Coordinator:
                                                                   default=0.0),
                            "orifices": {o: max(r["peaks"].get(o.casefold(), 0.0) for r in rect_runs)
                                         for o in item["outlets"]}}
+            # Stored volume in time with every duration: which one fills the
+            # storage most, and when.
+            volumes = []
+            for f in files["rectangular"]:
+                ts = read_series(f["out"], nodes=[sid], max_points=300)
+                node_ts = ((ts or {}).get("nodes") or {}).get(sid) or {}
+                if node_ts.get("volume_m3"):
+                    volumes.append({"duration_min": f["duration_min"], "t_h": ts["t_h"],
+                                    "volume_m3": node_ts["volume_m3"]})
+            if volumes:
+                checks[key]["volume_series"] = volumes
             # Level and outflow in time with the critical duration.
             run = next((f for f in files["rectangular"] if f["duration_min"] == critical.get("duration_min")), None)
             if run is not None:

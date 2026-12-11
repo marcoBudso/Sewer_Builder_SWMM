@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+- Reports: stored volume over time with every rectangular storm (critical
+  duration in red), in the coordinated and in the storage report; filling
+  of the wet well (or of a storage emptied by pumps) against the pumped
+  flow, both in %, in the coordinated and in the pump optimization report.
+  The coordinated report shows the plan area of the wet well.
+- Coordinated sizing no longer turns sewers into storage (which made the
+  model slosh: inflows to wet wells and storages oscillating for hours):
+  - a conduit is never enlarged beyond the depth of the manholes at its ends
+    (offsets included), in the optimizer and in the coordinated sizing; a
+    conduit stopped by this is reported;
+  - in the coordinated sizing a pump station is no longer held back by
+    circular conduits below it that are too small: they are sized after the
+    pumps, for the pumped flow. Before, the station stayed at its entered
+    flow and the conduit step enlarged the sewers upstream (up to 2 m) to
+    store what it could not pump;
+  - a storage is kept below the filling limit of the sewers entering it
+    (offset + filling limit x height), like the crest of the weirs upstream
+    (option in the coordinated sizing window, on by default). Before, a large
+    sewer backed up above its filling limit held the volume and the storage
+    was reduced to a manhole. Pumped storages whose pumps start higher keep
+    their levels;
+  - the sewers draining to a pump station are sized together with the
+    station in its own step, every pass from the entered diameters (pump
+    first, then a larger wet well when the pumps are at their largest
+    flow and the wet well still backs the sewers up), no longer enlarged
+    afterwards to hold the volume. Pumps leaving the same wet well are
+    sized as one station;
+  - fixed: the wet-well enlargement of a pump station was lost in the
+    coordinated sizing (the storage curve of the wet well was written over
+    it), and two pumps of one wet well scaled it twice;
+  - warnings: pump curves (PUMP2/PUMP4) with no flow up to a depth above the
+    start level (the wet well never empties and the sewers entering it stay
+    submerged), and conduits still oscillating in the final Chicago run
+    (SWMM flow instability index of at least 15 %).
+
 - Faster sizing, QGIS no longer frozen while SWMM runs: during the optimizer,
   weir sizing, storage verification and coordinated sizing every simulation
   runs in separate SWMM worker processes (swmm_worker.py, started with the

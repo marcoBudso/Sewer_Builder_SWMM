@@ -116,8 +116,9 @@ def test_pump_report_has_level_and_flow_charts(tmp_path):
     italian = sr.build_optimization(record, str(opt), "it")
     text = italian.html(700)
     assert "Sollevamento P1: pozzo N3" in text and "Livello nel pozzo N3" in text
-    # Level and flow of the station, plus the search history.
-    assert len(italian.images) == 3
+    # Level and flow of the station, filling against pumped flow, plus the search history.
+    assert len(italian.images) == 4
+    assert "riempimento del pozzo N3 a confronto con la portata sollevata" in text
 
 
 def test_pump_wet_well_is_verified_not_sized(tmp_path):

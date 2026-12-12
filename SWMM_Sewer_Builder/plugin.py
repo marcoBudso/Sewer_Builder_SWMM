@@ -10,6 +10,7 @@ from .scenarios import new_archive, write_manifest, read_manifest, saved_archive
 from .storage_verification import DEFAULT_DURATIONS as DEFAULT_STORAGE_DURATIONS, parse_durations
 from .flow_direction import add_flow_arrow, flow_direction, peak_forward_flows, peak_link_flows
 from .rpt_checks import continuity_warning
+from . import stability_checks
 from . import velocity_checks
 from .inp_checks import validate_model_ids
 from .network_rules import MIN_CONDUIT_LENGTH_M, manhole_chainages, short_conduits
@@ -10474,6 +10475,11 @@ class SewerSWMMBuilderDialog(QDialog):
                                                        "optimization": str(Path(output_dir).resolve())})
                     self._refresh_simulation_results(preferred=folder)
             self.log_msg("Final simulation of the optimized model completed.")
+            try:
+                for warning in stability_checks.stability_warnings(result.best_inp, final_rpt, final_out):
+                    self.log_msg("WARNING (optimized model): " + warning)
+            except Exception as error:
+                self.log_msg("Flow stability check skipped: {}".format(error))
 
             results_loaded = False
             if dialog.chk_load_final_results.isChecked():
@@ -10840,6 +10846,9 @@ class SewerSWMMBuilderDialog(QDialog):
             with open(inp_file, "w", encoding="utf-8") as f:
                 f.write(inp_text)
             self.log_msg(f"INP file created: {inp_file}")
+            reduction_msg = stability_checks.reduction_warning(inp_text)
+            if reduction_msg:
+                self.log_msg("WARNING: " + reduction_msg)
 
             # Save subcatchments to GeoPackage.
             gpkg_path = os.path.join(outdir, "sottobacini_swmm.gpkg")
@@ -10867,6 +10876,11 @@ class SewerSWMMBuilderDialog(QDialog):
                     pass
                 for warning in velocity_msgs:
                     self.log_msg("WARNING: " + warning)
+                try:
+                    for warning in stability_checks.stability_warnings(inp_file, rpt_file, out_file):
+                        self.log_msg("WARNING: " + warning)
+                except Exception as error:
+                    self.log_msg("Flow stability check skipped: {}".format(error))
 
                 self.load_swmm_results_to_project(
                     cond_layer, nodi_layer, rpt_file, outdir, out_file,

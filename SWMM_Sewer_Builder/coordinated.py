@@ -1330,6 +1330,21 @@ class Coordinator:
                             "storage or wet well and check the hydrographs before using the results.".format(
                                 ", ".join(sorted(unstable)), ", ".join("{:g} %".format(v) for _k, v in
                                                                        sorted(unstable.items()))))
+        try:
+            from . import stability_checks
+
+            swings = {k: v for k, v in stability_checks.flow_oscillations(
+                out, stability_checks.judged_conduits(inp)).items()
+                if v >= stability_checks.OSCILLATION_WARNING and k not in unstable}
+        except Exception:
+            swings = {}
+        if swings:
+            causes = stability_checks.downstream_bottlenecks(inp, swings)
+            warnings.append("Chicago storm: oscillating flows in {} (sum of the flow swings / peak flow {}){}: "
+                            "check the hydrographs before using the results.".format(
+                                ", ".join(sorted(swings)), ", ".join("{:.1f}".format(swings[k]) for k in sorted(swings)),
+                                "; conduits much smaller than the ones flowing into them: " + ", ".join(
+                                    c["link"] for c in causes) if causes else ""))
         if metrics["flooded_nodes"]:
             warnings.append("Chicago storm: flooding {:.1f} m³ at {}.".format(
                 metrics["flood_m3"], ", ".join(metrics["flooded_nodes"])))

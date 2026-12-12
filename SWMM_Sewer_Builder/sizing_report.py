@@ -134,6 +134,14 @@ WARNINGS_IT = (
      "Pioggia Chicago: la portata oscilla ancora in {} (indice di instabilità SWMM {}) dopo la ripetizione "
      "automatica con passo di 5 s e smorzamento inerziale completo: cercare collettori rigurgitati da un invaso o "
      "da un pozzo e controllare gli idrogrammi prima di usare i risultati."),
+    (r"Chicago storm: oscillating flows in (.+?) \(sum of the flow swings / peak flow (.+?)\); conduits much "
+     r"smaller than the ones flowing into them: (.+?): check the hydrographs before using the results\.",
+     "Pioggia Chicago: portate oscillanti in {} (somma delle oscillazioni / portata di picco {}); condotte molto "
+     "più piccole di quelle che vi scaricano: {}. Controllare gli idrogrammi prima di usare i risultati."),
+    (r"Chicago storm: oscillating flows in (.+?) \(sum of the flow swings / peak flow (.+?)\): check the "
+     r"hydrographs before using the results\.",
+     "Pioggia Chicago: portate oscillanti in {} (somma delle oscillazioni / portata di picco {}). Controllare gli "
+     "idrogrammi prima di usare i risultati."),
     (r"Conduits that cannot be enlarged further because a larger pipe would not fit in the depth of the manholes "
      r"at their ends: (.+?)\. Deepen those manholes or lower the pipes\.",
      "Condotte che non si possono ingrandire perché un tubo più grande non sta nella profondità dei pozzetti di "

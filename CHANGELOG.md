@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- DXF longitudinal profile redone as a finished sheet (profile_dxf.py):
+  profile at the chosen scales (default L 1:1000, H 1:100) with ground
+  line and hatching, invert, pipe crown, manholes, invert drops, node
+  labels and elevation ruler; data table under it (manholes, partial and
+  progressive distances, ground and invert elevations, invert depth, slope,
+  pipe), with both inverts at a drop manhole; sheet frame (standard height,
+  length in A4 folds, fold marks) and a title block made as a block with
+  attributes (editable in CAD). Drawing units are real metres along the
+  profile (x = chainage, datum line at y = datum, elevations exaggerated
+  H/V), texts in plotted mm, as in AutoSEZ; named layers SB-* and text
+  styles SB-QUOTE / SB-LEGENDA / SB-TITOLO. New "DXF profile sheet"
+  button in the profile editor sets scales, datum and title block fields
+  (remembered); "Save profile" writes the DXF with the last settings.
+  Plain DXF R12, no new dependency.
 - Coordinated sizing: the flow an overflow weir passes on no longer counts
   for a pump station or pumped storage that it reaches through a detention
   storage (the storage outlet limits it): it inflated the pumps and gave a

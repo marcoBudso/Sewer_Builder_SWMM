@@ -1694,6 +1694,10 @@ class ProfileEditorDialog(QDialog):
         box3 = QGroupBox("3) Output")
         v3 = QVBoxLayout(box3)
         b_save = QPushButton('Save profile GPKG + CSV + DXF'); b_save.clicked.connect(self.save_outputs); v3.addWidget(b_save)
+        b_dxf = QPushButton('DXF profile sheet (scales, title block)...')
+        b_dxf.setToolTip('Longitudinal profile with data table, sheet frame and editable title block, '
+                         'plotted at the chosen scales. "Save profile" reuses the last settings.')
+        b_dxf.clicked.connect(self.export_profile_dxf); v3.addWidget(b_dxf)
         b_close = QPushButton('Close editor'); b_close.clicked.connect(self.accept); v3.addWidget(b_close)
         left_layout.addWidget(box3); left_layout.addStretch(1)
 
@@ -2547,28 +2551,51 @@ class ProfileEditorDialog(QDialog):
                     vals.append("" if v is None else str(v).replace(";", ","))
                 f.write(";".join(vals) + "\n")
 
-    def _write_simple_dxf(self, path):
-        def line_ent(x1, y1, x2, y2, layer="0"):
-            return f"0\nLINE\n8\n{layer}\n10\n{x1:.3f}\n20\n{y1:.3f}\n30\n0\n11\n{x2:.3f}\n21\n{y2:.3f}\n31\n0\n"
-        def text_ent(x, y, txt, h=1.5, layer="TEXT"):
-            txt = str(txt).replace("\n", " ")
-            return f"0\nTEXT\n8\n{layer}\n10\n{x:.3f}\n20\n{y:.3f}\n30\n0\n40\n{h:.3f}\n1\n{txt}\n"
-        sx, sy = 1.0, 10.0
-        xs = [_to_float(r.get("pk"), 0.0) * sx for r in self.rows]
-        gr = [_to_float(r.get("ground_elevation"), 0.0) * sy for r in self.rows]
-        sc = [_to_float(r.get("invert_elevation"), 0.0) * sy for r in self.rows]
-        data = "0\nSECTION\n2\nENTITIES\n"
-        for i in range(1, len(self.rows)):
-            data += line_ent(xs[i-1], gr[i-1], xs[i], gr[i], "TERRENO")
-            data += line_ent(xs[i-1], sc[i-1], xs[i], sc[i], "SCORRIMENTO")
-        for i, r in enumerate(self.rows):
-            data += line_ent(xs[i], sc[i], xs[i], gr[i], "POZZETTI")
-            data += text_ent(xs[i], gr[i] + 5, f"N{r.get('node_id')}", 2.0)
-            data += text_ent(xs[i], sc[i] - 5, f"Qsc={_to_float(r.get('invert_elevation'),0):.2f}", 1.5)
-        data += text_ent(xs[0] if xs else 0, max(gr + sc) + 20 if xs else 0, 'SEWER NETWORK LONGITUDINAL PROFILE', 3.0)
-        data += "0\nENDSEC\n0\nEOF\n"
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(data)
+    def _profile_dxf_name(self, path=None):
+        """Default sewer name shown on the DXF sheet (e.g. "Collettore A")."""
+        base = os.path.splitext(os.path.basename(path or ""))[0]
+        base = re.sub(r"_profilo$", "", base)
+        m = re.match(r"manhole_calculated_?(.*)$", base, re.IGNORECASE)
+        name = m.group(1) if m else base
+        return f"Collettore {name}" if name else ""
+
+    def _write_simple_dxf(self, path, options=None):
+        """Write the longitudinal profile sheet (profile, data table, frame and
+        title block) with the last DXF settings; see profile_dxf.py."""
+        from .profile_dxf import write_profile_dxf
+        from .profile_dxf_dialog import load_profile_dxf_options
+
+        opts = options or load_profile_dxf_options(self._profile_dxf_name(path))
+        opts.file_name = os.path.basename(path)
+        write_profile_dxf(path, self.rows, opts)
+
+    def export_profile_dxf(self):
+        """Ask scales, datum and title block, then write the DXF profile sheet."""
+        from .profile_dxf_dialog import (
+            ProfileDxfDialog, load_profile_dxf_options, save_profile_dxf_options,
+        )
+        out = getattr(self, "output_layer", None)
+        default_path = os.path.join(self.outdir, "manhole_calculated_profilo.dxf")
+        try:
+            if out is not None and out.source():
+                default_path = os.path.splitext(out.source().split("|")[0])[0] + "_profilo.dxf"
+        except Exception:
+            pass
+        dlg = ProfileDxfDialog(load_profile_dxf_options(self._profile_dxf_name(default_path)), self)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        opts = dlg.options()
+        save_profile_dxf_options(opts)
+        path, _ = QFileDialog.getSaveFileName(self, 'Save DXF profile', default_path, "DXF (*.dxf)")
+        if not path:
+            return
+        if not path.lower().endswith(".dxf"):
+            path += ".dxf"
+        try:
+            self._write_simple_dxf(path, opts)
+            self.status.setText(f"DXF profile sheet saved: {path}")
+        except Exception as e:
+            QMessageBox.critical(self, 'DXF profile', str(e))
 
     def save_outputs(self):
         try:

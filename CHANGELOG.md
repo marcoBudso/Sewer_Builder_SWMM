@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Sloshing in plain sewer networks (large pipes draining into much smaller
+  ones, e.g. 2.0 m sewers into a 0.5 m pipe): the flows swung by ±1000 L/s
+  while the continuity error stayed at -0.04 % and SWMM's instability index
+  at 12 %, so nothing flagged it.
+  - new `stability_checks.py`: swing ratio of every conduit flow from the
+    .out (sum of the swings / peak; smooth ≈ 0, that model > 30), conduits
+    below pumps excluded;
+  - every SWMM run (simulation, optimizer, sizing tools, workers) is
+    repeated with a 5 s step and full inertial damping when a conduit
+    swings above 8 (as already done for an instability index ≥ 15 %);
+  - warning when the INP is written: conduits much smaller than one
+    flowing into them (less than half its full-flow capacity);
+  - warnings after a simulation and after the optimizer: oscillating
+    conduits (ratio ≥ 3), instability index ≥ 10 %, the bottleneck below
+    them and the damping advice; coordinated sizing reports oscillating
+    flows too (Italian report text).
 - Coordinated sizing: the flow an overflow weir passes on no longer counts
   for a pump station or pumped storage that it reaches through a detention
   storage (the storage outlet limits it): it inflated the pumps and gave a

@@ -338,6 +338,9 @@ STABLE_ROUTING_STEP_S = 5
 # is repeated even with a good global continuity: a large flat pipe backed up
 # into a small storage or wet well can slosh while the network balance is fine.
 STABLE_INSTABILITY_INDEX = 15
+# Swing ratio of a conduit flow (stability_checks.flow_oscillations) above
+# which a run is repeated in the same way.
+STABLE_OSCILLATION_RATIO = 8.0
 
 
 def flow_instability(path, links=None):
@@ -378,7 +381,7 @@ def _seconds(value):
 
 
 def run_stable(runner, inp, rpt, out, limit_pct=5.0, step_s=STABLE_ROUTING_STEP_S, log=None,
-               instability_pct=STABLE_INSTABILITY_INDEX):
+               instability_pct=STABLE_INSTABILITY_INDEX, oscillation_ratio=STABLE_OSCILLATION_RATIO):
     """Run SWMM and repeat an unstable run once, with the INP rewritten so it
     always matches its RPT/OUT.
 
@@ -390,6 +393,11 @@ def run_stable(runner, inp, rpt, out, limit_pct=5.0, step_s=STABLE_ROUTING_STEP_
       storage or orifice sloshes): a shorter step alone makes the oscillation
       worse, so it is repeated with ``step_s`` and full inertial damping
       (INERTIAL_DAMPING FULL), which removes it.
+    * A conduit whose flow swings by much more than its peak (swing ratio of
+      at least ``oscillation_ratio``, see stability_checks): large pipes
+      backed up by a smaller one downstream slosh between the branches with
+      few turns, so a low instability index does not show it. Repeated in
+      the same way (step and full inertial damping).
 
     Returns the routing step used (s) when the run was repeated, else None."""
     runner(inp, rpt, out)
@@ -412,6 +420,21 @@ def run_stable(runner, inp, rpt, out, limit_pct=5.0, step_s=STABLE_ROUTING_STEP_
             damp = True
             reasons.append("flow instability index " + ", ".join(
                 "{} {:g} %".format(k, v) for k, v in sorted(unstable.items(), key=lambda kv: -kv[1])))
+    if oscillation_ratio and out and os.path.isfile(out):
+        # Large flow swings with few turns (sloshing between the branches
+        # above a bottleneck) escape the instability index: see
+        # stability_checks.flow_oscillations.
+        from . import stability_checks
+
+        try:
+            swings = stability_checks.flow_oscillations(
+                out, stability_checks.judged_conduits(text), min_ratio=oscillation_ratio)
+        except Exception:
+            swings = {}
+        if swings:
+            damp = True
+            reasons.append("oscillating flows " + ", ".join(
+                "{} {:.1f}".format(k, v) for k, v in sorted(swings.items(), key=lambda kv: -kv[1])[:5]))
     if not reasons:
         return None
     changed = False

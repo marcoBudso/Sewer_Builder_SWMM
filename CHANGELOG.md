@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Existing network (tab 2, "Verify existing shapefiles"): new section
+  D) "Add new branches to the existing network". A new pipe is drawn with
+  the Sewer Builder tools and snaps to a verified conduit (split at a new
+  node, invert interpolated on the existing pipe) or to a verified node
+  (its invert is kept); 1) manholes at the chosen spacing with ground
+  level from the DTM of section C, 2) profile editor computed upstream from
+  the connection invert, 3) conduits created and written into
+  existing_nodes_verified / existing_conduits_verified (field branch,
+  edit_source = new_branch), which stay the SWMM input. Repeating steps 2-3
+  replaces the branch; the connection node keeps the existing invert and a
+  branch entering above it keeps its own outlet offset. The profile
+  branches of section C are rebuilt to include the new branches.
+- Splitting a verified conduit now also updates its from_node/to_node.
+- Manual additions: a node or outfall drawn on the map takes its ground
+  level from the DTM (invert 2.00 m below it, editable) instead of 0.
 - DXF longitudinal profile redone as a finished sheet (profile_dxf.py):
   profile at the chosen scales (default L 1:1000, H 1:100) with ground
   line and hatching, invert, pipe crown, manholes, invert drops, node

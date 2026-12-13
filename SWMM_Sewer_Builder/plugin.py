@@ -1409,7 +1409,7 @@ class ProfileEditorDialog(QDialog):
     def _is_original_invert_source(source):
         """Return True only for elevations supplied by the imported network."""
         value = str(source or "").strip().lower()
-        return value in ("attribute", "conduit") or value.startswith("profile_editor")
+        return value in ("attribute", "conduit", "new_branch") or value.startswith("profile_editor")
 
     def _prepare_existing_profile_mode(self):
         """Preserve imported elevations and separate rebuild/assisted workflows."""
@@ -3130,6 +3130,8 @@ class SewerSWMMBuilderDialog(QDialog):
         self.imported_existing_conduit_layer_id = ""
         self.imported_existing_is_branched = False
         self.imported_existing_branches = []
+        self.existing_branch_trace_id = ""
+        self.existing_branch_nodes_id = ""
         self.subcatch_layer = None
         self.trace_nodes_layer = None
         self.profile_nodes_layer = None
@@ -3295,7 +3297,7 @@ class SewerSWMMBuilderDialog(QDialog):
         row_sewer_btn.addWidget(self.btn_calc_profile)
         self.btn_segments_from_profile = QPushButton('3) Create pipe conduits')
         self.btn_segments_from_profile.setToolTip('Required step 3: create the conduits/links of the main pipe.')
-        self.btn_segments_from_profile.clicked.connect(self.create_segments_from_profile_nodes)
+        self.btn_segments_from_profile.clicked.connect(lambda _checked=False: self.create_segments_from_profile_nodes())
         row_sewer_btn.addWidget(self.btn_segments_from_profile)
         l_main_workflow.addLayout(row_sewer_btn)
 
@@ -3392,7 +3394,7 @@ class SewerSWMMBuilderDialog(QDialog):
         row_branch_btn.addWidget(self.btn_branch_calc_profile)
         self.btn_branch_segments_from_profile = QPushButton('3) Create pipe conduits')
         self.btn_branch_segments_from_profile.setToolTip('Step 3 for the pipe: create pipe conduits from the saved profile.')
-        self.btn_branch_segments_from_profile.clicked.connect(self.create_segments_from_profile_nodes)
+        self.btn_branch_segments_from_profile.clicked.connect(lambda _checked=False: self.create_segments_from_profile_nodes())
         row_branch_btn.addWidget(self.btn_branch_segments_from_profile)
         l_add.addLayout(row_branch_btn)
 
@@ -3523,6 +3525,57 @@ class SewerSWMMBuilderDialog(QDialog):
         self.btn_edit_existing_conduit_fields.clicked.connect(self.open_imported_conduit_editor)
         existing_conduits_layout.addWidget(self.btn_edit_existing_conduit_fields)
         l_existing.addWidget(box_existing_conduits)
+
+        box_existing_new = QGroupBox("D) Add new branches to the existing network")
+        existing_new_layout = QVBoxLayout(box_existing_new)
+        existing_new_note = QLabel(
+            "Draw a new pipe with the same tools as <b>Create a new network</b>. The last vertex snaps to a verified "
+            "conduit (the conduit is split and the invert at the connection point is kept) or to a verified node "
+            "(its invert is kept). Manholes take their ground level from the DTM selected above; the profile editor "
+            "computes the new branch upstream from the connection invert. Step 3 adds the new manholes and conduits "
+            "to the verified network layers, which stay the SWMM input."
+        )
+        existing_new_note.setWordWrap(True)
+        existing_new_layout.addWidget(existing_new_note)
+        existing_new_row = QHBoxLayout()
+        existing_new_row.addWidget(QLabel("Node prefix:"))
+        self.txt_existing_branch_prefix = QLineEdit("")
+        self.txt_existing_branch_prefix.setPlaceholderText("auto: A, B, C...")
+        existing_new_row.addWidget(self.txt_existing_branch_prefix)
+        existing_new_row.addWidget(QLabel("Manhole spacing [m]:"))
+        self.spn_existing_branch_interval = QDoubleSpinBox()
+        self.spn_existing_branch_interval.setRange(MIN_CONDUIT_LENGTH_M, 1000.0)
+        self.spn_existing_branch_interval.setDecimals(1)
+        self.spn_existing_branch_interval.setValue(50.0)
+        existing_new_row.addWidget(self.spn_existing_branch_interval)
+        existing_new_row.addWidget(QLabel("Snap tolerance [m]:"))
+        self.spn_existing_branch_snap = QDoubleSpinBox()
+        self.spn_existing_branch_snap.setRange(0.01, 100.0)
+        self.spn_existing_branch_snap.setDecimals(2)
+        self.spn_existing_branch_snap.setValue(2.0)
+        existing_new_row.addWidget(self.spn_existing_branch_snap)
+        existing_new_layout.addLayout(existing_new_row)
+        self.btn_existing_draw_branch = QPushButton("Draw new branch connected to the existing network")
+        self.btn_existing_draw_branch.setToolTip(
+            "Draw a polyline ending on the existing network; right-click to finish. Green snap = within tolerance."
+        )
+        self.btn_existing_draw_branch.clicked.connect(self.start_draw_existing_network_branch)
+        existing_new_layout.addWidget(self.btn_existing_draw_branch)
+        existing_new_buttons = QHBoxLayout()
+        self.btn_existing_branch_nodes = QPushButton("1) Create branch manholes (DTM)")
+        self.btn_existing_branch_nodes.clicked.connect(self.create_existing_network_branch_nodes)
+        existing_new_buttons.addWidget(self.btn_existing_branch_nodes)
+        self.btn_existing_branch_profile = QPushButton("2) Open branch profile editor")
+        self.btn_existing_branch_profile.clicked.connect(self.open_existing_network_branch_profile)
+        existing_new_buttons.addWidget(self.btn_existing_branch_profile)
+        self.btn_existing_branch_conduits = QPushButton("3) Create conduits and add to network")
+        self.btn_existing_branch_conduits.clicked.connect(self.add_existing_network_branch_conduits)
+        existing_new_buttons.addWidget(self.btn_existing_branch_conduits)
+        existing_new_layout.addLayout(existing_new_buttons)
+        self.lbl_existing_branch_state = QLabel("Import the existing network first (step 1 above).")
+        self.lbl_existing_branch_state.setWordWrap(True)
+        existing_new_layout.addWidget(self.lbl_existing_branch_state)
+        l_existing.addWidget(box_existing_new)
 
         self.lbl_existing_network_status = QLabel("No existing network imported in this session.")
         self.lbl_existing_network_status.setWordWrap(True)
@@ -5286,20 +5339,50 @@ class SewerSWMMBuilderDialog(QDialog):
         except (ValueError, TypeError) as error:
             QMessageBox.warning(self.manual_additions_dialog, "Add / update outfall", str(error))
 
+    MANUAL_NODE_DEFAULT_DEPTH_M = 2.0
+
+    def _manual_additions_dtm(self):
+        """DTM used for the ground level of manually drawn nodes and outfalls."""
+        names = ["cmb_dtm", "cmb_existing_dtm"]
+        if hasattr(self, "sewer_workflow_stack") and self.sewer_workflow_stack.currentIndex() == 1:
+            names.reverse()
+        for name in names:
+            combo = getattr(self, name, None)
+            if combo is None or not combo.currentData():
+                continue
+            layer = QgsProject.instance().mapLayer(combo.currentData())
+            if isinstance(layer, QgsRasterLayer) and layer.isValid():
+                return layer
+        return None
+
     def add_extra_node_row(self, kind="node", point=None):
+        # A node drawn on the map takes its ground level from the DTM; the
+        # invert is set MANUAL_NODE_DEFAULT_DEPTH_M below it and stays editable.
+        depth = float(self.MANUAL_NODE_DEFAULT_DEPTH_M)
+        ground = None
+        if point is not None:
+            ground = self.sample_dtm_value(self._manual_additions_dtm(), QgsPointXY(point), self._node_input_crs())
+        x = point.x() if point else 0.0
+        y = point.y() if point else 0.0
         if kind == "outfall":
             table = self.tbl_extra_outfalls
             node_id = self._next_id_from_table(table, "OUT_")
-            x = point.x() if point else 0.0
-            y = point.y() if point else 0.0
-            row = self._set_table_row_values(table, [node_id, "0.000", "", "NO", f"{x:.3f}", f"{y:.3f}", "New node"])
+            invert = ground - depth if ground is not None else 0.0
+            row = self._set_table_row_values(table, [node_id, f"{invert:.3f}", "", "NO", f"{x:.3f}", f"{y:.3f}", "New node"])
             self._lock_outfall_source(row)
         else:
             table = self.tbl_extra_nodes
             node_id = self._next_id_from_table(table, "J_")
-            x = point.x() if point else 0.0
-            y = point.y() if point else 0.0
-            self._set_table_row_values(table, [node_id, "0.000", "-2.000", "2.000", f"{x:.3f}", f"{y:.3f}"])
+            g = ground if ground is not None else 0.0
+            self._set_table_row_values(table, [node_id, f"{g:.3f}", f"{g - depth:.3f}", f"{depth:.3f}", f"{x:.3f}", f"{y:.3f}"])
+        if point is not None:
+            if ground is not None:
+                self.log_msg(
+                    f"{node_id}: ground level {ground:.3f} m from the DTM, invert {ground - depth:.3f} m "
+                    f"({depth:.2f} m below ground). Edit the invert in the table if needed."
+                )
+            else:
+                self.log_msg(f"{node_id}: no DTM value at this point (select a DTM in tab 2): enter the elevations in the table.")
         self._refresh_additional_previews()
 
     def remove_selected_extra_row(self, table):
@@ -7581,8 +7664,10 @@ class SewerSWMMBuilderDialog(QDialog):
         raise Exception('Select exactly one alignment polyline, or use a layer with a single geometry.')
 
 
-    def start_draw_connected_trace(self):
+    def start_draw_connected_trace(self, finished_callback=None):
         """Start sketching a proposed sewer connected to the existing computed conduits."""
+        if not callable(finished_callback):  # QPushButton.clicked passes a bool
+            finished_callback = self.on_connected_trace_finished
         try:
             tratte_layer = self.get_layer(self.cmb_snap_tratte)
             if not tratte_layer or QgsWkbTypes.geometryType(tratte_layer.wkbType()) != QgsWkbTypes.LineGeometry:
@@ -7596,7 +7681,7 @@ class SewerSWMMBuilderDialog(QDialog):
             node_snap_layer = self.get_layer(self.cmb_snap_nodi) if hasattr(self, "cmb_snap_nodi") else None
             self.trace_draw_tool = ProjectTraceDrawTool(
                 self.canvas,
-                self.on_connected_trace_finished,
+                finished_callback,
                 self.log_msg,
                 snap_layer=tratte_layer,
                 snap_tolerance=snap_tol,
@@ -8116,6 +8201,9 @@ class SewerSWMMBuilderDialog(QDialog):
                 self._set_if_field(feat, "cond_id", cond_new)
                 self._set_if_field(feat, "id_monte", str(from_id))
                 self._set_if_field(feat, "id_valle", str(to_id))
+                # Verified existing-network layers also carry from_node/to_node.
+                self._set_if_field(feat, "from_node", str(from_id))
+                self._set_if_field(feat, "to_node", str(to_id))
                 self._set_if_field(feat, "pk_monte", round(float(pk_m or 0.0), 3))
                 self._set_if_field(feat, "pk_valle", round(float(pk_v or 0.0), 3))
                 self._set_if_field(feat, "z_monte", round(float(zz_m), 3))
@@ -8840,6 +8928,406 @@ class SewerSWMMBuilderDialog(QDialog):
         )
         self.log_msg(self.lbl_existing_network_status.text())
 
+    # ------------------------------------------------------------------
+    # D) New branches drawn on an imported existing network
+    # ------------------------------------------------------------------
+    def _verified_network_layers(self):
+        """Return the verified node/conduit layers of the imported network."""
+        project = QgsProject.instance()
+        node_layer = project.mapLayer(self.imported_existing_node_layer_id) if self.imported_existing_node_layer_id else None
+        conduit_layer = project.mapLayer(self.imported_existing_conduit_layer_id) if self.imported_existing_conduit_layer_id else None
+        if node_layer is None or not node_layer.isValid() or conduit_layer is None or not conduit_layer.isValid():
+            # The plugin window may have been reopened: find the layers by name.
+            for layer in project.mapLayers().values():
+                if not isinstance(layer, QgsVectorLayer) or not layer.isValid():
+                    continue
+                if layer.name() == "existing_nodes_verified" and (node_layer is None or not node_layer.isValid()):
+                    node_layer = layer
+                elif layer.name() == "existing_conduits_verified" and (conduit_layer is None or not conduit_layer.isValid()):
+                    conduit_layer = layer
+            if node_layer is not None and conduit_layer is not None:
+                self.imported_existing_node_layer_id = node_layer.id()
+                self.imported_existing_conduit_layer_id = conduit_layer.id()
+        if node_layer is None or conduit_layer is None or not node_layer.isValid() or not conduit_layer.isValid():
+            raise Exception("Import and verify the existing network first (section C, step 1).")
+        return node_layer, conduit_layer
+
+    def _existing_branch_dtm(self):
+        layer = self.get_layer(self.cmb_existing_dtm) if self.cmb_existing_dtm.currentData() else None
+        if not isinstance(layer, QgsRasterLayer):
+            raise Exception(
+                "Select the DTM in section C: the new branch manholes take their ground level from it."
+            )
+        return layer
+
+    def _sync_existing_branch_inputs(self):
+        """Point the Sewer Builder branch tools at the verified network.
+
+        The branch workflow of 'Create a new network' is reused unchanged:
+        its snap layers, DTM, spacing, tolerance and prefix are taken from
+        section D, so the hidden widgets of the other page are set here.
+        """
+        node_layer, conduit_layer = self._verified_network_layers()
+        dtm = self._existing_branch_dtm()
+        self.refresh_layers()
+        self._select_layer_in_combo(self.cmb_snap_tratte, conduit_layer)
+        self._select_layer_in_combo(self.cmb_snap_nodi, node_layer)
+        self._select_layer_in_combo(self.cmb_dtm, dtm)
+        self.spn_node_interval.setValue(self.spn_existing_branch_interval.value())
+        self.spn_snap_tolerance.setValue(self.spn_existing_branch_snap.value())
+        self.txt_branch_prefix.setText(self.txt_existing_branch_prefix.text())
+        return node_layer, conduit_layer, dtm
+
+    def _existing_branch_trace(self):
+        trace = QgsProject.instance().mapLayer(self.existing_branch_trace_id) if self.existing_branch_trace_id else None
+        if trace is None or not trace.isValid():
+            raise Exception("Draw the new branch first.")
+        feature = next(trace.getFeatures(), None)
+        if feature is None:
+            raise Exception("The new branch alignment is empty: draw it again.")
+        prefix = str(self.attr(feature, ["branch", "branch_prefix"], "") or "").strip().upper()
+        return trace, feature, prefix
+
+    def _set_existing_branch_state(self, text):
+        if hasattr(self, "lbl_existing_branch_state"):
+            self.lbl_existing_branch_state.setText(text)
+
+    def start_draw_existing_network_branch(self):
+        try:
+            self._sync_existing_branch_inputs()
+        except Exception as error:
+            QMessageBox.critical(self, "New branch", str(error))
+            return
+        self.start_draw_connected_trace(finished_callback=self._on_existing_branch_trace_finished)
+
+    def _on_existing_branch_trace_finished(self, geom_canvas, canvas_crs):
+        before = self.cmb_tracciato.currentData()
+        self.on_connected_trace_finished(geom_canvas, canvas_crs)
+        trace = self.get_layer(self.cmb_tracciato)
+        if trace is None or trace.id() == before or "conn_type" not in trace.fields().names():
+            return  # drawing failed; the error was already shown
+        self.existing_branch_trace_id = trace.id()
+        self.existing_branch_nodes_id = ""
+        try:
+            trace, feature, prefix = self._existing_branch_trace()
+            self.txt_existing_branch_prefix.setText(prefix)
+            node_layer, _conduit_layer = self._verified_network_layers()
+            conn_type = str(self.attr(feature, ["conn_type"], "") or "").lower()
+            conn_node = str(self.attr(feature, ["conn_node"], "") or "")
+            conn_q = self.attr_float(feature, ["conn_q"], None)
+            if conn_type != "node" and conn_node and conn_q is not None:
+                # The verified conduit was split at a new node: add the node to
+                # the verified layer now so the network stays complete even
+                # before step 3, which replaces it with the profile values.
+                point = QgsPointXY(self.attr_float(feature, ["conn_x"], 0.0), self.attr_float(feature, ["conn_y"], 0.0))
+                if trace.crs() != node_layer.crs():
+                    point = QgsCoordinateTransform(trace.crs(), node_layer.crs(), QgsProject.instance()).transform(point)
+                ground = self.sample_dtm_value(self._existing_branch_dtm(), point, node_layer.crs())
+                self._add_verified_branch_nodes(node_layer, prefix, [{
+                    "node_id": conn_node, "point": point, "ground": ground,
+                    "invert_top": conn_q, "invert_bottom": conn_q, "pk": 0.0,
+                }], replace=False)
+            target = f"verified node {conn_node}" if conn_type == "node" else f"new node {conn_node} on the split verified conduit"
+            self._set_existing_branch_state(
+                f"Branch {prefix} drawn, connected to {target} (invert {conn_q:.3f} m). Next: 1) Create branch manholes."
+                if conn_q is not None else f"Branch {prefix} drawn. Next: 1) Create branch manholes."
+            )
+        except Exception as error:
+            self.log_msg(f"ERROR preparing the new branch: {error}")
+            QMessageBox.critical(self, "New branch", str(error))
+
+    def create_existing_network_branch_nodes(self):
+        try:
+            self._sync_existing_branch_inputs()
+            trace, _feature, prefix = self._existing_branch_trace()
+            self._select_layer_in_combo(self.cmb_tracciato, trace)
+        except Exception as error:
+            QMessageBox.critical(self, "New branch", str(error))
+            return
+        before = self.cmb_nodi.currentData()
+        self.create_nodes_from_trace_dtm()
+        layer = self.get_layer(self.cmb_nodi)
+        if layer is not None and layer.id() != before and layer.name().startswith("pozzetti_da_tracciato"):
+            self.existing_branch_nodes_id = layer.id()
+            self._set_existing_branch_state(
+                f"Branch {prefix}: manholes created with ground level from the DTM. Next: 2) Open branch profile editor."
+            )
+
+    def _existing_branch_profile_layer(self, prefix):
+        wanted = f"manhole_calculated_{prefix}"
+        layer = self.profile_nodes_layer
+        try:
+            if layer is not None and layer.isValid() and layer.name() == wanted:
+                return layer
+        except RuntimeError:
+            pass
+        matches = [lyr for lyr in QgsProject.instance().mapLayers().values()
+                   if isinstance(lyr, QgsVectorLayer) and lyr.isValid() and lyr.name() == wanted]
+        return matches[-1] if matches else None
+
+    def open_existing_network_branch_profile(self):
+        try:
+            self._sync_existing_branch_inputs()
+            _trace, _feature, prefix = self._existing_branch_trace()
+            layer = self._existing_branch_profile_layer(prefix)
+            if layer is None:
+                layer = QgsProject.instance().mapLayer(self.existing_branch_nodes_id) if self.existing_branch_nodes_id else None
+            if layer is None or not layer.isValid():
+                raise Exception("Create the branch manholes first (step 1).")
+            self._select_layer_in_combo(self.cmb_nodi, layer)
+        except Exception as error:
+            QMessageBox.critical(self, "New branch", str(error))
+            return
+        self.calculate_profile_from_nodes()
+
+    def add_existing_network_branch_conduits(self):
+        try:
+            node_layer, conduit_layer, _dtm = self._sync_existing_branch_inputs()
+            trace, _feature, prefix = self._existing_branch_trace()
+            profile = self._existing_branch_profile_layer(prefix)
+            if profile is None:
+                raise Exception("Open the branch profile editor and save the profile first (step 2).")
+            self._select_layer_in_combo(self.cmb_tracciato, trace)
+            self._select_layer_in_combo(self.cmb_nodi, profile)
+        except Exception as error:
+            QMessageBox.critical(self, "New branch", str(error))
+            return
+        before = self.cmb_condotte.currentData()
+        self.create_segments_from_profile_nodes(notify=False)
+        pipes = self.get_layer(self.cmb_condotte)
+        if pipes is None or pipes.id() == before or pipes.name() != f"pipe_calculated_{prefix}":
+            return  # conduit creation failed; the error was already shown
+        try:
+            added_nodes, added_conduits, connected = self._merge_branch_into_verified_network(
+                prefix, profile, pipes, node_layer, conduit_layer
+            )
+            self._reload_existing_branches_from_layers(node_layer, conduit_layer)
+            self.refresh_layers()
+            self._select_layer_in_combo(self.cmb_nodi, node_layer)
+            self._select_layer_in_combo(self.cmb_condotte, conduit_layer)
+            self._select_layer_in_combo(self.cmb_main_edit_pozzetti, node_layer)
+            status = (
+                f"Branch {prefix} added to the verified network: {added_nodes} manholes and {added_conduits} conduits"
+                + (f", connected to existing node {', '.join(connected)}" if connected else "")
+                + ". The verified layers are selected again as SWMM input."
+            )
+            self._set_existing_branch_state(status + " Redo steps 2 and 3 to correct it.")
+            self.log_msg(status)
+            QMessageBox.information(self, "New branch", status)
+        except Exception as error:
+            self.log_msg(f"ERROR adding the new branch to the verified network: {error}")
+            QMessageBox.critical(self, "New branch", str(error))
+
+    def _add_verified_branch_nodes(self, node_layer, prefix, rows, replace=True):
+        """Write branch manholes into the verified node layer.
+
+        rows: dicts with node_id, point, ground, invert_top, invert_bottom and
+        optionally pk, Distance, pendenza, diam_m, materiale. With replace,
+        the nodes added earlier for the same branch are removed first.
+        """
+        self._ensure_layer_fields(node_layer, [("branch", QVariant.String)])
+        own = []
+        taken = set()
+        for feature in node_layer.getFeatures():
+            node_id = str(self.attr(feature, ["node_id", "NODE_ID", "id", "ID"], ""))
+            if str(feature["branch"] or "").strip().upper() == prefix:
+                own.append(feature.id())
+            else:
+                taken.add(node_id)
+        if not replace:
+            own_ids = {str(self.attr(f, ["node_id"], "")) for f in node_layer.getFeatures() if f.id() in own}
+            rows = [row for row in rows if str(row["node_id"]) not in own_ids]
+        new_features = []
+        skipped = []
+        for row in rows:
+            node_id = str(row["node_id"])
+            if node_id in taken:
+                skipped.append(node_id)  # an existing node the branch is connected to
+                continue
+            top = float(row["invert_top"])
+            bottom = float(row["invert_bottom"])
+            ground = row.get("ground")
+            if ground is None:
+                ground = bottom + 2.0
+                self.log_msg(f"Node {node_id}: DTM value not available, ground set 2.00 m above the invert.")
+            feature = QgsFeature(node_layer.fields())
+            feature.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(row["point"])))
+            diameter = row.get("diam_m")
+            values = {
+                "node_id": node_id, "elevaz": ground, "ground_elevation": ground,
+                "q_scorr": bottom, "invert_elevation": bottom, "prof_scav": max(float(ground) - bottom, 0.0),
+                "invert_top": top, "invert_bottom": bottom, "has_drop": 1 if abs(top - bottom) > 1e-9 else 0,
+                "pk": row.get("pk"), "Distance": row.get("Distance"), "pendenza": row.get("pendenza"),
+                "diam_m": diameter, "materiale": row.get("materiale") or "",
+                "estradosso": bottom + float(diameter) if diameter not in (None, "") else None,
+                "source_ground": "DTM" if row.get("ground") is not None else "invert+default_depth",
+                "source_invert": "new_branch", "qa_status": "NEW_BRANCH", "branch": prefix,
+            }
+            for name, value in values.items():
+                self._set_if_field(feature, name, value)
+            self._clear_provider_primary_key_attrs(node_layer, feature)
+            new_features.append(feature)
+        was_editing = node_layer.isEditable()
+        if not was_editing:
+            node_layer.startEditing()
+        if replace and own:
+            node_layer.deleteFeatures(own)
+        if new_features and not node_layer.addFeatures(new_features):
+            node_layer.rollBack()
+            raise Exception("The new manholes could not be added to the verified node layer.")
+        if not was_editing and not node_layer.commitChanges():
+            errors = "; ".join(node_layer.commitErrors())
+            node_layer.rollBack()
+            raise Exception(f"The verified node layer could not be updated: {errors}")
+        node_layer.triggerRepaint()
+        return len(new_features), skipped
+
+    def _merge_branch_into_verified_network(self, prefix, profile_layer, pipe_layer, node_layer, conduit_layer):
+        """Add (or replace) a Sewer Builder branch in the verified network layers."""
+        prefix = str(prefix).strip().upper()
+        to_nodes = None
+        if profile_layer.crs() != node_layer.crs():
+            to_nodes = QgsCoordinateTransform(profile_layer.crs(), node_layer.crs(), QgsProject.instance())
+        aggregated = {}
+        for feature in profile_layer.getFeatures():
+            node_id = self.attr(feature, ["node_id", "NODE_ID", "Id", "ID", "id"])
+            invert = self.attr_float(feature, ["q_scorr", "invert_elevation", "quota_fondo"], None)
+            geometry = feature.geometry()
+            if node_id in (None, "") or invert is None or geometry is None or geometry.isEmpty():
+                continue
+            point = QgsPointXY(geometry.asPoint())
+            if to_nodes is not None:
+                point = QgsPointXY(to_nodes.transform(point))
+            node_id = str(node_id)
+            row = aggregated.get(node_id)
+            if row is None:
+                aggregated[node_id] = {
+                    "node_id": node_id, "point": point,
+                    "ground": self.attr_float(feature, ["elevaz", "ground_elevation"], None),
+                    "invert_top": invert, "invert_bottom": invert,
+                    "pk": self.attr_float(feature, ["pk"], 0.0),
+                    "Distance": self.attr_float(feature, ["Distance"], None),
+                    "pendenza": self.attr_float(feature, ["pendenza"], None),
+                    "diam_m": self.attr_float(feature, ["diam_m", "D"], None),
+                    "materiale": self.attr(feature, ["materiale"], ""),
+                }
+            else:
+                row["invert_top"] = max(row["invert_top"], invert)
+                row["invert_bottom"] = min(row["invert_bottom"], invert)
+                if row["diam_m"] is None:
+                    row["diam_m"] = self.attr_float(feature, ["diam_m", "D"], None)
+        if len(aggregated) < 2:
+            raise Exception("The saved branch profile has fewer than two manholes with an invert elevation.")
+        rows = sorted(aggregated.values(), key=lambda row: float(row["pk"] or 0.0))
+        # The connection node keeps the invert of the existing network: a drop
+        # there belongs to the new conduit only (its own z_valle), otherwise
+        # the split existing conduit would be raised to the branch level.
+        rows[-1]["invert_top"] = rows[-1]["invert_bottom"]
+        # Its diameter/material are those of the existing pipe, not of the
+        # branch: leave them empty so they are not propagated to it.
+        rows[-1]["diam_m"] = None
+        rows[-1]["materiale"] = ""
+        for row in rows:  # same precision as the conduit inverts (no -0.000 m offsets)
+            for key in ("invert_top", "invert_bottom", "ground"):
+                if row.get(key) is not None:
+                    row[key] = round(float(row[key]), 3)
+        added_nodes, connected = self._add_verified_branch_nodes(node_layer, prefix, rows, replace=True)
+
+        self._ensure_layer_fields(conduit_layer, [("branch", QVariant.String)])
+        own = []
+        taken = set()
+        for feature in conduit_layer.getFeatures():
+            if str(feature["branch"] or "").strip().upper() == prefix:
+                own.append(feature.id())
+            else:
+                taken.add(str(self.attr(feature, ["cond_id", "link_id", "id", "ID"], "")))
+        to_conduits = None
+        if pipe_layer.crs() != conduit_layer.crs():
+            to_conduits = QgsCoordinateTransform(pipe_layer.crs(), conduit_layer.crs(), QgsProject.instance())
+        roughness = float(self.spn_roughness.value()) if hasattr(self, "spn_roughness") else 0.013
+        new_features = []
+        for pipe in pipe_layer.getFeatures():
+            geometry = QgsGeometry(pipe.geometry())
+            if to_conduits is not None:
+                geometry.transform(to_conduits)
+            cond_id = str(self.attr(pipe, ["cond_id"], f"COND_{prefix}_{pipe.id()}"))
+            base_id, n = cond_id, 2
+            while cond_id in taken:
+                cond_id = f"{base_id}_{n}"
+                n += 1
+            taken.add(cond_id)
+            from_node = str(self.attr(pipe, ["id_monte"], ""))
+            to_node = str(self.attr(pipe, ["id_valle"], ""))
+            diameter = self.attr_float(pipe, ["diam_m"], None)
+            length = self.attr_float(pipe, ["length", "Lenght"], float(geometry.length()))
+            slope = self.attr_float(pipe, ["pendenza", "Slope"], None)
+            feature = QgsFeature(conduit_layer.fields())
+            feature.setGeometry(geometry)
+            values = {
+                "cond_id": cond_id, "id_monte": from_node, "id_valle": to_node,
+                "from_node": from_node, "to_node": to_node,
+                "z_monte": self.attr_float(pipe, ["z_monte"], None), "z_valle": self.attr_float(pipe, ["z_valle"], None),
+                "length": length, "Lenght": length, "pendenza": slope, "Slope": slope,
+                "diam_m": diameter, "roughness": roughness, "materiale": self.attr(pipe, ["materiale"], "") or "",
+                "topology_src": "sewer_builder", "diameter_src": "profile_editor" if diameter else "to_complete_in_profile",
+                "edit_source": "new_branch", "manual_fields": "",
+                "qa_status": "NEW_BRANCH" if diameter else "MISSING_DIAMETER", "branch": prefix,
+            }
+            for name, value in values.items():
+                self._set_if_field(feature, name, value)
+            self._clear_provider_primary_key_attrs(conduit_layer, feature)
+            new_features.append(feature)
+        was_editing = conduit_layer.isEditable()
+        if not was_editing:
+            conduit_layer.startEditing()
+        if own:
+            conduit_layer.deleteFeatures(own)
+        if new_features and not conduit_layer.addFeatures(new_features):
+            conduit_layer.rollBack()
+            raise Exception("The new conduits could not be added to the verified conduit layer.")
+        if not was_editing and not conduit_layer.commitChanges():
+            errors = "; ".join(conduit_layer.commitErrors())
+            conduit_layer.rollBack()
+            raise Exception(f"The verified conduit layer could not be updated: {errors}")
+        conduit_layer.triggerRepaint()
+        return added_nodes, len(new_features), connected
+
+    def _reload_existing_branches_from_layers(self, node_layer, conduit_layer):
+        """Rebuild the profile branches of section C after the network changed."""
+        nodes = {}
+        for feature in node_layer.getFeatures():
+            node_id = self.attr(feature, ["node_id", "NODE_ID", "id", "ID"])
+            if node_id not in (None, ""):
+                nodes[str(node_id)] = {}
+        conduits = []
+        degree_in, degree_out = {}, {}
+        for feature in conduit_layer.getFeatures():
+            from_node = str(self.attr(feature, ["id_monte", "from_node"], ""))
+            to_node = str(self.attr(feature, ["id_valle", "to_node"], ""))
+            if from_node not in nodes or to_node not in nodes:
+                continue
+            geometry = feature.geometry()
+            length = self.attr_float(feature, ["length", "Lenght"], None)
+            if length is None and geometry is not None and not geometry.isEmpty():
+                length = float(geometry.length())
+            conduits.append({
+                "link_id": str(self.attr(feature, ["cond_id", "link_id", "id", "ID"], feature.id())),
+                "from_node": from_node, "to_node": to_node, "length": float(length or 0.0),
+            })
+            degree_out[from_node] = degree_out.get(from_node, 0) + 1
+            degree_in[to_node] = degree_in.get(to_node, 0) + 1
+        self.imported_existing_branches = self._build_existing_network_branches(nodes, conduits)
+        self.imported_existing_is_branched = any(v > 1 for v in list(degree_in.values()) + list(degree_out.values()))
+        if hasattr(self, "cmb_existing_branch"):
+            self.cmb_existing_branch.blockSignals(True)
+            self.cmb_existing_branch.clear()
+            for branch_index, branch in enumerate(self.imported_existing_branches):
+                self.cmb_existing_branch.addItem(branch["label"], branch_index)
+            self.cmb_existing_branch.setEnabled(bool(self.imported_existing_branches))
+            self.cmb_existing_branch.blockSignals(False)
+            self._update_existing_branch_profile_mode()
+        return self.imported_existing_branches
+
     def import_existing_network(self):
         """Normalize sparse existing node/conduit layers for profile editing and SWMM."""
         self._clear_existing_branch_highlight()
@@ -9329,14 +9817,15 @@ class SewerSWMMBuilderDialog(QDialog):
                 if upstream is None or downstream is None or geometry is None or geometry.isEmpty():
                     unresolved_conduits.append(conduit_id)
                     continue
-                manual_edit = (
-                    "edit_source" in field_names
-                    and str(feature["edit_source"] or "").strip().lower() == "manual"
-                )
                 edit_source = (
                     str(feature["edit_source"] or "").strip().lower()
                     if "edit_source" in field_names else ""
                 )
+                # Conduits of a branch added with section D keep the inverts,
+                # slope, diameter and material computed by their own profile
+                # (e.g. a branch entering the existing manhole above its bottom).
+                new_branch = edit_source == "new_branch"
+                manual_edit = edit_source == "manual" or new_branch
                 qa_status = (
                     str(feature["qa_status"] or "").strip().upper()
                     if "qa_status" in field_names else ""
@@ -9399,8 +9888,8 @@ class SewerSWMMBuilderDialog(QDialog):
                     "pendenza": slope, "Slope": slope,
                     "diam_m": diameter,
                     "materiale": self.attr(feature, ["materiale"], "") if manual_edit else (upstream["material"] or downstream["material"]),
-                    "diameter_src": "manual" if manual_edit and diameter is not None else ("profile_editor" if diameter is not None else "to_complete_in_profile"),
-                    "edit_source": "manual" if manual_edit else ("profile_editor" if profile_edit else "automatic"),
+                    "diameter_src": ("profile_editor" if new_branch else "manual") if manual_edit and diameter is not None else ("profile_editor" if diameter is not None else "to_complete_in_profile"),
+                    "edit_source": edit_source if manual_edit else ("profile_editor" if profile_edit else "automatic"),
                     "qa_status": "READY_FOR_SWMM" if diameter is not None else "MISSING_DIAMETER",
                 }
                 for field_name, value in values.items():
@@ -9455,7 +9944,7 @@ class SewerSWMMBuilderDialog(QDialog):
             invert = self.attr_float(feature, ["invert_elevation", "q_scorr", "quota_fondo"], None) if feature is not None else None
             source = str(self.attr(feature, ["source_invert"], "") or "").strip().lower() if feature is not None else ""
             reliable = invert is not None and (
-                source in ("attribute", "conduit") or source.startswith("profile_editor")
+                source in ("attribute", "conduit", "new_branch") or source.startswith("profile_editor")
             )
             if reliable:
                 known += 1
@@ -9734,7 +10223,7 @@ class SewerSWMMBuilderDialog(QDialog):
             pass
         return ""
 
-    def create_segments_from_profile_nodes(self):
+    def create_segments_from_profile_nodes(self, notify=True):
         """Create linear conduits from the alignment and computed manholes, including upstream/downstream node IDs, invert elevations and slope fields."""
         try:
             trace_layer = self.get_layer(self.cmb_tracciato)
@@ -9898,7 +10387,8 @@ class SewerSWMMBuilderDialog(QDialog):
             if not branch_prefix:
                 self.set_collector_workflow_locked(True)
                 self.log_msg('Main pipe completed: section A has been locked. Use section B for additional pipes.')
-            QMessageBox.information(self, "Sewer Builder", f"Conduits created successfully:\n{out_path}")
+            if notify:
+                QMessageBox.information(self, "Sewer Builder", f"Conduits created successfully:\n{out_path}")
         except Exception as e:
             self.log_msg(f"ERROR creating conduits: {e}")
             QMessageBox.critical(self, "Error", str(e))

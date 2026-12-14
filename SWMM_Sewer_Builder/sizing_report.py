@@ -193,6 +193,8 @@ WARNINGS_IT = (
 
 # Words of the optimizer's search history (actions and reasons) in Italian.
 TRIAL_IT = (
+    ("Smallest catalogue model that meets the limits", "Modello di catalogo più piccolo entro i limiti"),
+    ("Catalogue ", "Catalogo "), (" L/s at ", " L/s a "), ("(girante ", "(girante "),
     ("Minimum capacity: ", "Portata minima: "), ("Minimum pump capacity", "Portata minima della pompa"),
     ("Enlarge: ", "Ingrandimento: "), ("Reduce: ", "Riduzione: "),
     ("More pumped flow overloads the network downstream of ", "Più portata sollevata sovraccarica la rete a valle di "),
@@ -1533,6 +1535,54 @@ def fill_and_pumped_chart(r, t_h, filling_pct, pumped_pct, inflow_pct=None, fill
                       r.t("Time [h]", "Tempo [h]"), "%", markers=False, hlines=[("100 %", GREY, 100.0)])
 
 
+def catalog_section(r, info):
+    """Pump chosen from the catalogue: model, duty point, models tried and
+    the curve with the duty point."""
+    search = info.get("catalog_search")
+    if not search:
+        return
+    r.h3(r.t("Pump from the catalogue", "Pompa da catalogo"))
+    if not info.get("catalog_model"):
+        note = search.get("note") or ""
+        r.p(r.t("No catalogue model: the curve stays scaled by a factor ({}).",
+                "Nessun modello di catalogo: la curva resta scalata con un fattore ({}).").format(r.esc(note)))
+    else:
+        head = search.get("duty_head_m")
+        r.kv([
+            (r.t("Model", "Modello"), "<b>{}</b>".format(r.esc(info["catalog_model"]))),
+            (r.t("Discharge DN", "DN mandata"), r.n(info.get("catalog_dn_mm"), 0, "mm"))
+            if info.get("catalog_dn_mm") else None,
+            (r.t("Required duty point (sized station)", "Punto di lavoro richiesto (stazione dimensionata)"),
+             "{} · {}".format(r.n(search.get("duty_flow_lps"), 1, "L/s"), r.n(head, 2, "m"))),
+            (r.t("Model flow at that head (per pump)", "Portata del modello a quella prevalenza (per pompa)"),
+             r.n(info.get("flow_per_pump"), 1, "L/s")),
+            (r.t("Power at the duty point", "Potenza al punto di lavoro"), r.n(info.get("catalog_power_kw"), 1, "kW"))
+            if info.get("catalog_power_kw") else None,
+        ])
+        points = info.get("catalog_points") or []
+        if len(points) >= 2 and head is not None:
+            curve = [(q, h) for h, q in sorted(points, key=lambda p: -p[1])]
+            chart = line_chart([(r.esc(info["catalog_model"]), BLUE, curve, False),
+                                (r.t("Duty point", "Punto di lavoro"), RED,
+                                 [(search.get("duty_flow_lps") or 0.0, head)], False)],
+                               r.t("Flow per pump [L/s]", "Portata per pompa [L/s]"),
+                               r.t("Head [m]", "Prevalenza [m]"))
+            r.image(chart, r.t("Head - flow curve of the chosen model and the duty point required by the sized "
+                               "station (head between wet well and delivery node at the peak of the pumped flow).",
+                               "Curva prevalenza - portata del modello scelto e punto di lavoro richiesto dalla "
+                               "stazione dimensionata (prevalenza tra pozzo e nodo di consegna al picco della "
+                               "portata sollevata)."), width_pct=80)
+    tried = search.get("tried") or []
+    if tried:
+        r.table([r.t("Model tried", "Modello provato"), r.t("Q at the duty head [L/s]", "Q alla prevalenza [L/s]"),
+                 r.t("Hydraulics", "Idraulica"), r.t("Start-ups/h", "Avviam./h"), r.t("Result", "Esito")],
+                [[r.esc(t["model"]), r.n(t.get("flow_lps"), 1),
+                  r.t("ok", "ok") if t.get("hydraulics_ok") else r.t("worse", "peggiore"),
+                  str(t.get("starts_per_hour", "-")),
+                  r.t("chosen", "scelto") if t.get("ok") else r.t("refused", "scartato")] for t in tried],
+                numeric=(1, 3))
+
+
 def level_search_table(r, rows, note=None):
     """Table of the start/stop levels tried by the optimizer (phase 4)."""
     if not rows or len(rows) < 2:
@@ -1637,6 +1687,7 @@ def _optimization_pump_charts(r, record, pumps):
                                    "Stazione dimensionata: riempimento del pozzo {} a confronto con la portata "
                                    "sollevata, in % della profondità del pozzo e della portata della "
                                    "stazione.").format(r.esc(well)), width_pct=92)
+        catalog_section(r, info)
         level_search_table(r, info.get("level_search"), info.get("level_note"))
 
 
@@ -2026,6 +2077,7 @@ def _coordinated_pump(r, item, v, check, detail, station):
                                    "loro portata ({}).").format(r.esc(well), r.esc(", ".join(present)),
                                                                 r.n(depth, 2, "m"), r.n(capacity, 1, "L/s")),
                         width_pct=92)
+    catalog_section(r, detail)
     level_search_table(r, detail.get("level_search"), detail.get("level_note"))
     trials = _history_trials(detail.get("history"))
     accepted = [t for t in trials if t["accepted"] and t.get("action")]

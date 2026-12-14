@@ -970,9 +970,10 @@ class Coordinator:
             self.details[key] = dict(info, feasible=result.feasible, trials=result.simulations,
                                      history=history + _trial_history(result.trials, pass_no))
             if info:
-                self.log("Pass {} - pump station {}: {} duty pump(s) of {:.1f}, total x{:.2f}, wet well x{:.2f}, "
+                self.log("Pass {} - pump station {}: {} duty pump(s) of {:.1f}{}, total x{:.2f}, wet well x{:.2f}, "
                          "start-ups {}/h{}.".format(
                              pass_no, member, info.get("duty_pumps", 1), info.get("flow_per_pump") or 0.0,
+                             " ({})".format(info["catalog_model"]) if info.get("catalog_model") else "",
                              info.get("factor") or 1.0, info.get("wet_well_area_factor") or 1.0,
                              info.get("starts_per_hour"),
                              "" if info.get("starts_ok") in (None, True) else " - LIMIT EXCEEDED"))
@@ -1170,7 +1171,8 @@ class Coordinator:
                 d = self.details.get(item["key"]) or {}
                 values[item["key"]] = {"factor": d.get("factor", 1.0), "duty_pumps": d.get("duty_pumps", 1),
                                        "flow_per_pump": d.get("flow_per_pump"),
-                                       "starts_per_hour": d.get("starts_per_hour")}
+                                       "starts_per_hour": d.get("starts_per_hour"),
+                                       "catalog_model": d.get("catalog_model")}
             elif item["kind"] == "conduits":
                 values[item["key"]] = conduit_values(self.input_diameters, self.state["conduits"])
         return values
@@ -1504,6 +1506,13 @@ class Coordinator:
                 else [[info["startup"], info["shutoff"]]],
                 "area_factor": station["a"], "flow_per_pump": station["q_pump"], "wet_well": info["from"],
                 "total_flow": station["q_pump"] * station["n"]}
+            model = station.get("model")
+            if model is not None:
+                # A real model of the pump catalogue: its PUMP3 curve [L/s].
+                stations_out[pump].update(
+                    scale=1.0, catalog_model=model.label,
+                    catalog_curve=re.sub(r"[^\w.-]", "_", "CAT_" + "_".join(p for p in (model.model, model.impeller) if p)),
+                    catalog_points=[list(point) for point in model.points])
         return stations_out
 
     @staticmethod
@@ -1609,8 +1618,10 @@ def _structure_values(kind, values):
             text += ", pumps {:.1f} L/s (x{:.2f})".format(values["pumps"]["flow_lps"], values["pumps"]["factor"])
         return text
     if kind == "pump":
-        return "{} x {:.1f} L/s, {} start-ups/h".format(
-            values.get("duty_pumps", 1), values.get("flow_per_pump") or 0.0, values.get("starts_per_hour"))
+        return "{} x {:.1f} L/s{}, {} start-ups/h".format(
+            values.get("duty_pumps", 1), values.get("flow_per_pump") or 0.0,
+            " ({})".format(values["catalog_model"]) if values.get("catalog_model") else "",
+            values.get("starts_per_hour"))
     if kind == "conduits":
         return "{} of {} enlarged, largest Ø {:.2f} m".format(
             values.get("enlarged", 0), values.get("count", 0), values.get("max_diameter_m") or 0.0)

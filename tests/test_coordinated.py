@@ -357,3 +357,37 @@ def test_storage_that_needs_no_volume_becomes_a_manhole(tmp_path):
     record = co._jsonable(dict({k: v for k, v in result.items() if k != "files"}, name="test", params=params))
     html = sr.build_coordinated(record, str(tmp_path), "it").html(700)
     assert "non serve volume di invaso" in html
+
+
+def test_pump_station_from_the_catalogue(tmp_path):
+    """A PUMP3 station sized in the loop ends as a real catalogue model."""
+    from test_pump_catalog import catalogue
+
+    model = list(network(pump=True))
+    pump = model[7][0]
+    pump.update(curve_type="PUMP3", curve_points=[(0.0, 15.0), (3.0, 12.0), (6.0, 0.0)])
+    doc, chicago, rect = storms(tuple(model), durations=(60, 240, 720))
+    params = {"weirs": {"W1": {"q_att_lps": 120.0, "max_head_m": 0.3, "q_down_max_lps": 250.0}},
+              "max_passes": 5}
+    models = catalogue()
+    settings = optimizer.OptimizerSettings(max_starts_per_hour=10, pump_catalog=tuple(models))
+    coordinator = co.Coordinator(doc, str(tmp_path / "work"), chicago, rect, params, _run, settings=settings)
+    result = coordinator.run()
+    assert result["converged"], result["warnings"]
+    station = result["pump_stations"]["P1"]
+    detail = result["details"]["pump:P1"]
+    assert station["catalog_model"] == detail["catalog_model"] and station["catalog_model"]
+    chosen = next(m for m in models if m.label == station["catalog_model"])
+    assert station["catalog_points"] == [list(p) for p in chosen.points]
+    assert station["total_flow"] >= result["details"]["weir:W1"]["design"]["q_down_design_lps"] - 1e-6
+    final = co.compose(doc, coordinator.state, None, settings)
+    curves = {t[0]: t for _i, t, _c in final.rows("CURVES") if len(t) == 4}
+    assert all(t[3] == "CAT_P1" for _i, t, _c in final.rows("PUMPS") if t[0].startswith("P1"))
+    assert curves["CAT_P1"][1] == "PUMP3"
+    headers, rows = co.summary_rows(result)
+    assert any(chosen.label in " ".join(map(str, row)) for row in rows)
+    from SWMM_Sewer_Builder import sizing_report as sr
+
+    record = co._jsonable(dict({k: v for k, v in result.items() if k != "files"}, name="test", params=params))
+    report = sr.build_coordinated(record, str(tmp_path), "it")
+    assert "Pompa da catalogo" in report.html(700) and chosen.label in report.html(700)

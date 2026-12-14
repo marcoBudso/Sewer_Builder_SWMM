@@ -11,6 +11,7 @@ from .storage_verification import DEFAULT_DURATIONS as DEFAULT_STORAGE_DURATIONS
 from .flow_direction import add_flow_arrow, flow_direction, peak_forward_flows, peak_link_flows
 from .rpt_checks import continuity_warning
 from . import velocity_checks
+from . import pump_catalog
 from .inp_checks import validate_model_ids
 from .network_rules import MIN_CONDUIT_LENGTH_M, manhole_chainages, short_conduits
 
@@ -1268,6 +1269,156 @@ def velocity_row(min_box, max_box):
     row.addWidget(QLabel("max"))
     row.addWidget(max_box)
     return row
+
+
+_PUMP_CATALOG_KEYS = ("SWMMSewerBuilder/pump_catalog_on", "SWMMSewerBuilder/pump_catalog_path")
+
+
+def pump_catalog_choice():
+    """(use the catalogue in the sizing, path of the catalogue CSV), shared by
+    the pump editor, the optimizer and the coordinated sizing."""
+    from qgis.PyQt.QtCore import QSettings
+
+    store = QSettings()
+    on = str(store.value(_PUMP_CATALOG_KEYS[0], "false")).strip().lower() in ("true", "1", "yes")
+    return on, str(store.value(_PUMP_CATALOG_KEYS[1], "") or "")
+
+
+def save_pump_catalog_choice(on, path):
+    from qgis.PyQt.QtCore import QSettings
+
+    store = QSettings()
+    store.setValue(_PUMP_CATALOG_KEYS[0], bool(on))
+    store.setValue(_PUMP_CATALOG_KEYS[1], str(path or ""))
+
+
+def sizing_pump_catalog(on, path):
+    """Models of the catalogue for a sizing (empty tuple when not used).
+    Raises ValueError with a readable message."""
+    if not on:
+        return ()
+    if not str(path or "").strip():
+        raise ValueError("Choose the pump catalogue file (CSV), or untick 'Choose PUMP3 pumps from the catalogue'.")
+    models, _warnings = pump_catalog.read_catalog(path)
+    return tuple(models)
+
+
+class PumpCatalogRow(QWidget):
+    """Tick box + catalogue file, for the sizing windows."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        on, path = pump_catalog_choice()
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.chk = QCheckBox("Choose PUMP3 pumps from the catalogue")
+        self.chk.setChecked(on)
+        self.chk.setToolTip(
+            "After the sizing, each pump with a PUMP3 (head - flow) curve gets the smallest catalogue model "
+            "that delivers, at the head it works against, the flow the sized station needs; the model is "
+            "checked with one more SWMM run (the next model is tried if the limits are not met). Pumps with "
+            "other curve types, or without a model large enough, keep the curve scaled by a factor.")
+        row.addWidget(self.chk)
+        self.txt = QLineEdit(path)
+        self.txt.setPlaceholderText("catalogue CSV (costruttore; modello; girante; prevalenza_m; portata_l_s ...)")
+        row.addWidget(self.txt, 1)
+        browse = QPushButton("Browse")
+        browse.clicked.connect(self._browse)
+        row.addWidget(browse)
+        self.chk.toggled.connect(self.txt.setEnabled)
+        self.chk.toggled.connect(browse.setEnabled)
+        self.txt.setEnabled(on)
+        browse.setEnabled(on)
+
+    def _browse(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Pump catalogue", os.path.dirname(self.txt.text()),
+                                              "CSV (*.csv *.txt);;All files (*)")
+        if path:
+            self.txt.setText(path)
+
+    def models(self):
+        on, path = self.chk.isChecked(), self.txt.text().strip()
+        save_pump_catalog_choice(on, path)
+        try:
+            return sizing_pump_catalog(on, path)
+        except pump_catalog.CatalogError as error:
+            raise ValueError("Pump catalogue: {}".format(error))
+
+
+class PumpCatalogDialog(QDialog):
+    """Choose one model of the pump catalogue for the pump editor."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Pump from catalogue")
+        self.resize(640, 220)
+        self.models = []
+        layout = QVBoxLayout(self)
+        note = QLabel(
+            "Catalogue CSV with one row per point of each curve: costruttore; modello; girante; dn_mandata_mm; "
+            "prevalenza_m; portata_l_s (or portata_m3_h); potenza_kw; rendimento_pct. The chosen model is "
+            "written as a PUMP3 curve (head - flow).")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        row = QHBoxLayout()
+        _on, path = pump_catalog_choice()
+        self.txt_path = QLineEdit(path)
+        row.addWidget(self.txt_path, 1)
+        browse = QPushButton("Browse")
+        browse.clicked.connect(self._browse)
+        row.addWidget(browse)
+        load = QPushButton("Load")
+        load.clicked.connect(self.load)
+        row.addWidget(load)
+        layout.addLayout(row)
+        self.cmb_model = QComboBox()
+        self.cmb_model.currentIndexChanged.connect(self._describe)
+        layout.addWidget(self.cmb_model)
+        self.lbl_info = QLabel("")
+        self.lbl_info.setWordWrap(True)
+        layout.addWidget(self.lbl_info)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        if path and os.path.isfile(path):
+            self.load()
+
+    def _browse(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Pump catalogue", os.path.dirname(self.txt_path.text()),
+                                              "CSV (*.csv *.txt);;All files (*)")
+        if path:
+            self.txt_path.setText(path)
+            self.load()
+
+    def load(self):
+        path = self.txt_path.text().strip()
+        try:
+            self.models, warnings = pump_catalog.read_catalog(path)
+        except pump_catalog.CatalogError as error:
+            self.models = []
+            self.cmb_model.clear()
+            self.lbl_info.setText(str(error))
+            return
+        on, _old = pump_catalog_choice()
+        save_pump_catalog_choice(on, path)
+        self.cmb_model.clear()
+        for model in self.models:
+            self.cmb_model.addItem(model.label)
+        if warnings:
+            self.lbl_info.setText("{} model(s). Notes: {}".format(len(self.models), " ".join(warnings[:6])))
+
+    def _describe(self, index):
+        if not (0 <= index < len(self.models)):
+            return
+        model = self.models[index]
+        self.lbl_info.setText("{}: {} points, shut-off head {:.2f} m, largest flow {:.1f} L/s{}.".format(
+            model.label, len(model.points), model.max_head, model.max_flow,
+            ", DN {:g}".format(model.dn_mm) if model.dn_mm else ""))
+
+    def selected(self):
+        index = self.cmb_model.currentIndex()
+        return self.models[index] if 0 <= index < len(self.models) else None
 
 
 def _to_float(v, default=None):
@@ -2969,7 +3120,10 @@ class SWMMOptimizationDialog(QDialog):
             "Highest start level above the wet-well invert. 0 = the invert of the lowest sewer entering "
             "the wet well (or its depth minus 0.30 m).")
         form.addRow("Wet well highest start level:", self.spn_well_max)
-        for widget in (self.spn_max_starts, self.spn_duty_pumps, self.chk_standby, self.spn_well_min, self.spn_well_max):
+        self.pump_catalog_row = PumpCatalogRow(self)
+        form.addRow("Pump catalogue:", self.pump_catalog_row)
+        for widget in (self.spn_max_starts, self.spn_duty_pumps, self.chk_standby, self.spn_well_min, self.spn_well_max,
+                       self.pump_catalog_row):
             self.chk_pumps.toggled.connect(widget.setEnabled)
         self.chk_load_final_results = QCheckBox("Rerun the optimized model and load final results into QGIS")
         self.chk_load_final_results.setChecked(True)
@@ -3055,6 +3209,7 @@ class SWMMOptimizationDialog(QDialog):
             values["standby_pump"] = self.chk_standby.isChecked()
             values["wet_well_min_level_m"] = float(self.spn_well_min.value())
             values["wet_well_max_level_m"] = float(self.spn_well_max.value())
+            values["pump_catalog"] = self.pump_catalog_row.models()
         from .optimizer import OptimizerSettings
         return OptimizerSettings(**values)
 
@@ -4449,6 +4604,11 @@ class SewerSWMMBuilderDialog(QDialog):
         self.cmb_pump_status = QComboBox()
         self.cmb_pump_status.addItems(["ON", "OFF"])
         row_pump_params.addWidget(self.cmb_pump_status)
+        self.btn_pump_from_catalog = QPushButton("From catalogue…")
+        self.btn_pump_from_catalog.setToolTip(
+            "Fill the curve with a model of the pump catalogue (CSV with the manufacturers' head - flow points).")
+        self.btn_pump_from_catalog.clicked.connect(self.pump_curve_from_catalog)
+        row_pump_params.addWidget(self.btn_pump_from_catalog)
         l_pumps.addLayout(row_pump_params)
 
         row_pump_depths = QHBoxLayout()
@@ -7187,6 +7347,25 @@ class SewerSWMMBuilderDialog(QDialog):
                 else:
                     item.setText("")
                     item.setFlags(Qt.ItemIsSelectable)
+
+    def pump_curve_from_catalog(self):
+        dialog = PumpCatalogDialog(self)
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        model = dialog.selected()
+        if model is None:
+            return
+        self.fill_pump_curve_from_model(model)
+
+    def fill_pump_curve_from_model(self, model):
+        """Write ``model`` (pump_catalog.PumpModel) as the PUMP3 curve of the editor."""
+        self.cmb_pump_curve_type.setCurrentText("PUMP3")
+        self.txt_pump_curve_name.setText(re.sub(r"[^\w.-]", "_", "CAT_" + "_".join(
+            p for p in (model.model, model.impeller) if p)))
+        self.tbl_pump_curve.setRowCount(0)
+        for head, flow in model.points:
+            self.add_pump_curve_row(head, flow)
+        self.log_msg("Pump curve from the catalogue: {} ({} points, PUMP3).".format(model.label, len(model.points)))
 
     def add_pump_curve_row(self, x=None, y=None):
         table = getattr(self, "tbl_pump_curve", None)
@@ -11021,6 +11200,13 @@ class SewerSWMMBuilderDialog(QDialog):
                     line = "Pump station {}: total {:.1f} -> {:.1f} L/s (x{:.2f}), {} duty pump(s) of {:.1f} L/s{}".format(
                         pump_id, info["max_flow"], info["new_max_flow"], info["factor"], info["duty_pumps"],
                         info["flow_per_pump"], " + {} standby".format(info["standby_pumps"]) if info["standby_pumps"] else "")
+                    if info.get("catalog_model"):
+                        search = info.get("catalog_search") or {}
+                        line += ". Catalogue model: {} ({:.1f} L/s each at {:.2f} m{})".format(
+                            info["catalog_model"], info["flow_per_pump"], search.get("duty_head_m") or 0.0,
+                            ", {:.1f} kW".format(info["catalog_power_kw"]) if info.get("catalog_power_kw") else "")
+                if (info.get("catalog_search") or {}).get("note"):
+                    line += ". Catalogue: " + info["catalog_search"]["note"]
                     levels = "; ".join("{} start {:.2f} m / stop {:.2f} m".format(p, *lv)
                                        for p, lv in zip(info["pump_ids"], info["levels"]) if lv[0] is not None)
                     if levels:
@@ -12335,6 +12521,8 @@ class SewerSWMMBuilderDialog(QDialog):
         self.spn_co_pumps.setRange(1, 6)
         self.spn_co_pumps.setValue(int(memory.get("max_duty_pumps", 3)))
         form.addRow("Duty pumps per station (max):", self.spn_co_pumps)
+        self.co_pump_catalog_row = PumpCatalogRow()
+        form.addRow("Pump stations · catalogue:", self.co_pump_catalog_row)
         self.spn_co_fill = QDoubleSpinBox()
         self.spn_co_fill.setRange(1.0, 200.0)
         self.spn_co_fill.setSuffix(" %")
@@ -12420,7 +12608,11 @@ class SewerSWMMBuilderDialog(QDialog):
             "diameters": self.txt_co_diameters.text(),
             "diameters_m": parse_diameter_catalogue(self.txt_co_diameters.text()),
             "write_diameters": self.chk_co_write_diameters.isChecked(),
+            "pump_catalog_on": self.co_pump_catalog_row.chk.isChecked(),
+            "pump_catalog_path": self.co_pump_catalog_row.txt.text().strip(),
         }
+        # Checked here, so a wrong file is reported before the runs start.
+        self.co_pump_catalog_row.models()
         self.coordinated_memory = {k: v for k, v in params.items() if k != "duration_list"}
         save_velocity_limits(params["min_velocity_ms"], params["max_velocity_ms"])
         return params
@@ -12550,7 +12742,8 @@ class SewerSWMMBuilderDialog(QDialog):
             max_fill_pct=params.get("max_fill_pct", 80.0), max_flood_m3=params.get("max_flood_m3", 0.0),
             min_velocity_ms=params.get("min_velocity_ms", velocity_checks.MIN_VELOCITY_MS),
             max_velocity_ms=params.get("max_velocity_ms", velocity_checks.MAX_VELOCITY_MS),
-            diameters_m=tuple(params.get("diameters_m") or OptimizerSettings().diameters_m))
+            diameters_m=tuple(params.get("diameters_m") or OptimizerSettings().diameters_m),
+            pump_catalog=sizing_pump_catalog(params.get("pump_catalog_on"), params.get("pump_catalog_path")))
         progress = QProgressDialog("Preparing coordinated sizing...", "Cancel", 0, 0, self)
         progress.setWindowTitle("Coordinated sizing")
         progress.setWindowModality(Qt.WindowModal)
@@ -12673,7 +12866,13 @@ class SewerSWMMBuilderDialog(QDialog):
                 self.pump_definitions = [p for p in self.pump_definitions
                                          if not re.fullmatch(re.escape(pump) + r"_\d+", str(p.get("pump_id")))]
             scale = float(station["scale"])
-            if abs(scale - 1.0) > 1e-9:
+            if station.get("catalog_points"):
+                # A real model chosen from the pump catalogue.
+                main["curve"] = station.get("catalog_curve") or "CAT_{}".format(pump)
+                main["curve_type"] = "PUMP3"
+                main["curve_points"] = [(round(float(h), 4), round(float(q), 4)) for h, q in station["catalog_points"]]
+                main["catalog_model"] = station.get("catalog_model")
+            elif abs(scale - 1.0) > 1e-9:
                 shared = any(p is not main and str(p.get("curve")) == str(main.get("curve"))
                              for p in self.pump_definitions)
                 if shared:
@@ -12696,8 +12895,9 @@ class SewerSWMMBuilderDialog(QDialog):
                         storage["curve"] = [(float(d), round(float(a) * station["area_factor"], 3))
                                             for d, a in storage["curve"]]
             changed.append("pump {} of storage {}: {:.1f} L/s".format(pump, station["wet_well"], station["flow_per_pump"])
-                           if station.get("plain") else "pump station {}: {} x {:.1f} L/s".format(
-                               pump, len(station["ids"]), station["flow_per_pump"]))
+                           if station.get("plain") else "pump station {}: {} x {:.1f} L/s{}".format(
+                               pump, len(station["ids"]), station["flow_per_pump"],
+                               " ({})".format(station["catalog_model"]) if station.get("catalog_model") else ""))
         if not changed:
             return changed
         self._refresh_storage_definitions_table()

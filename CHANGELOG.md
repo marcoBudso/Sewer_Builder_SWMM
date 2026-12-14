@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Pump catalogue (pump_catalog.py): manufacturers' head - flow curves
+  (e.g. Xylem / Flygt) in a CSV, one row per point: costruttore; modello;
+  girante; dn_mandata_mm; prevalenza_m; portata_l_s (or portata_m3_h);
+  potenza_kw; rendimento_pct (";" or "," separator, decimal comma
+  accepted; example in docs/catalogo_pompe_esempio.csv). Pump editor:
+  "From catalogue…" writes a model as a PUMP3 curve. Optimizer and
+  coordinated sizing: option "Choose PUMP3 pumps from the catalogue" -
+  after the search, each PUMP3 station takes the smallest model that
+  delivers, at the head it works against (delivery node head minus wet
+  well head at the peak of the pumped flow), the flow the sized station
+  needed; the model is checked with one more SWMM run (hydraulics and
+  start-ups), else the next model is tried (up to 4). Other curve types,
+  or no model large enough, keep the curve scaled by a factor. Model, DN,
+  duty point, power and the models tried are in the summary and in the
+  PDF report (with the curve and the duty point); the coordinated sizing
+  writes the model's curve into the pump definition.
 - Existing network (tab 2, "Verify existing shapefiles"): new section
   D) "Add new branches to the existing network". A new pipe is drawn with
   the Sewer Builder tools and snaps to a verified conduit (split at a new

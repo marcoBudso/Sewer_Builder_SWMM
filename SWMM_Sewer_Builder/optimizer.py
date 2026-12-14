@@ -42,6 +42,7 @@ import re
 import shutil
 from dataclasses import dataclass, field
 
+from . import pump_catalog
 from . import pump_station as stations
 from . import velocity_checks
 
@@ -105,6 +106,11 @@ class OptimizerSettings:
     # Coordinated sizing: the conduits below a pump are sized after it, so
     # a circular conduit too small for more pumped flow does not cap the pump.
     downstream_conduits_sized: bool = False
+    # Pump catalogue (pump_catalog.PumpModel list): after the search, every
+    # PUMP3 pump gets the smallest real model that delivers, at the head it
+    # works against, the flow the scaled curve delivered (empty = the curve
+    # stays scaled by a factor).
+    pump_catalog: tuple = ()
 
 
 @dataclass
@@ -610,6 +616,9 @@ class _Network:
         self.skipped_pumps = []
         self.pump_filter = {str(p) for p in (settings.pump_ids or ())}
         self.min_flow = settings.pump_min_flow
+        self.catalog = list(getattr(settings, "pump_catalog", None) or ())
+        # INP flow units per L/s.
+        self.lps_to_units = 0.001 / self.flow_to_cms
         self.min_factor = {}
         if with_pumps:
             self._read_pumps()
@@ -640,10 +649,11 @@ class _Network:
             if curve == "*" or not flows or max(flows) <= 0:
                 self.skipped_pumps.append(pump_id)
                 continue
+            kind = rows[0][1][1].upper() if len(rows[0][1]) >= 4 else ""
             self.pumps[pump_id] = {
                 "row": index, "tokens": tokens, "comment": comment, "curve": curve,
                 "curve_rows": rows, "shared": users.get(curve, 0) > 1,
-                "max_flow": max(flows), "from": tokens[1], "to": tokens[2],
+                "max_flow": max(flows), "from": tokens[1], "to": tokens[2], "kind": kind,
                 "startup": stations._float(tokens[5]) if len(tokens) > 5 else None,
                 "shutoff": stations._float(tokens[6]) if len(tokens) > 6 else None,
                 "well": stations.WetWell(self.base, tokens[1], self.flow_units),
@@ -722,11 +732,18 @@ class _Network:
         """How the pump station is built in ``design``; None = as in the base model."""
         info = self.pumps[pump]
         factor = design.get(pump, 1.0)
-        explicit = any(pump + suffix in design for suffix in ("#n", "#k", "#a"))
+        explicit = any(pump + suffix in design for suffix in ("#n", "#k", "#a", "#m"))
         if not explicit and abs(factor - 1.0) <= 1e-9:
             return None
-        plain = {"n": 1, "k": 1.0, "a": design.get(pump + "#a", 1.0), "scale": factor, "levels": None, "fits": True,
-                 "q_pump": info["max_flow"] * factor, "area_m2": None, "differential": None}
+        model = self.catalog_model(design, pump)
+        q_model = None
+        if model is not None:
+            # Flow of one catalogue pump at the duty head, in the INP units.
+            q_model = model.flow_at(float(design.get(pump + "#h", 0.0))) * self.lps_to_units
+        plain = {"n": int(design.get(pump + "#n") or 1) if model is not None else 1, "k": 1.0,
+                 "a": design.get(pump + "#a", 1.0), "scale": factor, "levels": None, "fits": True,
+                 "q_pump": q_model if model is not None else info["max_flow"] * factor, "area_m2": None,
+                 "differential": None, "model": model}
         lowest, highest = self.level_range(pump)
         if self.starts_limit <= 0 or highest is None or highest <= lowest + 0.1:
             return plain
@@ -738,10 +755,20 @@ class _Network:
         floor = self.differential_floor(pump)
         n = int(design.get(pump + "#n") or stations.first_guess_pumps(
             q_total, self.max_pumps, self.starts_limit, area, lowest, highest, floor))
+        q_pump = q_model if model is not None else info["max_flow"] * factor / n
         levels, fits, differential = stations.plan_levels(
-            q_total / n, n, self.starts_limit, area, lowest, highest, k, floor)
+            q_pump * self.flow_to_cms, n, self.starts_limit, area, lowest, highest, k, floor)
         return {"n": n, "k": k, "a": area_factor, "scale": factor / n, "levels": levels, "fits": fits,
-                "q_pump": info["max_flow"] * factor / n, "area_m2": area, "differential": differential}
+                "q_pump": q_pump, "area_m2": area, "differential": differential, "model": model}
+
+    def catalog_model(self, design, pump):
+        """The catalogue model chosen for ``pump`` in ``design`` (None = the
+        curve scaled by a factor)."""
+        index = design.get(pump + "#m")
+        if index is None or not self.catalog:
+            return None
+        index = int(round(index))
+        return self.catalog[index] if 0 <= index < len(self.catalog) else None
 
     def station_pumps(self, design, pump):
         station = self.station(design, pump)
@@ -770,7 +797,12 @@ class _Network:
                 continue
             pump_tokens = list(info["tokens"])
             scale = station["scale"]
-            if abs(scale - 1.0) > 1e-9:
+            if station.get("model") is not None:
+                # A real model of the catalogue: its own PUMP3 curve.
+                curve = "CAT_{}".format(pump)
+                pump_tokens[3] = curve
+                new_curves.extend(pump_catalog.curve_rows(curve, station["model"], self.lps_to_units))
+            elif abs(scale - 1.0) > 1e-9:
                 curve = info["curve"]
                 if info["shared"]:
                     # The curve is used by other pumps too: give this station its own copy.
@@ -869,11 +901,14 @@ class _Network:
 
     def describe_station(self, design, pump):
         station = self.station(design, pump)
-        if station is None or not station["levels"]:
+        if station is None:
             return "station {}: as entered".format(pump)
+        model = " ({})".format(station["model"].label) if station.get("model") is not None else ""
+        if not station["levels"]:
+            return "station {}: {} x {:.1f}{}".format(pump, station["n"], station["q_pump"], model)
         levels = ", ".join("{:.2f}/{:.2f}".format(*pair) for pair in station["levels"])
-        return "station {}: {} x {:.1f}, start/stop {} m, wet well x{:.2f}".format(
-            pump, station["n"], station["q_pump"], levels, station["a"])
+        return "station {}: {} x {:.1f}{}, start/stop {} m, wet well x{:.2f}".format(
+            pump, station["n"], station["q_pump"], model, levels, station["a"])
 
     def backs_up(self, metrics, pump):
         """True when the wet well of ``pump`` floods or its level rises above
@@ -977,6 +1012,62 @@ def _previous_size(sizes, diameter, floor):
     if smaller:
         return smaller[-1]
     return floor if floor < diameter - 1e-9 else None
+
+
+def pump_duty_point(out_path, pump_ids, from_node, to_node):
+    """(flow [L/s], head [m]) of the busiest pump of a station at its peak:
+    the flow it delivered and the head it worked against (head of the
+    delivery node minus head of the wet well, as SWMM reads a PUMP3 curve).
+    None when the output cannot be read."""
+    if not out_path or not os.path.isfile(out_path):
+        return None
+    try:
+        from swmm.toolkit import output, shared_enum
+    except ImportError:
+        return None
+    from .flow_direction import FLOW_TO_LPS
+
+    handle = output.init()
+    try:
+        output.open(handle, str(out_path))
+        count = output.get_times(handle, shared_enum.Time.NUM_PERIODS)
+        units = output.get_units(handle)
+        length = 0.3048 if units[0] == 0 else 1.0
+        factor = FLOW_TO_LPS[units[1]]
+        sizes = output.get_proj_size(handle)
+        nodes = {output.get_elem_name(handle, shared_enum.ElementType.NODE, i).casefold(): i
+                 for i in range(sizes[shared_enum.ElementType.NODE.value])}
+        links = {output.get_elem_name(handle, shared_enum.ElementType.LINK, i).casefold(): i
+                 for i in range(sizes[shared_enum.ElementType.LINK.value])}
+        if from_node.casefold() not in nodes or to_node.casefold() not in nodes:
+            return None
+        head = shared_enum.NodeAttribute.HYDRAULIC_HEAD
+        upper = output.get_node_series(handle, nodes[to_node.casefold()], head, 0, count - 1)
+        lower = output.get_node_series(handle, nodes[from_node.casefold()], head, 0, count - 1)
+        best = None
+        for pump in pump_ids:
+            index = links.get(str(pump).casefold())
+            if index is None:
+                continue
+            flows = output.get_link_series(handle, index, shared_enum.LinkAttribute.FLOW_RATE, 0, count - 1)
+            if not len(flows):
+                continue
+            step = max(range(len(flows)), key=lambda i: flows[i])
+            q = flows[step] * factor
+            if best is None or q > best[0]:
+                best = (q, max(0.0, (upper[step] - lower[step]) * length))
+        return best
+    except Exception:
+        return None
+    finally:
+        try:
+            output.close(handle)
+        except Exception:
+            pass
+
+
+# Catalogue models simulated per station, the smallest first.
+CATALOG_TRIALS = 4
 
 
 def critical_conduits(network, metrics):
@@ -1325,6 +1416,73 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
             level_search[pump] = rows
     best = current
 
+    # Phase 5: real pumps from the catalogue. The flow a PUMP3 station
+    # delivered with its scaled curve, at the head it worked against, is the
+    # duty point; the smallest model that reaches it replaces the curve and
+    # is simulated (the real flow differs: hydraulics and start-ups must
+    # still hold), else the next model is tried.
+    catalog_log = {}
+    if network.catalog:
+        initial_out_ok = initial_out if os.path.isfile(initial_out) else ""
+        for pump, info in network.pumps.items():
+            entry = catalog_log.setdefault(pump, {"tried": []})
+            if info.get("kind") != "PUMP3":
+                entry["note"] = "curve {} is {}, not PUMP3: kept scaled".format(info["curve"], info.get("kind") or "?")
+                continue
+            station = network.station(current["design"], pump)
+            ids = network.station_pumps(current["design"], pump)
+            duty = pump_duty_point(current["out"] or initial_out_ok, ids, info["from"], info["to"])
+            if duty is None or duty[0] <= 0:
+                entry["note"] = "duty point not readable from the SWMM output: kept scaled"
+                continue
+            q_req, head = duty
+            entry["duty_flow_lps"], entry["duty_head_m"] = q_req, head
+            order = pump_catalog.candidates(network.catalog, q_req, head)
+            if not order:
+                entry["note"] = "no catalogue model delivers {:.1f} L/s at {:.2f} m: kept scaled".format(q_req, head)
+                continue
+
+            def station_starts(state):
+                return max((state["starts"].get(i, 0) for i in network.station_pumps(state["design"], pump)),
+                           default=0)
+
+            before = station_starts(current)
+            fixed = {pump + "#n": station["n"] if station else 1, pump + "#h": round(head, 3)}
+            if station:
+                fixed[pump + "#k"], fixed[pump + "#a"] = station["k"], station["a"]
+            chosen = None
+            for index in order[:CATALOG_TRIALS]:
+                if len(trials) >= settings.max_simulations:
+                    break
+                model = network.catalog[index]
+                design = dict(current["design"], **fixed)
+                design[pump + "#m"] = index
+                state = evaluate(design, "Catalogue {}: {} ({:.1f} L/s at {:.2f} m)".format(
+                    pump, model.label, model.flow_at(head), head))
+                if state is None:
+                    break
+                if state["trial"] is None:
+                    continue
+                if current["metrics"]["feasible"]:
+                    ok = state["metrics"]["feasible"]
+                else:
+                    ok = state["metrics"]["score"] <= current["metrics"]["score"] + 1e-9
+                starts = station_starts(state)
+                starts_ok = not limit or starts <= max(limit, before)
+                entry["tried"].append({"model": model.label, "flow_lps": model.flow_at(head),
+                                       "hydraulics_ok": ok, "starts_per_hour": starts, "ok": ok and starts_ok})
+                if ok and starts_ok:
+                    state["trial"].accepted = True
+                    state["trial"].reason = state["trial"].reason or "Smallest catalogue model that meets the limits"
+                    current = chosen = state
+                    break
+                state["trial"].reason = state["trial"].reason or (
+                    "Would worsen the hydraulic result" if not ok
+                    else "Start-ups {} > {:g}/h".format(starts, max(limit, before)))
+            if chosen is None:
+                entry["note"] = "no catalogue model passed the check: kept scaled"
+    best = current
+
     best_inp = os.path.join(output_dir, "modello_swmm_ottimizzato.inp")
     final_rpt = os.path.join(output_dir, "modello_swmm_ottimizzato.rpt")
     final_out = os.path.join(output_dir, "modello_swmm_ottimizzato.out")
@@ -1351,7 +1509,15 @@ def optimize(base_inp, initial_rpt, output_dir, settings, run_solver, progress=N
         area = station["area_m2"] if station and station["area_m2"] else None
         pumps[pump] = {
             "factor": best["design"][pump], "max_flow": info["max_flow"],
-            "new_max_flow": info["max_flow"] * best["design"][pump],
+            "catalog_model": station["model"].label if station and station.get("model") is not None else None,
+            "catalog_dn_mm": station["model"].dn_mm if station and station.get("model") is not None else None,
+            "catalog_power_kw": (station["model"].power_at(station["q_pump"] / network.lps_to_units)
+                                 if station and station.get("model") is not None else None),
+            "catalog_points": ([list(p) for p in station["model"].points]
+                               if station and station.get("model") is not None else None),
+            "catalog_search": catalog_log.get(pump),
+            "new_max_flow": (station["q_pump"] * station["n"] if station and station.get("model") is not None
+                             else info["max_flow"] * best["design"][pump]),
             "duty_pumps": station["n"] if station else 1,
             "standby_pumps": 1 if settings.standby_pump else 0,
             "pump_ids": ids,

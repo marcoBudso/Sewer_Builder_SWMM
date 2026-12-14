@@ -7,6 +7,8 @@ from qgis.PyQt.QtWidgets import (
     QAbstractItemView, QHeaderView, QLabel, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from .weir_sizing import regime_text
+
 SERIES = (
     ("inflow_lps", "Inflow to the node", QColor(120, 120, 120)),
     ("down_lps", "Downstream", QColor(31, 119, 180)),
@@ -122,6 +124,9 @@ def summary_html(record):
             "" if design.get("de_marchi_length_m") is None else ", De Marchi")),
         ("SWMM coefficient Cw", f"{final['coeff']:.3f}"),
     ]
+    regime = regime_text(design)
+    if regime:
+        rows.insert(2, ("Flow regime along the weir", regime))
     result = record.get("result")
     if result:
         activation = result.get("activation_lps")

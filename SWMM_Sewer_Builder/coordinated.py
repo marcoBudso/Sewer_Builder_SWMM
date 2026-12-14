@@ -521,6 +521,18 @@ class Coordinator:
                 "length": length}
         incoming = [self.state["conduits"].get(t[0], _float(t[2], 0.0)) for _i, t, _c in self.base.rows("XSECTIONS")
                     if t[0] in self.links and self.links[t[0]][1] == start and self.links[t[0]][2] == "CONDUITS"]
+        inlets = [t for _i, t, _c in self.base.rows("CONDUITS")
+                  if t[0] in self.links and self.links[t[0]][1] == start and self.links[t[0]][2] == "CONDUITS"]
+        incoming_pipe = None
+        if inlets:
+            sections = {t[0]: t for _i, t, _c in self.base.rows("XSECTIONS")}
+            inlet = max(inlets, key=lambda t: self.state["conduits"].get(t[0], _float(sections[t[0]][2], 0.0)))
+            up, xi = self.nodes[inlet[1]], sections[inlet[0]]
+            fall = up["invert"] + _float(inlet[5], 0.0) - self.nodes[start]["invert"] - _float(inlet[6], 0.0)
+            incoming_pipe = {"shape": xi[1].upper(), "geom1": self.state["conduits"].get(inlet[0], _float(xi[2], 0.3)),
+                             "geom2": _float(xi[3], 0.0) if len(xi) > 3 else 0.0,
+                             "slope": max(fall / max(_float(inlet[3], 1.0), 1e-6), ws.MIN_SLOPE),
+                             "n": _float(inlet[4], 0.013), "id": inlet[0]}
         storage = None
         curves = storage_curves(self.base)
         if conduit[2] in curves:
@@ -528,7 +540,7 @@ class Coordinator:
                        "max_depth": max(d for d, _a in curves[conduit[2]][1])}
         return {"node": start, "down": down, "pipe": pipe, "invert": self.nodes[start]["invert"],
                 "node_depth": self.nodes[start]["depth"], "incoming": max(incoming, default=pipe["geom1"]),
-                "storage": storage}
+                "storage": storage, "incoming_pipe": incoming_pipe}
 
     def size_weir(self, item, pass_no):
         weir_id = item["id"]
@@ -543,7 +555,8 @@ class Coordinator:
 
         def run(label, crest, length, target):
             trial = copy.deepcopy(self.state)
-            trial["weirs"][weir_id] = self._weir_values(ctx, crest, length, target, weir)
+            trial["weirs"][weir_id] = self._weir_values(ctx, crest, length, target and dict(target, coeff=coeff),
+                                                        weir)
             _inp, _rpt, out = self.simulate(compose(self.base, trial, self.chicago, self.settings),
                                             os.path.join(folder, label))
             return ws.simulated(out, ctx["node"], weir_id, ctx["down"], crest)
@@ -554,14 +567,17 @@ class Coordinator:
             q_design = run("inflow", ws.normal_depth(ctx["pipe"], q_att / 1000.0), 50.0, None)["max_inflow_lps"]
         target = ws.design(ctx["pipe"], q_att, q_design, float(p["max_head_m"]), p["kind"], p.get("cd"),
                            float(p.get("width_m") or 0.0) or ctx["incoming"], p.get("q_down_max_lps") or None,
-                           ctx["node_depth"])
+                           ctx["node_depth"], ctx["incoming_pipe"])
         record = self.details.setdefault(item["key"], {"rounds": []})
+        coeff = target["coeff"]
         if pass_no == 1 or not record.get("sized") or not record.get("converged"):
             crest, length = target["crest_m"], target["length_m"]
         else:
             # Later passes start from the size found before: only the effect
             # of the structures around it is left to correct.
             crest, length = weir["offset"], weir["width"]
+            if ws.length_held(target) and weir.get("type") == target["swmm_type"]:
+                length, coeff = target["length_m"], weir["coeff"]
         history, final, rounds = [], None, []
         backwater = False
         for round_no in range(1, ws.MAX_ROUNDS + 1):
@@ -585,17 +601,20 @@ class Coordinator:
             # too small to take the flow passed on): keep the design crest and
             # let the structures downstream be sized first.
             if ws.backwater_held(new_crest, target):
-                crest, length = target["crest_m"], new_length
+                crest = target["crest_m"]
+                length, coeff = ws.hold_length(target, length, new_length, coeff)
                 backwater = True
                 self.log("Pass {} - weir {}: the activation is held down by backwater from downstream; "
                          "the design crest is kept until the structures downstream are sized.".format(
                              pass_no, weir_id))
                 break
             new_crest = max(new_crest, 0.5 * target["crest_m"])
-            if abs(new_crest - crest) < 1e-4 and abs(new_length - length) < 1e-3:
+            new_length, new_coeff = ws.hold_length(target, length, new_length, coeff)
+            if abs(new_crest - crest) < 1e-4 and abs(new_length - length) < 1e-3 and \
+                    abs(new_coeff - coeff) < 1e-4 * coeff:
                 break
-            crest, length = new_crest, new_length
-        self.state["weirs"][weir_id] = self._weir_values(ctx, crest, length, target, weir)
+            crest, length, coeff = new_crest, new_length, new_coeff
+        self.state["weirs"][weir_id] = self._weir_values(ctx, crest, length, dict(target, coeff=coeff), weir)
         converged = bool(rounds and rounds[-1]["flow_ok"] and rounds[-1]["head_ok"])
         record.update(sized=True, design=target, converged=converged, node=ctx["node"], backwater=backwater,
                       crest_elevation=ctx["invert"] + crest, downstream=ctx["down"],
@@ -1420,6 +1439,11 @@ class Coordinator:
             detail = self.details.get(item["key"]) or {}
             if item["kind"] == "weir" and detail and not detail.get("converged", True):
                 warnings.append("Weir {}: crest and length not converged.".format(item["id"]))
+            regime = (detail.get("design") or {}).get("regime") if item["kind"] == "weir" else None
+            if regime and regime != "subcritical":
+                # The approach regime of a lateral weir (supercritical inflow).
+                warnings.extend("Weir {}: {}".format(item["id"], text) for text in detail["design"]["warnings"]
+                                if "supercritical" in text)
         if not self.converged:
             warnings.append("The sizes still changed in the last pass ({}): run again or allow more passes."
                             .format(", ".join(self.passes[-1]["changed"]) if self.passes else ""))

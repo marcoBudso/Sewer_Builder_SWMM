@@ -179,6 +179,206 @@ def minimum_width(q_in, q_out, depth_end):
     return high
 
 
+def froude(pipe, flow):
+    """(depth, Froude number, specific energy) of the uniform flow ``flow``
+    [m³/s] in ``pipe``.  Above the uniform-flow capacity the pipe is taken as
+    running full (pressurised, so the approach is treated as subcritical)."""
+    top = _max_flow_depth(pipe)
+    if flow <= 0:
+        return 0.0, 0.0, 0.0
+    if flow > manning_flow(pipe, top):
+        depth = float(pipe["geom1"])
+        area, _p = section(pipe["shape"], pipe["geom1"], pipe.get("geom2", 0.0), depth)
+        return depth, 0.0, depth + (flow / area) ** 2 / (2.0 * G)
+    depth = normal_depth(pipe, flow)
+    area, _p = section(pipe["shape"], pipe["geom1"], pipe.get("geom2", 0.0), depth)
+    shape = str(pipe["shape"]).upper()
+    if shape.startswith("RECT"):
+        top_width = float(pipe.get("geom2") or 0.0) or float(pipe["geom1"])
+    else:
+        d = float(pipe["geom1"])
+        top_width = 2.0 * math.sqrt(max(depth * (d - depth), 1e-12))
+    velocity = flow / area
+    return depth, velocity / math.sqrt(G * area / top_width), depth + velocity ** 2 / (2.0 * G)
+
+
+def _rect_flow(width, depth, energy):
+    """Flow [m³/s] of a rectangular channel at ``depth`` with specific energy ``energy``."""
+    return width * depth * math.sqrt(max(0.0, 2.0 * G * (energy - depth)))
+
+
+def _rect_depth(width, energy, flow, branch):
+    """Depth carrying ``flow`` at ``energy``: branch "sub" (y ≥ 2E/3) or "super" (y ≤ 2E/3)."""
+    critical = 2.0 * energy / 3.0
+    low, high = (critical, energy) if branch == "sub" else (0.0, critical)
+    for _ in range(80):
+        mid = 0.5 * (low + high)
+        above = _rect_flow(width, mid, energy) > flow
+        if (branch == "sub") == above:
+            low = mid
+        else:
+            high = mid
+    return 0.5 * (low + high)
+
+
+def momentum(width, flow, depth):
+    """Momentum function (spinta totale / γ) of a rectangular section [m³]."""
+    return flow ** 2 / (G * width * depth) + width * depth ** 2 / 2.0
+
+
+def _integrate(q_from, q_to, rate, steps):
+    """∫ rate(Q) dQ from q_from up to q_to (trapezoids)."""
+    if q_to <= q_from:
+        return 0.0
+    dq = (q_to - q_from) / steps
+    total, previous = 0.0, rate(q_from)
+    for i in range(1, steps + 1):
+        current = rate(q_from + i * dq)
+        total += 0.5 * (previous + current) * dq
+        previous = current
+    return total
+
+
+def side_weir(q_in, q_out, crest, depth_end, width, cd, approach=None, steps=400):
+    """Side weir by De Marchi with the regime of the approaching flow.
+
+    approach: (depth, Froude, specific energy) of the flow arriving at the
+    weir (``froude()`` of the incoming conduit with q_in), or None.
+
+    - Subcritical approach (Fr < 1, or none given): the control is at the
+      downstream end of the weir, depth ``depth_end`` with ``q_out``; the
+      depth rises along the weir (``de_marchi_length``).
+    - Supercritical approach: the specific energy comes from the incoming
+      flow and the depth falls along the weir.  The subcritical profile set
+      by the downstream end is computed too; a hydraulic jump stands where
+      the momentum of the two profiles is equal.  Jump before the weir: all
+      subcritical.  Jump along the weir: supercritical reach up to the jump,
+      subcritical after it.  No jump: all supercritical (the jump forms
+      downstream of the weir).
+
+    Returns a dict: length_m, regime (subcritical | supercritical | jump |
+    jump_upstream | choked), froude_in, energy_super_m, depth_upstream_m, depth_end_m,
+    length_super_m, length_sub_m, jump_flow_lps, jump_from_start_m.
+    """
+    b = float(width)
+    out = {"froude_in": approach[1] if approach else None, "energy_super_m": None,
+           "length_super_m": 0.0, "length_sub_m": None, "jump_flow_lps": None, "jump_from_start_m": None}
+
+    def subcritical(regime):
+        length = de_marchi_length(q_in, q_out, crest, depth_end, b, cd, steps)
+        energy = depth_end + q_out ** 2 / (2.0 * G * b * b * depth_end * depth_end)
+        out.update(regime=regime, length_m=length, length_sub_m=length, depth_end_m=depth_end,
+                   depth_upstream_m=_rect_depth(b, energy, q_in, "sub") if q_in > q_out else depth_end)
+        return out
+
+    if q_in <= q_out or not approach or approach[1] < 1.0:
+        return subcritical("subcritical")
+    e_super = float(approach[2])
+    if q_in > _rect_flow(b, 2.0 * e_super / 3.0, e_super):
+        # The channel along the weir is too narrow for the incoming energy:
+        # the flow chokes, a jump forms upstream and the weir runs subcritical.
+        return subcritical("choked")
+    out["energy_super_m"] = e_super
+    e_sub = depth_end + q_out ** 2 / (2.0 * G * b * b * depth_end * depth_end)
+    q_crit_sub = _rect_flow(b, 2.0 * e_sub / 3.0, e_sub)
+
+    def gap(flow):
+        """Momentum of the subcritical profile minus the supercritical one."""
+        if flow > q_crit_sub:
+            return -math.inf
+        return momentum(b, flow, _rect_depth(b, e_sub, flow, "sub")) - \
+            momentum(b, flow, _rect_depth(b, e_super, flow, "super"))
+
+    y_in = _rect_depth(b, e_super, q_in, "super")
+    froude_in = q_in / (b * y_in) / math.sqrt(G * y_in)
+    out.update(depth_super_m=y_in,
+               conjugate_m=0.5 * y_in * (math.sqrt(1.0 + 8.0 * froude_in ** 2) - 1.0))
+
+    def jump_upstream():
+        # The jump stands before the weir and the weir runs subcritical.  The
+        # subcritical depth at the start must reach the conjugate depth of
+        # the incoming flow, or the level rises above the design one.
+        subcritical("jump_upstream")
+        out["jump_held"] = out["depth_upstream_m"] >= out["conjugate_m"] - 1e-6
+        return out
+
+    if gap(q_in) >= 0.0:
+        return jump_upstream()
+    # First flow, going downstream (falling Q), where the subcritical profile
+    # holds the supercritical one: the jump.
+    q_jump, previous = None, q_in
+    for i in range(1, steps + 1):
+        flow = q_in - (q_in - q_out) * i / steps
+        if gap(flow) >= 0.0:
+            low, high = flow, previous
+            for _ in range(60):
+                mid = 0.5 * (low + high)
+                if gap(mid) >= 0.0:
+                    low = mid
+                else:
+                    high = mid
+            q_jump = 0.5 * (low + high)
+            break
+        previous = flow
+    q_super_end = q_jump if q_jump is not None else q_out
+    if _rect_depth(b, e_super, q_super_end, "super") <= crest + 1e-6:
+        # The supercritical stream falls to the crest before it has spilled
+        # enough: the rest backs up from the downstream sewer and pushes the
+        # jump upstream of the weir.
+        return jump_upstream()
+
+    def rate_super(flow):
+        head = max(_rect_depth(b, e_super, flow, "super") - crest, 1e-6)
+        return 1.0 / (cd * SQRT_2G * head ** 1.5)
+
+    length_super = _integrate(q_super_end, q_in, rate_super, steps)
+    if q_jump is None:
+        out.update(regime="supercritical", length_m=length_super, length_super_m=length_super,
+                   length_sub_m=0.0, depth_upstream_m=y_in,
+                   depth_end_m=_rect_depth(b, e_super, q_out, "super"))
+        return out
+    length_sub = de_marchi_length(q_jump, q_out, crest, depth_end, b, cd, steps)
+    out.update(regime="jump", length_m=length_super + length_sub, length_super_m=length_super,
+               length_sub_m=length_sub, jump_flow_lps=q_jump * 1000.0, jump_from_start_m=length_super,
+               depth_upstream_m=y_in, depth_end_m=depth_end)
+    return out
+
+
+def regime_text(design, lang="en"):
+    """One line on the approach regime of a lateral weir, or "" (frontal, or
+    no incoming conduit known)."""
+    profile = (design or {}).get("side_weir") or {}
+    regime, fr = profile.get("regime"), profile.get("froude_in")
+    if not regime or fr is None:
+        return ""
+    it = lang == "it"
+    fr_text = "Fr {:.2f}".format(fr).replace(".", "," if it else ".")
+
+    def n(value, digits=2):
+        text = "{:.{}f}".format(value, digits)
+        return text.replace(".", ",") if it else text
+
+    if regime == "subcritical":
+        return ("corrente lenta in arrivo ({})" if it else "subcritical approach ({})").format(fr_text)
+    if regime == "choked":
+        return ("corrente veloce in arrivo ({}), strozzata dal canale: risalto a monte, soglia in corrente lenta"
+                if it else "supercritical approach ({}) choked by the channel: jump upstream, subcritical weir"
+                ).format(fr_text)
+    if regime == "jump_upstream":
+        return ("corrente veloce in arrivo ({}), risalto a monte della soglia, soglia in corrente lenta{}"
+                if it else "supercritical approach ({}), jump upstream of the weir, subcritical weir{}").format(
+            fr_text, "" if profile.get("jump_held") else (
+                " (risalto non trattenuto al carico di progetto)" if it else
+                " (jump not held at the design head)"))
+    if regime == "jump":
+        return ("corrente veloce in arrivo ({}), risalto a {} m dall'inizio: tratto veloce {} m + tratto lento {} m"
+                if it else "supercritical approach ({}), jump {} m from the start: supercritical {} m + "
+                "subcritical {} m").format(fr_text, n(profile["jump_from_start_m"]), n(profile["length_super_m"]),
+                                           n(profile["length_sub_m"]))
+    return ("corrente veloce lungo tutta la soglia ({}), risalto a valle" if it else
+            "supercritical along the whole weir ({}), jump downstream").format(fr_text)
+
+
 def swmm_coefficient(swmm_type, spill, length, head, cd):
     """SWMM discharge coefficient Cw of the weir in SI units."""
     if swmm_type == "TRANSVERSE":
@@ -196,7 +396,7 @@ def length_for_head(swmm_type, length, head, target):
 # ------------------------------------------------------------------ design --
 
 def design(pipe, q_att_lps, q_design_lps, max_head, kind="frontal", cd=None, width=None,
-           q_down_max_lps=None, node_depth=None):
+           q_down_max_lps=None, node_depth=None, incoming=None):
     """Hydraulic design of the weir.
 
     pipe: downstream conduit (shape, geom1, geom2, slope, n).
@@ -206,6 +406,8 @@ def design(pipe, q_att_lps, q_design_lps, max_head, kind="frontal", cd=None, wid
     max_head: allowed head on the crest [m] (franco available).
     q_down_max_lps: optional largest flow allowed downstream while spilling.
     node_depth: depth of the manhole (invert to ground) for the opening height.
+    incoming: lateral weirs, the conduit bringing the flow (shape, geom1,
+    geom2, slope, n): its uniform flow at Qp gives the approach regime.
 
     Returns a dict with the crest height above the node invert, the design
     head, the crest length, the SWMM type and coefficient, plus warnings.
@@ -244,13 +446,46 @@ def design(pipe, q_att_lps, q_design_lps, max_head, kind="frontal", cd=None, wid
         spill = q_design - q_att
         warnings.append("The design inflow does not raise the level to the design head: "
                         "the length is sized on Qp − Qatt.")
+    profile, regime = None, None
     if kind == "frontal":
         length = frontal_length(spill, head, cd)
         de_marchi = None
     else:
         channel = float(width or 0.0) or float(pipe["geom1"])
-        de_marchi = de_marchi_length(q_design, q_down, crest, crest + head, channel, cd)
+        approach = froude(incoming, q_design) if incoming else None
+        profile = side_weir(q_design, q_down, crest, crest + head, channel, cd, approach)
+        de_marchi = profile["length_m"]
         length = de_marchi
+        regime = profile["regime"]
+        if regime == "choked":
+            warnings.append(
+                "The flow arrives supercritical (Fr {:.2f}) but the {:.2f} m channel along the weir is too "
+                "narrow for it: it chokes, a jump forms upstream and the weir is sized in subcritical "
+                "flow.".format(profile["froude_in"], channel))
+        elif regime == "jump_upstream" and profile.get("jump_held"):
+            warnings.append(
+                "The flow arrives supercritical (Fr {:.2f}): the hydraulic jump stands upstream of the weir "
+                "and the weir runs subcritical.".format(profile["froude_in"]))
+        elif regime == "jump_upstream":
+            warnings.append(
+                "The flow arrives supercritical (Fr {:.2f}) and cannot spill enough before the jump: the jump "
+                "is pushed upstream of the weir, which runs subcritical. At the design head the depth at the "
+                "start of the weir is {:.2f} m, below the {:.2f} m conjugate depth that holds the jump there: "
+                "the level in the manhole will rise above the design head. Allow a larger head or reduce the "
+                "slope of the incoming sewer.".format(profile["froude_in"], profile["depth_upstream_m"],
+                                                       profile["conjugate_m"]))
+        elif regime == "jump":
+            warnings.append(
+                "The flow arrives supercritical (Fr {:.2f}): hydraulic jump {:.2f} m from the start of the "
+                "weir ({:.1f} L/s still in the channel); supercritical reach {:.2f} m, subcritical reach "
+                "{:.2f} m.".format(profile["froude_in"], profile["jump_from_start_m"], profile["jump_flow_lps"],
+                                   profile["length_super_m"], profile["length_sub_m"]))
+        elif regime == "supercritical":
+            warnings.append(
+                "The flow arrives supercritical (Fr {:.2f}) and stays supercritical along the whole weir: the "
+                "jump forms downstream of it, in the manhole or the downstream sewer. Supercritical side "
+                "weirs spill little and are unstable: widen the channel or reduce the slope of the incoming "
+                "sewer to bring the flow back to subcritical.".format(profile["froude_in"]))
     if length > LONG_CREST:
         warnings.append(
             "The crest is {:.1f} m long: allow a larger head on the crest, or a larger downstream "
@@ -267,7 +502,8 @@ def design(pipe, q_att_lps, q_design_lps, max_head, kind="frontal", cd=None, wid
         "q_design_lps": float(q_design_lps), "crest_m": crest, "head_m": head, "head_limit": governing,
         "q_down_design_lps": q_down * 1000.0, "spill_lps": spill * 1000.0, "length_m": length,
         "de_marchi_length_m": de_marchi, "channel_width_m": channel if kind == "lateral" else None,
-        "coeff": coeff, "height_m": height, "warnings": warnings,
+        "coeff": coeff, "height_m": height, "warnings": warnings, "regime": regime,
+        "side_weir": profile,
     }
 
 
@@ -421,6 +657,24 @@ def corrected(pipe, weir, result, target, history):
         length = min(max(length, MIN_LENGTH), MAX_LENGTH, 4.0 * weir["length_m"])
         length = max(length, 0.25 * weir["length_m"])
     return crest, length
+
+
+def length_held(target):
+    """True when the SWMM check must keep the De Marchi length: with a
+    supercritical reach along the weir (regime supercritical or jump) the
+    single node level SWMM sees is not the head that sets the length, so the
+    check corrects the coefficient Cw instead of the crest length."""
+    return bool(target) and target.get("regime") in ("supercritical", "jump")
+
+
+def hold_length(target, length, new_length, coeff):
+    """(length, coeff) for the next round.  Where the length is held, the
+    length correction becomes the same correction of Cw (Q ∝ Cw·L^a), so SWMM
+    sees the same weir law."""
+    if not length_held(target) or length <= 0:
+        return new_length, coeff
+    exponent = EXPONENTS[target["swmm_type"]][0]
+    return length, coeff * (new_length / length) ** exponent
 
 
 def backwater_held(new_crest, target):

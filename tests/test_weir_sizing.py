@@ -147,3 +147,100 @@ def test_head_below_the_design_head_is_accepted_at_the_shortest_length():
     assert ws_mod.check(result, target, 60.0, ws_mod.MIN_LENGTH) == (True, True)
     # Above the design head it is never accepted.
     assert ws_mod.check(dict(result, max_head_m=0.4), target, 60.0, ws_mod.MIN_LENGTH) == (True, False)
+
+
+# ------------------------------------------------- supercritical approach --
+
+def _phi(energy, crest, y):
+    """De Marchi's function, valid on both branches of constant energy."""
+    return ((2 * energy - 3 * crest) / (energy - crest)) * math.sqrt((energy - y) / (y - crest)) \
+        - 3 * math.asin(math.sqrt((energy - y) / (energy - crest)))
+
+
+def _depth(b, energy, q, branch):
+    return ws._rect_depth(b, energy, q, branch)
+
+
+DOWN = {"shape": "CIRCULAR", "geom1": 0.3, "geom2": 0.0, "slope": 0.01, "n": 0.013}
+
+
+def _incoming(slope, diameter=0.6):
+    return {"shape": "CIRCULAR", "geom1": diameter, "geom2": 0.0, "slope": slope, "n": 0.013}
+
+
+def test_froude_of_a_rectangular_channel():
+    pipe = {"shape": "RECT_OPEN", "geom1": 1.0, "geom2": 2.0, "slope": 0.02, "n": 0.013}
+    depth, fr, energy = ws.froude(pipe, 0.8)
+    velocity = 0.8 / (2.0 * depth)
+    assert fr == pytest.approx(velocity / math.sqrt(9.81 * depth))
+    assert energy == pytest.approx(depth + velocity ** 2 / (2 * 9.81))
+    assert fr > 1.0
+    assert ws.froude(dict(pipe, slope=0.0005), 0.8)[1] < 1.0
+
+
+def test_subcritical_approach_keeps_de_marchi():
+    target = ws.design(DOWN, 5.0, 300.0, 0.4, "lateral", width=0.8, incoming=_incoming(0.002, 0.8))
+    assert target["regime"] == "subcritical"
+    assert target["side_weir"]["froude_in"] < 1.0
+    plain = ws.design(DOWN, 5.0, 300.0, 0.4, "lateral", width=0.8)
+    assert target["length_m"] == pytest.approx(plain["length_m"])
+    assert plain["regime"] == "subcritical" and plain["side_weir"]["froude_in"] is None
+
+
+def test_supercritical_weir_matches_closed_form():
+    target = ws.design(DOWN, 5.0, 300.0, 0.2, "lateral", width=0.5, incoming=_incoming(0.01))
+    profile = target["side_weir"]
+    assert target["regime"] == "supercritical"
+    assert profile["froude_in"] > 1.0 and profile["length_sub_m"] == 0.0
+    b, p, cd, e = 0.5, target["crest_m"], target["cd"], profile["energy_super_m"]
+    y_in = _depth(b, e, target["q_design_lps"] / 1000.0, "super")
+    y_out = _depth(b, e, target["q_down_design_lps"] / 1000.0, "super")
+    assert y_out < y_in  # the depth falls along a supercritical side weir
+    analytical = abs(b / cd * (_phi(e, p, y_out) - _phi(e, p, y_in)))
+    assert target["length_m"] == pytest.approx(analytical, rel=0.01)
+    assert any("stays supercritical" in w for w in target["warnings"])
+
+
+def test_jump_along_the_weir_balances_momentum():
+    down = dict(DOWN, slope=0.002)
+    target = ws.design(down, 5.0, 300.0, 0.4, "lateral", width=0.5, incoming=_incoming(0.03))
+    profile = target["side_weir"]
+    assert target["regime"] == "jump"
+    b, p, cd = 0.5, target["crest_m"], target["cd"]
+    q_in, q_out = target["q_design_lps"] / 1000.0, target["q_down_design_lps"] / 1000.0
+    q_jump = profile["jump_flow_lps"] / 1000.0
+    assert q_out < q_jump < q_in
+    e_super = profile["energy_super_m"]
+    y_end = p + target["head_m"]
+    e_sub = y_end + q_out ** 2 / (2 * 9.81 * b * b * y_end * y_end)
+    y1, y2 = _depth(b, e_super, q_jump, "super"), _depth(b, e_sub, q_jump, "sub")
+    assert y1 < y2
+    assert ws.momentum(b, q_jump, y1) == pytest.approx(ws.momentum(b, q_jump, y2), rel=1e-3)
+    # Belanger: y2 is the conjugate depth of y1.
+    fr1 = q_jump / (b * y1) / math.sqrt(9.81 * y1)
+    assert y2 == pytest.approx(0.5 * y1 * (math.sqrt(1 + 8 * fr1 ** 2) - 1), rel=1e-3)
+    super_reach = abs(b / cd * (_phi(e_super, p, y1) - _phi(e_super, p, _depth(b, e_super, q_in, "super"))))
+    sub_reach = abs(b / cd * (_phi(e_sub, p, y_end) - _phi(e_sub, p, y2)))
+    assert profile["length_super_m"] == pytest.approx(super_reach, rel=0.01)
+    assert profile["length_sub_m"] == pytest.approx(sub_reach, rel=0.01)
+    assert target["length_m"] == pytest.approx(super_reach + sub_reach, rel=0.01)
+    assert profile["jump_from_start_m"] == pytest.approx(profile["length_super_m"])
+
+
+def test_jump_pushed_upstream_runs_the_weir_subcritical():
+    down = dict(DOWN, slope=0.002)
+    target = ws.design(down, 5.0, 300.0, 0.4, "lateral", width=0.8, incoming=_incoming(0.01))
+    assert target["regime"] == "jump_upstream"
+    plain = ws.design(down, 5.0, 300.0, 0.4, "lateral", width=0.8)
+    assert target["length_m"] == pytest.approx(plain["length_m"])
+    assert target["side_weir"]["conjugate_m"] > target["side_weir"]["depth_super_m"]
+    assert ws.regime_text(target, "it").startswith("corrente veloce in arrivo")
+
+
+def test_held_length_moves_the_correction_to_cw():
+    target = {"regime": "jump", "swmm_type": "SIDEFLOW"}
+    length, coeff = ws.hold_length(target, 3.0, 4.0, 2.0)
+    assert length == 3.0
+    assert coeff * 3.0 ** 0.83 == pytest.approx(2.0 * 4.0 ** 0.83)
+    assert ws.hold_length({"regime": "subcritical", "swmm_type": "SIDEFLOW"}, 3.0, 4.0, 2.0) == (4.0, 2.0)
+    assert ws.hold_length(None, 3.0, 4.0, 2.0) == (4.0, 2.0)

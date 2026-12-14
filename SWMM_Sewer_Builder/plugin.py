@@ -11922,7 +11922,7 @@ class SewerSWMMBuilderDialog(QDialog):
         import shutil
         from .weir_sizing import (
             MANIFEST, MAX_ROUNDS, backwater_held, capacity, check, corrected, design, downstream_link,
-            normal_depth, simulated, storage_warning)
+            hold_length, normal_depth, simulated, storage_warning)
 
         nodi, condotte = model[0], model[1]
         storage_defs, orifice_defs, pump_defs, weir_defs = model[5], model[6], model[7], model[8]
@@ -11954,6 +11954,18 @@ class SewerSWMMBuilderDialog(QDialog):
         incoming = [float(c.get("geom1", c.get("diam_m", 0.0)) or 0.0) for c in condotte
                     if str(c["to_node"]) == node_id and str(c["cond_id"]) not in replaced]
         width = params["width_m"] or max(incoming, default=pipe["geom1"])
+        inlet = max((c for c in condotte if str(c["to_node"]) == node_id and str(c["cond_id"]) not in replaced),
+                    key=lambda c: float(c.get("geom1", c.get("diam_m", 0.0)) or 0.0), default=None)
+        incoming_pipe = None
+        if inlet is not None and str(inlet["from_node"]) in nodi:
+            up = nodi[str(inlet["from_node"])]
+            fall = (float(up["quota_fondo"]) + float(inlet.get("in_offset", 0.0) or 0.0)
+                    - float(nodi[node_id]["quota_fondo"]) - float(inlet.get("out_offset", 0.0) or 0.0))
+            incoming_pipe = {"shape": str(inlet.get("shape") or "CIRCULAR").upper(),
+                             "geom1": float(inlet.get("geom1", inlet.get("diam_m", 0.3)) or 0.3),
+                             "geom2": float(inlet.get("geom2", 0.0) or 0.0),
+                             "slope": fall / max(float(inlet["length"]), 1e-6), "n": float(inlet["roughness"]),
+                             "id": str(inlet["cond_id"])}
         storage = None
         for definition in storage_defs:
             if str(definition["node_id"]) == str(conduit["to_node"]):
@@ -11983,8 +11995,11 @@ class SewerSWMMBuilderDialog(QDialog):
 
         work = Path(base) / "rounds"
 
+        coeff = [None]
+
         def apply(crest, length, target):
-            weir.update(offset=crest, width=length, coeff=target["coeff"] if target else weir["coeff"],
+            weir.update(offset=crest, width=length,
+                        coeff=(coeff[0] or target["coeff"]) if target else weir["coeff"],
                         type=target["swmm_type"] if target else weir["type"], shape="RECT_OPEN", endcon=0.0,
                         height=max(node_depth - crest, 1.5 * (target["head_m"] if target else 0.3)))
 
@@ -12017,7 +12032,8 @@ class SewerSWMMBuilderDialog(QDialog):
                 q_design = preliminary["max_inflow_lps"]
                 self.log_msg("Design inflow from SWMM at node {}: {:.1f} L/s.".format(node_id, q_design))
             target = design(pipe, q_att, q_design, params["max_head_m"], params["kind"], params["cd"],
-                            width, params["q_down_max_lps"], node_depth)
+                            width, params["q_down_max_lps"], node_depth, incoming_pipe)
+            coeff[0] = target["coeff"]
             warning = storage_warning(invert + target["crest_m"], storage)
             if warning:
                 target["warnings"].append(warning)
@@ -12068,11 +12084,13 @@ class SewerSWMMBuilderDialog(QDialog):
                         target["warnings"].append("Activation held down by backwater from downstream.")
                         final = simulate("design_crest", crest, length, target)
                         break
-                    if abs(new_crest - crest) < 1e-4 and abs(new_length - length) < 1e-3:
+                    new_length, new_coeff = hold_length(target, length, new_length, coeff[0])
+                    if abs(new_crest - crest) < 1e-4 and abs(new_length - length) < 1e-3 and \
+                            abs(new_coeff - coeff[0]) < 1e-4 * coeff[0]:
                         self.log_msg("Warning: crest and length cannot be corrected further "
                                      "(length limit reached); check the allowed head.")
                         break
-                    crest, length = new_crest, new_length
+                    crest, length, coeff[0] = new_crest, new_length, new_coeff
             apply(crest, length, target)
             converged = bool(rounds and rounds[-1]["flow_ok"] and rounds[-1]["head_ok"])
             self._write_sized_weir(weir)

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Lateral (side) weirs: De Marchi now follows the regime of the incoming
+  flow. The Froude number of the largest incoming sewer at Qp decides it:
+  subcritical as before (control at the downstream end); supercritical
+  with the specific energy of the incoming flow and the depth falling
+  along the weir. The subcritical profile from the downstream end is
+  computed too and the hydraulic jump stands where the momentum of the two
+  profiles is equal: jump upstream of the weir (subcritical weir, with a
+  warning when the design head cannot hold the jump), jump along the weir
+  (supercritical reach + subcritical reach) or no jump (supercritical
+  along the whole weir). A channel too narrow for the incoming energy
+  chokes the flow (subcritical weir). With a supercritical reach the SWMM
+  check keeps the De Marchi length and corrects the SIDEFLOW coefficient
+  Cw. The regime is shown in the weir summary, the PDF report and the
+  coordinated warnings. Cd stays the one entered (no Froude-dependent Cd).
 - Existing network (tab 2, "Verify existing shapefiles"): new section
   D) "Add new branches to the existing network". A new pipe is drawn with
   the Sewer Builder tools and snaps to a verified conduit (split at a new

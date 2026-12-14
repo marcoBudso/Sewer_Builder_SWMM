@@ -164,3 +164,18 @@ def test_emptying_warnings_are_translated():
                           ).startswith("Invaso N4: non ancora vuoto 60,0 h")
     assert "non si svuotano mai" in report.warning(
         "Storage N4: 75.0 m³ stay in the storage below its outlets and never drain.")
+
+
+def test_weir_report_shows_the_approach_regime(tmp_path):
+    from SWMM_Sewer_Builder import weir_sizing as ws
+    from SWMM_Sewer_Builder.weir_view import summary_html
+
+    _kind, record = sr.load_record(_folder(tmp_path, "weir", "weir_sizing.json"))
+    down = {"shape": "CIRCULAR", "geom1": 0.3, "geom2": 0.0, "slope": 0.002, "n": 0.013}
+    steep = {"shape": "CIRCULAR", "geom1": 0.6, "geom2": 0.0, "slope": 0.03, "n": 0.013}
+    record["design"] = ws.design(down, 5.0, 300.0, 0.4, "lateral", width=0.5, incoming=steep)
+    assert record["design"]["regime"] == "jump"
+    text = sr.build_weir(record, "x", "it").html(700)
+    assert "Regime lungo la soglia" in text and "risalto a" in text
+    assert "Flow regime along the weir" in sr.build_weir(record, "x", "en").html(700)
+    assert "supercritical approach" in summary_html(record)

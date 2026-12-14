@@ -357,3 +357,27 @@ def test_storage_that_needs_no_volume_becomes_a_manhole(tmp_path):
     record = co._jsonable(dict({k: v for k, v in result.items() if k != "files"}, name="test", params=params))
     html = sr.build_coordinated(record, str(tmp_path), "it").html(700)
     assert "non serve volume di invaso" in html
+
+
+def test_lateral_weir_with_supercritical_inflow_keeps_the_de_marchi_length(tmp_path):
+    """A steep sewer into the weir node: the flow arrives supercritical, De
+    Marchi is integrated on the supercritical branch and the SWMM check
+    corrects Cw instead of the length."""
+    model = list(network())
+    model[0]["N1"].update(quota_fondo=102.0, quota_terr=104.5, max_depth=2.5)  # C1 at 3 %
+    doc, chicago, rect = storms(tuple(model), durations=(60,))
+    params = {"weirs": {"W1": {"q_att_lps": 20.0, "max_head_m": 0.3, "kind": "lateral", "width_m": 0.4}},
+              "max_passes": 2}
+    coordinator = co.Coordinator(doc, str(tmp_path / "work"), chicago, rect, params, _run, include={"weir:W1"})
+    result = coordinator.run()
+    detail = result["details"]["weir:W1"]
+    design = detail["design"]
+    assert design["regime"] == "supercritical" and design["side_weir"]["froude_in"] > 1.0
+    assert detail["converged"]
+    weir = coordinator.state["weirs"]["W1"]
+    assert weir["width"] == pytest.approx(design["length_m"])
+    assert weir["type"] == "SIDEFLOW"
+    check = result["checks"]["weir:W1"]
+    assert check["activation_lps"] == pytest.approx(20.0, rel=ws.FLOW_TOLERANCE)
+    assert check["max_head_m"] == pytest.approx(0.3, rel=ws.HEAD_TOLERANCE)
+    assert any(w.startswith("Weir W1:") and "supercritical" in w for w in result["warnings"])

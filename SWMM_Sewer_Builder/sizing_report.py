@@ -20,6 +20,7 @@ from qgis.PyQt.QtGui import (
 )
 
 from .scenarios import read_manifest
+from .weir_sizing import regime_text
 
 LANGUAGES = (("en", "English"), ("it", "Italiano"))
 
@@ -738,11 +739,17 @@ def build_weir(record, folder, lang="en"):
         r.t("Flow to spill Qs = Qp − Qdown, with Qdown the flow of the downstream conduit at the level crest + head.",
             "Portata da sfiorare Qs = Qp − Qvalle, con Qvalle la portata della condotta di valle al livello soglia + carico."),
         r.t("Length: lateral weir with De Marchi's method (constant specific energy along the weir, numerical "
-            "integration), SWMM SIDEFLOW with the equivalent coefficient."
+            "integration), SWMM SIDEFLOW with the equivalent coefficient. The Froude number of the incoming sewer "
+            "at Qp sets the regime: subcritical, or supercritical with the hydraulic jump where the momentum of the "
+            "supercritical profile from upstream equals that of the subcritical one from downstream (with a "
+            "supercritical reach the SWMM check corrects Cw and keeps the length)."
             if lateral else
             "Length: frontal weir Qs = Cd·L·√(2g)·h<sup>1.5</sup>, SWMM TRANSVERSE with Cw = Cd·√(2g).",
             "Lunghezza: soglia laterale con il metodo di De Marchi (energia specifica costante lungo la soglia, "
-            "integrazione numerica), SWMM SIDEFLOW con il coefficiente equivalente."
+            "integrazione numerica), SWMM SIDEFLOW con il coefficiente equivalente. Il numero di Froude della "
+            "condotta in arrivo con Qp stabilisce il regime: corrente lenta, oppure veloce con il risalto dove la "
+            "spinta del profilo veloce da monte uguaglia quella del profilo lento da valle (con un tratto veloce la "
+            "verifica SWMM corregge Cw e mantiene la lunghezza)."
             if lateral else
             "Lunghezza: soglia frontale Qs = Cd·L·√(2g)·h<sup>1,5</sup>, SWMM TRANSVERSE con Cw = Cd·√(2g)."),
         r.t("SWMM check with the design storm: activation flow (downstream flow when the level reaches the crest), "
@@ -796,6 +803,9 @@ def build_weir(record, folder, lang="en"):
             r.n(final["length_m"], 2, "m"), r.t("computed", "calcolata"), r.n(design["length_m"], 2, "m"))),
         (r.t("SWMM weir", "Sfioro SWMM"), "{} · Cw {}".format(r.esc(final["type"]), r.n(final["coeff"], 3))),
     ]
+    regime = regime_text(design, lang)
+    if regime:
+        rows.insert(3, (r.t("Flow regime along the weir", "Regime lungo la soglia"), r.esc(regime)))
     if result:
         q_att = params["q_att_lps"]
         rows += [

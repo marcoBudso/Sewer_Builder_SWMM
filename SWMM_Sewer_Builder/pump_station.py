@@ -347,3 +347,59 @@ def dead_band_warnings(doc):
                 "submerged (they slosh). Give the curve a flow from the stop level, or raise the start/stop "
                 "levels.".format(tokens[0], tokens[3], first, tokens[1], level, first))
     return warnings
+
+
+# Routing steps [s] tried for wet wells, and the shortest one allowed.
+ROUTING_STEPS_S = (60, 30, 20, 15, 10, 5, 2, 1)
+MIN_ROUTING_STEP_S = 1
+
+
+def wet_well_routing_step(doc):
+    """(routing step [s], {wet well: details}) short enough for every pump
+    station of ``doc``: in one step the whole station (every pump leaving
+    the wet well, at the largest flow of its curve) moves the level by no
+    more than the smallest level gap of the station (start - stop of a pump,
+    or between the start or stop levels of two pumps). A longer step lets
+    the level jump past a start level, so a second pump starts for nothing
+    and the well is drained below its stop levels (pumps cycling far more
+    than they would). None when no wet well limits the step."""
+    options = {t[0].upper(): t[1].upper() for _i, t, _c in doc.rows("OPTIONS") if len(t) >= 2}
+    units = options.get("FLOW_UNITS", "CFS")
+    to_cms = FLOW_TO_CMS.get(units, 0.001)
+    length = LENGTH_TO_M.get(units, 1.0)
+    _types, points = _curve_points(doc)
+    wells = {}
+    for _i, tokens, _c in doc.rows("PUMPS"):
+        if len(tokens) < 4 or tokens[3] == "*":
+            continue
+        flows = [y for _x, y in points.get(tokens[3]) or []]
+        if not flows or max(flows) <= 0:
+            continue
+        start = _float(tokens[5]) if len(tokens) > 5 else None
+        stop = _float(tokens[6]) if len(tokens) > 6 else None
+        wells.setdefault(tokens[1], []).append((tokens[0], max(flows) * to_cms,
+                                                None if start is None else start * length,
+                                                None if stop is None else stop * length))
+    needed, details = None, {}
+    for node, pumps in wells.items():
+        gaps = []
+        for _p, _q, start, stop in pumps:
+            if start is not None and stop is not None and start - stop > 1e-6:
+                gaps.append(start - stop)
+        for column in (2, 3):
+            levels = sorted({round(p[column], 4) for p in pumps if p[column] is not None and p[column] > 0})
+            gaps.extend(b - a for a, b in zip(levels, levels[1:]) if b - a > 1e-6)
+        if not gaps:
+            continue
+        gap = min(gaps)
+        well = WetWell(doc, node, units)
+        levels = [lv for p in pumps for lv in (p[2], p[3]) if lv is not None]
+        lo, hi = (min(levels), max(levels)) if levels else (0.0, well.max_depth or 1.0)
+        area = min(well.area(lo + (hi - lo) * i / 4.0) for i in range(5))
+        flow = sum(q for _p, q, _a, _b in pumps)
+        limit = area * gap / flow
+        step = next((s for s in ROUTING_STEPS_S if s <= limit + 1e-9), MIN_ROUTING_STEP_S)
+        details[node] = {"area_m2": area, "gap_m": gap, "flow_cms": flow, "step_s": step,
+                         "pumps": [p[0] for p in pumps]}
+        needed = step if needed is None else min(needed, step)
+    return needed, details

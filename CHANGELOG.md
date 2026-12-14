@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Pump wet wells: before every SWMM run the routing step is shortened
+  (60/30/20/15/10/5/2/1 s) when a pump station could move the level of its
+  wet well by more than its smallest level gap (start - stop of a pump, or
+  between the start or stop levels of two pumps) in one step:
+  area x gap / station flow. With a 30 s step a small well jumped past the
+  start level of the next pump, so pumps started in pairs for nothing and
+  the flow downstream swung (e.g. 20-200 L/s instead of 0/90 L/s). The
+  volumes do not change (same inflow through the wet well, storage and
+  outfall); the log names the wells and the step used.
 - Existing network (tab 2, "Verify existing shapefiles"): new section
   D) "Add new branches to the existing network". A new pipe is drawn with
   the Sewer Builder tools and snaps to a verified conduit (split at a new

@@ -14,6 +14,7 @@ from . import velocity_checks
 from . import ponding
 from .inp_checks import validate_model_ids
 from .network_rules import MIN_CONDUIT_LENGTH_M, manhole_chainages, short_conduits
+from . import network_checks
 
 from qgis.PyQt import sip
 from qgis.PyQt.QtCore import Qt, QVariant, QSize, QUrl, QTimer
@@ -33,7 +34,8 @@ from qgis.core import (
     QgsGeometry, QgsPointXY, QgsSpatialIndex, QgsFeatureRequest,
     QgsCoordinateTransform, QgsCoordinateReferenceSystem, QgsVectorFileWriter,
     QgsProcessingFeedback, QgsRasterLayer, QgsRaster, QgsPoint,
-    QgsGraduatedSymbolRenderer, QgsRendererRange, QgsSymbol, QgsMapLayerProxyModel, QgsFieldProxyModel
+    QgsGraduatedSymbolRenderer, QgsRendererRange, QgsSymbol, QgsMapLayerProxyModel, QgsFieldProxyModel,
+    QgsRectangle,
 )
 import processing
 
@@ -4695,6 +4697,10 @@ class SewerSWMMBuilderDialog(QDialog):
         self.run_more_menu = QMenu(scenario_more)
         duplicate = self.run_more_menu.addAction("Duplicate scenario…")
         duplicate.triggered.connect(self._duplicate_scenario)
+        check_network = self.run_more_menu.addAction("Check network…")
+        check_network.setToolTip("List outfalls at elevation 0, adverse slopes, isolated nodes, dead ends, "
+                                 "conduits without a diameter and parts of the network that reach no outfall.")
+        check_network.triggered.connect(lambda: self.generate_model(run_simulation=False, check_only=True))
         self.action_export_inp = self.run_more_menu.addAction("Export INP only…")
         self.action_export_inp.triggered.connect(lambda: self.generate_model(run_simulation=False))
         scenario_more.setMenu(self.run_more_menu)
@@ -11215,7 +11221,145 @@ class SewerSWMMBuilderDialog(QDialog):
             return
         self.generate_model(run_simulation=True, storm_durations=durations)
 
-    def generate_model(self, *, run_simulation=True, storm_durations=None, weir_sizing=None, coordinated=None):
+    NETWORK_CHECK_SETTING = "SWMM_Sewer_Builder/network_check_warnings"
+
+    def _log_network_issues(self, issues):
+        if not issues:
+            self.log_msg("Network check: no problems found.")
+            return
+        self.log_msg(f"Network check: {network_checks.issue_summary(issues)}.")
+        for issue in issues[:40]:
+            self.log_msg(f"- {issue['severity'].upper()} {issue['element']} {issue['id']}: {issue['message']}")
+        if len(issues) > 40:
+            self.log_msg(f"- ... and {len(issues) - 40} more (see the network check window).")
+
+    def _discard_archive(self, archive):
+        """Remove the folder of a run that was stopped before writing anything useful."""
+        import shutil
+        try:
+            if archive and Path(archive).is_dir():
+                shutil.rmtree(archive, ignore_errors=True)
+                parent = Path(archive).parent
+                if parent.is_dir() and not any(parent.iterdir()):
+                    parent.rmdir()
+        except Exception:
+            pass
+
+    def _show_network_issues(self, issues, crs, check_only=False):
+        """List the network problems; return True to go on with the run.
+
+        Before a run the window opens when there is an error, or a warning
+        while "Show warnings before every run" is ticked (default). A row
+        zooms the map on the element.
+        """
+        from qgis.PyQt.QtCore import QSettings
+        store = QSettings()
+        show_warnings = str(store.value(self.NETWORK_CHECK_SETTING, "true")).lower() in ("true", "1")
+        has_errors = any(i["severity"] == network_checks.ERROR for i in issues)
+        if not check_only and not has_errors and not show_warnings:
+            return True
+        if check_only and not issues:
+            QMessageBox.information(self, "Network check", "No problems found in the network.")
+            return False
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Network check")
+        dialog.resize(860, 460)
+        layout = QVBoxLayout(dialog)
+        intro = QLabel(
+            f"<b>{network_checks.issue_summary(issues).capitalize()}</b> found in the model data. "
+            "Click a row to show the element on the map."
+            + ("" if check_only else " SWMM can run anyway, but the results may be wrong."))
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        table = QTableWidget(len(issues), 4, dialog)
+        table.setHorizontalHeaderLabels(["Severity", "Element", "ID", "Problem"])
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectRows)
+        table.setSelectionMode(QTableWidget.SingleSelection)
+        table.verticalHeader().setVisible(False)
+        for row, issue in enumerate(issues):
+            error = issue["severity"] == network_checks.ERROR
+            cells = ["Error" if error else "Warning", issue["element"], issue["id"], issue["message"]]
+            for col, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setToolTip(issue["message"])
+                if col == 0:
+                    item.setForeground(QColor("#b3261e" if error else "#8a5a00"))
+                table.setItem(row, col, item)
+        header = table.horizontalHeader()
+        for col in range(3):
+            header.setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        table.setWordWrap(False)
+        layout.addWidget(table)
+        detail = QLabel("")
+        detail.setWordWrap(True)
+        detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(detail)
+
+        marker = {"item": None}
+
+        def zoom(row):
+            issue = issues[row] if 0 <= row < len(issues) else None
+            if not issue or issue.get("x") is None or getattr(self, "canvas", None) is None:
+                return
+            try:
+                point = self._preview_canvas_point(issue["x"], issue["y"], crs)
+                if marker["item"] is None:
+                    marker["item"] = QgsVertexMarker(self.canvas)
+                    marker["item"].setIconType(QgsVertexMarker.ICON_CIRCLE)
+                    marker["item"].setIconSize(22)
+                    marker["item"].setPenWidth(3)
+                    marker["item"].setColor(QColor("#b3261e"))
+                marker["item"].setCenter(point)
+                marker["item"].show()
+                if self.canvas.mapSettings().destinationCrs().isGeographic():
+                    self.canvas.setCenter(point)
+                else:
+                    half = 60.0
+                    self.canvas.setExtent(QgsRectangle(point.x() - half, point.y() - half,
+                                                       point.x() + half, point.y() + half))
+                self.canvas.refresh()
+            except Exception:
+                pass
+
+        def select(row):
+            if 0 <= row < len(issues):
+                issue = issues[row]
+                detail.setText(f"<b>{issue['element']} {issue['id']}</b>: {issue['message']}")
+            zoom(row)
+
+        table.currentCellChanged.connect(lambda row, _c, _pr, _pc: select(row))
+
+        chk = QCheckBox("Show warnings before every run (errors are always shown)")
+        chk.setChecked(show_warnings)
+        chk.toggled.connect(lambda on: store.setValue(self.NETWORK_CHECK_SETTING, "true" if on else "false"))
+        layout.addWidget(chk)
+        buttons = QDialogButtonBox(dialog)
+        if check_only:
+            buttons.addButton(QDialogButtonBox.Close)
+            buttons.rejected.connect(dialog.reject)
+        else:
+            go = buttons.addButton("Run anyway", QDialogButtonBox.AcceptRole)
+            stop = buttons.addButton("Stop and fix", QDialogButtonBox.RejectRole)
+            (stop if has_errors else go).setDefault(True)
+            buttons.accepted.connect(dialog.accept)
+            buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        try:
+            result = dialog.exec_()
+        finally:
+            if marker["item"] is not None:
+                try:
+                    self.canvas.scene().removeItem(marker["item"])
+                except Exception:
+                    pass
+        return (not check_only) and result == QDialog.Accepted
+
+    def generate_model(self, *, run_simulation=True, storm_durations=None, weir_sizing=None, coordinated=None,
+                       check_only=False):
+        archive = None
         try:
             cond_layer = self.get_layer(self.cmb_condotte)
             nodi_layer = self.get_layer(self.cmb_nodi)
@@ -11225,7 +11369,7 @@ class SewerSWMMBuilderDialog(QDialog):
             outdir = self.txt_outdir.text().strip()
             if not outdir:
                 raise Exception('Select an output folder.')
-            if not self._confirm_additions():
+            if not check_only and not self._confirm_additions():
                 return
             settings = self._scenario_settings()
             fixed = settings["stage_mode"] == "FIXED"
@@ -11234,7 +11378,9 @@ class SewerSWMMBuilderDialog(QDialog):
                 raise ValueError("Enter a valid FIXED outfall elevation.")
             name = self.txt_simulation_name.text().strip() or self._default_scenario_name()
             results_root = outdir
-            if coordinated:
+            if check_only:
+                collection = "NetworkChecks"
+            elif coordinated:
                 collection = "CoordinatedSizings"
             elif weir_sizing:
                 collection = "WeirSizings"
@@ -11257,7 +11403,6 @@ class SewerSWMMBuilderDialog(QDialog):
 
             nodi, nodi_features = self.read_nodes(nodi_layer, basin_geom)
             extra_outfall_defs = self.apply_manual_network_additions(nodi, nodi_features, nodi_layer)
-            self.export_manual_nodes_outfalls_to_gpkg(outdir, nodi_layer.crs(), nodi, simulation=(archive, name))
             if len(nodi_features) < 2:
                 raise Exception('At least 2 nodes are required inside the catchment/model.')
             self.log_msg(f"Nodes in the model: {len(nodi_features)}")
@@ -11348,7 +11493,25 @@ class SewerSWMMBuilderDialog(QDialog):
                 if node_id == outfall_node:
                     self.log_msg(f"Outfall {node_id}: using the boundary configured in Manual SWMM additions.")
 
+            # Preliminary network check: the problems that do not stop SWMM
+            # but make the results wrong are listed before anything runs.
+            issues = network_checks.network_issues(
+                nodi, condotte, outfall_ids,
+                regulator_links=[(d["link_id"], "Orifice", d["from_node"], d["to_node"]) for d in orifice_defs]
+                + [(d["link_id"], "Weir", d["from_node"], d["to_node"]) for d in weir_defs]
+                + [(d["pump_id"], "Pump", d["from_node"], d["to_node"]) for d in pump_defs],
+                replaced_links=used_replace_links,
+                storage_ids=[d["node_id"] for d in storage_defs])
+            self._log_network_issues(issues)
+            if check_only or issues:
+                proceed = self._show_network_issues(issues, nodi_layer.crs(), check_only=check_only)
+                if check_only or not proceed:
+                    self.log_msg("Run stopped after the network check." if not check_only
+                                 else "Network check finished.")
+                    self._discard_archive(archive)
+                    return
 
+            self.export_manual_nodes_outfalls_to_gpkg(outdir, nodi_layer.crs(), nodi, simulation=(archive, name))
             self.export_added_elements_to_gpkg(
                 outdir,
                 nodi_layer.crs(),
@@ -13244,8 +13407,14 @@ class SewerSWMMBuilderDialog(QDialog):
             node_id = self.attr(f, ["node_id", "NODE_ID", "id", "Id", "ID", "nome", "Name"])
             if node_id is None:
                 node_id = f"N{f.id()}"
-            quota_terr = self.attr_float(f, ["elevaz", "ELEVaz", "ELEVAZ", "quota_terr", "Quota_T", "ground_elevation", "ELEVATION", "q_terr"], 0.0)
-            quota_fondo = self.attr_float(f, ["q_scorr", "Q_SCORR", "quota_fondo", "invert", "Invert", "invert_elevation", "q_fondo"], quota_terr - 2.0)
+            quota_terr = self.attr_float(f, ["elevaz", "ELEVaz", "ELEVAZ", "quota_terr", "Quota_T", "ground_elevation", "ELEVATION", "q_terr"], None)
+            ground_missing = quota_terr is None
+            if ground_missing:
+                quota_terr = 0.0
+            quota_fondo = self.attr_float(f, ["q_scorr", "Q_SCORR", "quota_fondo", "invert", "Invert", "invert_elevation", "q_fondo"], None)
+            invert_missing = quota_fondo is None
+            if invert_missing:
+                quota_fondo = quota_terr - 2.0
             max_depth = self.attr_float(f, ["prof_scav", "PROF_SCAV", "max_depth", "prof", "excavation_depth", "depth"], max(0.1, quota_terr - quota_fondo))
             ponded_manual = self.attr_float(f, list(ponding.MANUAL_FIELDS), None)
             nodi[str(node_id)] = {
@@ -13257,6 +13426,8 @@ class SewerSWMMBuilderDialog(QDialog):
                 "quota_terr": quota_terr,
                 "quota_fondo": quota_fondo,
                 "max_depth": max_depth,
+                "ground_missing": ground_missing,
+                "invert_missing": invert_missing,
                 "feature": f,
             }
             feats.append(QgsFeature(f))
@@ -13318,7 +13489,10 @@ class SewerSWMMBuilderDialog(QDialog):
                         f"Verified existing conduit '{cond_id}' has no diameter. "
                         "Open its profile branch, assign the diameter and save before running SWMM."
                     )
+                diam_missing = not diam_mm
                 diam_m = (diam_mm / 1000.0) if diam_mm else 0.300
+            else:
+                diam_missing = False
 
             field_names = f.fields().names()
             manual_edit = (
@@ -13362,12 +13536,13 @@ class SewerSWMMBuilderDialog(QDialog):
             # Negative offsets are not allowed in SWMM. If conduit invert elevations
             # are lower than the node invert elevation, offsets are set to 0
             # and the anomaly is reported in the log.
+            in_offset_clipped = out_offset_clipped = None
             if in_offset < 0:
                 self.log_msg(f"Warning for conduit {cond_id}: InOffset is negative ({in_offset:.3f} m). Set to 0.")
-                in_offset = 0.0
+                in_offset_clipped, in_offset = in_offset, 0.0
             if out_offset < 0:
                 self.log_msg(f"Warning for conduit {cond_id}: OutOffset is negative ({out_offset:.3f} m). Set to 0.")
-                out_offset = 0.0
+                out_offset_clipped, out_offset = out_offset, 0.0
 
             slope = self.attr_float(f, ["Slope", "SLOPE", "pendenza", "Pendenza"], None)
 
@@ -13388,6 +13563,9 @@ class SewerSWMMBuilderDialog(QDialog):
                 "in_offset": in_offset,
                 "out_offset": out_offset,
                 "slope": slope,
+                "diam_missing": diam_missing,
+                "in_offset_clipped": in_offset_clipped,
+                "out_offset_clipped": out_offset_clipped,
                 # Actual vertices of the conduit geometry. They are written
                 # to the [VERTICES] section of the INP file to make the model
                 # more compatible with viewers/plugins that rebuild the map.

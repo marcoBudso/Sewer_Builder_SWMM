@@ -1,6 +1,28 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 - 2026-12-18 - Coordinated sizing, reports, existing networks
+
+Summary of the release: coordinated sizing of weirs, storages, pumps and
+conduits on whole-network SWMM runs; weir sizing; pump stations with start
+levels; storage verification with two-segment LSPP and emptying time; PDF
+reports (EN/IT) with charts; conduit velocity checks; parallel SWMM
+runs; result layers grouped by simulation; DXF profile sheet; new branches on
+an imported existing network; optional surface ponding; preliminary network
+check. Details below.
+
+- Preliminary network check (network_checks.py). Before every run the model
+  data are checked and the problems that do not stop SWMM but make the
+  results wrong are listed in a window: outfall or manhole at elevation 0
+  while the network lies elsewhere (missing value), ground or invert missing
+  in the layer, invert above the ground, adverse slopes, conduits without a
+  diameter (DN 300 was used silently), conduit inverts below the manhole
+  invert, conduits shorter than 5 m, isolated nodes, dead ends (no link
+  leaving a node), parts of the network that reach no outfall, no outfall at
+  all. A row zooms the map on the element. "Run anyway" goes on, "Stop and
+  fix" stops before anything is written. Errors always open the window,
+  warnings only while "Show warnings before every run" is ticked (default).
+  The check can also be run alone from tab 4, "⋯ Scenario" > "Check
+  network…". The list is written to the log as well.
 
 - Surface ponding above manholes (tab 3, "Surface ponding above
   manholes", off by default so existing models do not change): with it on

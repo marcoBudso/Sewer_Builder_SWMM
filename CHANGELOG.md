@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Surface ponding above manholes (tab 3, "Surface ponding above
+  manholes", off by default so existing models do not change): with it on
+  the INP gets ALLOW_PONDING = YES and every junction a ponded area, so the
+  water leaving a manhole stays above it and flows back into the network
+  instead of being lost as flooding. Area of each manhole (ponding.py): node
+  field a_ponded [m2] if filled in; otherwise from the DEM of tab 1, the
+  part of its subcatchment whose ground is at most the allowed surface depth
+  (default 0.20 m) above the rim; otherwise the road area of its
+  subcatchment; otherwise a share of it (default 10 %); never below a
+  minimum (default 10 m2). Storage units and outfalls never pond (SWMM).
+  The node results layer gets a_pond_m2, pond_src, pond_h_m (maximum depth
+  above the rim) and pond_m3. Sizing still aims at no flooding.
+
 - Pump wet wells: before every SWMM run the routing step is shortened
   (60/30/20/15/10/5/2/1 s) when a pump station could move the level of its
   wet well by more than its smallest level gap (start - stop of a pump, or

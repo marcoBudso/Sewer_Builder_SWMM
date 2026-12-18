@@ -11,6 +11,7 @@ from .storage_verification import DEFAULT_DURATIONS as DEFAULT_STORAGE_DURATIONS
 from .flow_direction import add_flow_arrow, flow_direction, peak_forward_flows, peak_link_flows
 from .rpt_checks import continuity_warning
 from . import velocity_checks
+from . import ponding
 from .inp_checks import validate_model_ids
 from .network_rules import MIN_CONDUIT_LENGTH_M, manhole_chainages, short_conduits
 
@@ -31,7 +32,7 @@ from qgis.core import (
     QgsProject, QgsVectorLayer, QgsWkbTypes, QgsFeature, QgsField, QgsFields,
     QgsGeometry, QgsPointXY, QgsSpatialIndex, QgsFeatureRequest,
     QgsCoordinateTransform, QgsCoordinateReferenceSystem, QgsVectorFileWriter,
-    QgsProcessingFeedback, QgsRasterLayer, QgsRaster,
+    QgsProcessingFeedback, QgsRasterLayer, QgsRaster, QgsPoint,
     QgsGraduatedSymbolRenderer, QgsRendererRange, QgsSymbol, QgsMapLayerProxyModel, QgsFieldProxyModel
 )
 import processing
@@ -3753,6 +3754,44 @@ class SewerSWMMBuilderDialog(QDialog):
         )
         lbl_slope_dtm_note.setWordWrap(True)
         l_hydro.addWidget(lbl_slope_dtm_note)
+
+        box_ponding = QGroupBox("Surface ponding above manholes")
+        l_ponding = QGridLayout(box_ponding)
+        self.chk_ponding = QCheckBox("Store the water leaving a manhole and let it flow back (ALLOW_PONDING)")
+        self.chk_ponding.setToolTip(
+            "Off: the water rising above a rim is lost as flooding (SWMM default).\n"
+            "On: it stays above the manhole over its ponded area and flows back into the network "
+            "when there is room. Storage units and outfalls never pond.")
+        l_ponding.addWidget(self.chk_ponding, 0, 0, 1, 4)
+        l_ponding.addWidget(QLabel("Surface depth for the DEM area [m]:"), 1, 0)
+        self.spn_pond_depth = QDoubleSpinBox()
+        self.spn_pond_depth.setRange(0.01, 2.0)
+        self.spn_pond_depth.setDecimals(2)
+        self.spn_pond_depth.setSingleStep(0.05)
+        self.spn_pond_depth.setValue(0.20)
+        self.spn_pond_depth.setToolTip(
+            "Ponded area from the DEM = part of the manhole's subcatchment whose ground is at most "
+            "this much above the rim (about a kerb height).")
+        l_ponding.addWidget(self.spn_pond_depth, 1, 1)
+        l_ponding.addWidget(QLabel("Without DEM or roads [% of subcatchment]:"), 1, 2)
+        self.spn_pond_fraction = QDoubleSpinBox()
+        self.spn_pond_fraction.setRange(0.1, 100.0)
+        self.spn_pond_fraction.setDecimals(1)
+        self.spn_pond_fraction.setValue(10.0)
+        l_ponding.addWidget(self.spn_pond_fraction, 1, 3)
+        l_ponding.addWidget(QLabel("Minimum ponded area [m²]:"), 2, 0)
+        self.spn_pond_min_area = QDoubleSpinBox()
+        self.spn_pond_min_area.setRange(0.1, 100000.0)
+        self.spn_pond_min_area.setDecimals(1)
+        self.spn_pond_min_area.setValue(10.0)
+        l_ponding.addWidget(self.spn_pond_min_area, 2, 1)
+        lbl_ponding_note = QLabel(
+            "Area of each manhole: node field a_ponded [m²] if filled in; otherwise from the DEM "
+            "(selected in tab 1); otherwise the road area of its subcatchment; otherwise the % above. "
+            "Sizing still aims at no flooding: ponding only keeps the water that leaves the manholes.")
+        lbl_ponding_note.setWordWrap(True)
+        l_ponding.addWidget(lbl_ponding_note, 3, 0, 1, 4)
+        l_hydro.addWidget(box_ponding)
         rain_split.addWidget(box_hydro, 1)
 
         box_rain = QGroupBox('Design storm / hyetograph definition')
@@ -5007,7 +5046,8 @@ class SewerSWMMBuilderDialog(QDialog):
                          "spn_ch_b", "spn_ch_n", "spn_ch_r", "spn_ch_a_short", "spn_ch_n_short",
                          "spn_imperv", "spn_slope",
                          "spn_coeff_roofs", "spn_coeff_roads", "spn_curve_number",
-                         "spn_cn_drying_days", "spn_roughness")
+                         "spn_cn_drying_days", "spn_roughness",
+                         "spn_pond_depth", "spn_pond_fraction", "spn_pond_min_area")
     _scenario_modes = ("cmb_rain_type", "cmb_pervious_runoff", "cmb_imperv_mode")
     _scenario_layers = ("cmb_condotte", "cmb_nodi", "cmb_dtm", "cmb_basin_layer",
                         "cmb_imperv_roofs", "cmb_imperv_roads")
@@ -5163,7 +5203,8 @@ class SewerSWMMBuilderDialog(QDialog):
         settings.update({key: getattr(self, key).currentIndex() for key in self._scenario_modes})
         settings.update({key: getattr(self, key).currentData() for key in self._scenario_layers})
         cn_layer = self.cmb_cn_layer.currentLayer()
-        settings.update(lspp_two_segment=self.chk_lspp_two_segment.isChecked())
+        settings.update(lspp_two_segment=self.chk_lspp_two_segment.isChecked(),
+                        ponding=self.chk_ponding.isChecked())
         settings.update(outfall=self.txt_outfall.text(), stage_mode=self.cmb_main_outfall_mode.currentText(),
                         stage=self.txt_outfall_fixed_stage.text(), slope_dtm=self.chk_slope_dtm.isChecked(),
                         cn_layer=cn_layer.id() if cn_layer else None, cn_field=self.cmb_cn_field.currentField(),
@@ -5193,6 +5234,7 @@ class SewerSWMMBuilderDialog(QDialog):
             if key in settings:  # older scenarios have no short-duration IDF segment
                 getattr(self, key).setValue(settings[key])
         self.chk_lspp_two_segment.setChecked(bool(settings.get("lspp_two_segment", False)))
+        self.chk_ponding.setChecked(bool(settings.get("ponding", False)))
         for key in self._scenario_modes:
             getattr(self, key).setCurrentIndex(settings[key])
         self.txt_simulation_name.clear()
@@ -11323,6 +11365,7 @@ class SewerSWMMBuilderDialog(QDialog):
             self._clear_additional_previews()
 
             subcatchments, sub_layer = self.create_subcatchments(nodi_layer, nodi_features, basin_geom, outfall_ids)
+            self._sample_ponding_dtm(subcatchments, nodi, nodi_layer.crs())
             self.subcatch_layer = sub_layer
             self._add_result_layer(sub_layer, "model:subcatchments", archive, name)
             self.log_msg(f"Subcatchments generated: {len(subcatchments)}")
@@ -13204,8 +13247,10 @@ class SewerSWMMBuilderDialog(QDialog):
             quota_terr = self.attr_float(f, ["elevaz", "ELEVaz", "ELEVAZ", "quota_terr", "Quota_T", "ground_elevation", "ELEVATION", "q_terr"], 0.0)
             quota_fondo = self.attr_float(f, ["q_scorr", "Q_SCORR", "quota_fondo", "invert", "Invert", "invert_elevation", "q_fondo"], quota_terr - 2.0)
             max_depth = self.attr_float(f, ["prof_scav", "PROF_SCAV", "max_depth", "prof", "excavation_depth", "depth"], max(0.1, quota_terr - quota_fondo))
+            ponded_manual = self.attr_float(f, list(ponding.MANUAL_FIELDS), None)
             nodi[str(node_id)] = {
                 "node_id": str(node_id),
+                "ponded_manual": ponded_manual,
                 "fid": f.id(),
                 "x": p.x(),
                 "y": p.y(),
@@ -14217,6 +14262,71 @@ class SewerSWMMBuilderDialog(QDialog):
         except Exception as e:
             QMessageBox.critical(self, 'Error chart storm', str(e))
 
+    def _ponding_settings(self):
+        """Ponding options of tab 3 (off when the dialog has no such widgets)."""
+        if not hasattr(self, "chk_ponding"):
+            return ponding.PondingSettings()
+        return ponding.PondingSettings(
+            enabled=self.chk_ponding.isChecked(), depth_m=self.spn_pond_depth.value(),
+            fraction_pct=self.spn_pond_fraction.value(), min_area_m2=self.spn_pond_min_area.value())
+
+    def _sample_ponding_dtm(self, subcatchments, nodi, source_crs, max_samples=10000):
+        """Store in each subcatchment ``pond_dtm_m2``: its area whose DEM ground is
+        at most the allowed surface depth above the rim of its manhole.
+
+        The DEM is sampled on a regular grid inside the polygon (at the DEM
+        resolution, coarser for large polygons): the area is the share of
+        samples below the threshold times the polygon area, so it does not
+        depend on the DEM's CRS units.
+        """
+        pond = self._ponding_settings()
+        if not pond.enabled:
+            return
+        dtm_layer = None
+        if hasattr(self, "cmb_dtm") and self.cmb_dtm.currentData():
+            dtm_layer = QgsProject.instance().mapLayer(self.cmb_dtm.currentData())
+        if not isinstance(dtm_layer, QgsRasterLayer):
+            self.log_msg("Ponding: no DEM selected, ponded areas from road areas or the subcatchment share.")
+            return
+        transform = None
+        if source_crs is not None and source_crs.isValid() and dtm_layer.crs().isValid() and source_crs != dtm_layer.crs():
+            transform = QgsCoordinateTransform(source_crs, dtm_layer.crs(), QgsProject.instance())
+        provider = dtm_layer.dataProvider()
+        res_x = abs(dtm_layer.rasterUnitsPerPixelX()) or 1.0
+        res_y = abs(dtm_layer.rasterUnitsPerPixelY()) or 1.0
+        measured = 0
+        for sub in subcatchments:
+            node = nodi.get(str(sub.get("outlet")))
+            geom = sub.get("geometry")
+            if node is None or geom is None or geom.isEmpty():
+                continue
+            geom = QgsGeometry(geom)
+            if transform is not None:
+                geom.transform(transform)
+            box = geom.boundingBox()
+            cols = max(1, int(math.ceil(box.width() / res_x)))
+            rows = max(1, int(math.ceil(box.height() / res_y)))
+            scale = max(1.0, math.sqrt(cols * rows / float(max_samples)))
+            cols, rows = max(1, int(cols / scale)), max(1, int(rows / scale))
+            block = provider.block(1, box, cols, rows)
+            if block is None or not block.isValid():
+                continue
+            engine = QgsGeometry.createGeometryEngine(geom.constGet())
+            engine.prepareGeometry()
+            dx, dy = box.width() / cols, box.height() / rows
+            values = []
+            for r in range(rows):
+                y = box.yMaximum() - (r + 0.5) * dy
+                for c in range(cols):
+                    if not engine.contains(QgsPoint(box.xMinimum() + (c + 0.5) * dx, y)):
+                        continue
+                    values.append(None if block.isNoData(r, c) else block.value(r, c))
+            share = ponding.dtm_fraction(values, ponding.rim_elevation(node) + pond.depth_m)
+            if share is not None:
+                sub["pond_dtm_m2"] = share * float(sub.get("area_ha") or 0.0) * 10000.0
+                measured += 1
+        self.log_msg(f"Ponding: area below rim + {pond.depth_m:.2f} m measured on the DEM for {measured} subcatchments.")
+
     def build_inp(self, nodi, conduits, subs, basin_geom, outfall_node, storage_defs=None, orifice_defs=None, pump_defs=None, weir_defs=None, extra_outfall_defs=None):
         now = datetime.datetime.now().strftime("%d/%m/%Y %H:%M")
         terminal = {str(outfall_node)} if outfall_node else set()
@@ -14248,6 +14358,8 @@ class SewerSWMMBuilderDialog(QDialog):
         end = start + datetime.timedelta(minutes=max_rain_min, seconds=post_rain_seconds)
         use_curve_number = self.cmb_pervious_runoff.currentIndex() != 0
         infiltration_method = "CURVE_NUMBER" if use_curve_number else "HORTON"
+        pond = self._ponding_settings()
+        ponded = ponding.node_ponded_areas(nodi, subs, pond, terminal | storage_nodes) if pond.enabled else {}
 
         lines = []
         a = lines.append
@@ -14257,7 +14369,7 @@ class SewerSWMMBuilderDialog(QDialog):
         a("[OPTIONS]")
         opts = [
             ("FLOW_UNITS", "LPS"), ("INFILTRATION", infiltration_method), ("FLOW_ROUTING", "DYNWAVE"),
-            ("LINK_OFFSETS", "DEPTH"), ("MIN_SLOPE", "0"), ("ALLOW_PONDING", "NO"),
+            ("LINK_OFFSETS", "DEPTH"), ("MIN_SLOPE", "0"), ("ALLOW_PONDING", "YES" if pond.enabled else "NO"),
             ("START_DATE", start.strftime("%m/%d/%Y")), ("START_TIME", "00:00:00"),
             ("REPORT_START_DATE", start.strftime("%m/%d/%Y")), ("REPORT_START_TIME", "00:00:00"),
             ("END_DATE", end.strftime("%m/%d/%Y")), ("END_TIME", end.strftime("%H:%M:%S")),
@@ -14309,7 +14421,9 @@ class SewerSWMMBuilderDialog(QDialog):
         for node_id, n in nodi.items():
             if node_id in terminal or node_id in storage_nodes:
                 continue
-            a(f"{node_id:<16} {n['quota_fondo']:<12.3f} {n['max_depth']:<12.3f} {0:<12.3f} {0:<12.3f} {0:<12.3f}")
+            area, source = ponded.get(str(node_id), (0.0, ""))
+            note = f" ; pond={source}" if source else ""
+            a(f"{node_id:<16} {n['quota_fondo']:<12.3f} {n['max_depth']:<12.3f} {0:<12.3f} {0:<12.3f} {area:<12.3f}{note}")
         a("")
 
         a("[OUTFALLS]")
@@ -14870,8 +14984,10 @@ class SewerSWMMBuilderDialog(QDialog):
             # ponded depth (always 0 without ponding), not the volume.
             volume_raw = vals[3] if len(vals) >= 4 else None
             volume_m3 = volume_raw * 1000.0 if volume_raw is not None else None
+            pond_depth = vals[4] if len(vals) >= 5 else None
             node_results.setdefault(node_id, {})
             node_results[node_id].update({
+                "pond_h_m": pond_depth,
                 "flood_h": hours,
                 "flood_lps": max_rate,
                 "flood_10e6l": volume_raw,
@@ -16129,9 +16245,17 @@ init();
                 ("flood_lps", QVariant.Double),
                 ("flood_m3", QVariant.Double),
                 ("flood_10e6l", QVariant.Double),
+                ("a_pond_m2", QVariant.Double),
+                ("pond_src", QVariant.String),
+                ("pond_h_m", QVariant.Double),
+                ("pond_m3", QVariant.Double),
             ]
         )
         npr = nodi_res_layer.dataProvider()
+        ponded_areas = {}
+        if inp_file and os.path.isfile(inp_file):
+            with open(inp_file, "r", encoding="utf-8", errors="ignore") as handle:
+                ponded_areas = ponding.junction_ponding_from_inp(handle.read())
         for f in nodi_layer.getFeatures():
             node_id = self.attr(f, ["node_id", "NODE_ID", "id", "Id", "ID", "nome", "Name"])
             node_id = str(node_id) if node_id is not None else f"N{f.id()}"
@@ -16147,6 +16271,9 @@ init();
                 res.get("flood_m3", 0.0),
                 res.get("flood_10e6l", 0.0),
             ]
+            area, source = ponded_areas.get(node_id, (0.0, ""))
+            pond_h = res.get("pond_h_m") if area > 0 else None
+            attrs += [area, source or None, pond_h, pond_h * area if pond_h is not None else None]
             nf.setAttributes(attrs)
             npr.addFeature(nf)
         nodi_res_layer.updateExtents()

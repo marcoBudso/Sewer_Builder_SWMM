@@ -8,7 +8,8 @@ levels; storage verification with two-segment LSPP and emptying time; PDF
 reports (EN/IT) with charts; conduit velocity checks; parallel SWMM
 runs; result layers grouped by simulation; DXF profile sheet; new branches on
 an imported existing network; optional surface ponding; preliminary network
-check. Details below.
+check; detection and damping of flow sloshing above pipe bottlenecks.
+Details below.
 
 - Preliminary network check (network_checks.py). Before every run the model
   data are checked and the problems that do not stop SWMM but make the
@@ -23,6 +24,23 @@ check. Details below.
   warnings only while "Show warnings before every run" is ticked (default).
   The check can also be run alone from tab 4, "⋯ Scenario" > "Check
   network…". The list is written to the log as well.
+
+- Sloshing in plain sewer networks (large pipes draining into much smaller
+  ones, e.g. 2.0 m sewers into a 0.5 m pipe): the flows swung by ±1000 L/s
+  while the continuity error stayed at -0.04 % and SWMM's instability index
+  at 12 %, so nothing flagged it.
+  - new `stability_checks.py`: swing ratio of every conduit flow from the
+    .out (sum of the swings / peak; smooth ≈ 0, that model > 30), conduits
+    below pumps excluded;
+  - every SWMM run (simulation, optimizer, sizing tools, workers) is
+    repeated with a 5 s step and full inertial damping when a conduit
+    swings above 8 (as already done for an instability index ≥ 15 %);
+  - warning when the INP is written: conduits much smaller than one
+    flowing into them (less than half its full-flow capacity);
+  - warnings after a simulation and after the optimizer: oscillating
+    conduits (ratio ≥ 3), instability index ≥ 10 %, the bottleneck below
+    them and the damping advice; coordinated sizing reports oscillating
+    flows too (Italian report text).
 
 - Surface ponding above manholes (tab 3, "Surface ponding above
   manholes", off by default so existing models do not change): with it on

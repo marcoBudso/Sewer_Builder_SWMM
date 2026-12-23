@@ -1,6 +1,29 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 - 2026-12-18 - Coordinated sizing, reports, existing networks
+
+Summary of the release: coordinated sizing of weirs, storages, pumps and
+conduits on whole-network SWMM runs; weir sizing; pump stations with start
+levels; storage verification with two-segment LSPP and emptying time; PDF
+reports (EN/IT) with charts; conduit velocity checks; parallel SWMM
+runs; result layers grouped by simulation; DXF profile sheet; new branches on
+an imported existing network; optional surface ponding; preliminary network
+check; detection and damping of flow sloshing above pipe bottlenecks.
+Details below.
+
+- Preliminary network check (network_checks.py). Before every run the model
+  data are checked and the problems that do not stop SWMM but make the
+  results wrong are listed in a window: outfall or manhole at elevation 0
+  while the network lies elsewhere (missing value), ground or invert missing
+  in the layer, invert above the ground, adverse slopes, conduits without a
+  diameter (DN 300 was used silently), conduit inverts below the manhole
+  invert, conduits shorter than 5 m, isolated nodes, dead ends (no link
+  leaving a node), parts of the network that reach no outfall, no outfall at
+  all. A row zooms the map on the element. "Run anyway" goes on, "Stop and
+  fix" stops before anything is written. Errors always open the window,
+  warnings only while "Show warnings before every run" is ticked (default).
+  The check can also be run alone from tab 4, "⋯ Scenario" > "Check
+  network…". The list is written to the log as well.
 
 - Sloshing in plain sewer networks (large pipes draining into much smaller
   ones, e.g. 2.0 m sewers into a 0.5 m pipe): the flows swung by ±1000 L/s
@@ -18,6 +41,58 @@
     conduits (ratio ≥ 3), instability index ≥ 10 %, the bottleneck below
     them and the damping advice; coordinated sizing reports oscillating
     flows too (Italian report text).
+
+- Surface ponding above manholes (tab 3, "Surface ponding above
+  manholes", off by default so existing models do not change): with it on
+  the INP gets ALLOW_PONDING = YES and every junction a ponded area, so the
+  water leaving a manhole stays above it and flows back into the network
+  instead of being lost as flooding. Area of each manhole (ponding.py): node
+  field a_ponded [m2] if filled in; otherwise from the DEM of tab 1, the
+  part of its subcatchment whose ground is at most the allowed surface depth
+  (default 0.20 m) above the rim; otherwise the road area of its
+  subcatchment; otherwise a share of it (default 10 %); never below a
+  minimum (default 10 m2). Storage units and outfalls never pond (SWMM).
+  The node results layer gets a_pond_m2, pond_src, pond_h_m (maximum depth
+  above the rim) and pond_m3. Sizing still aims at no flooding.
+
+- Pump wet wells: before every SWMM run the routing step is shortened
+  (60/30/20/15/10/5/2/1 s) when a pump station could move the level of its
+  wet well by more than its smallest level gap (start - stop of a pump, or
+  between the start or stop levels of two pumps) in one step:
+  area x gap / station flow. With a 30 s step a small well jumped past the
+  start level of the next pump, so pumps started in pairs for nothing and
+  the flow downstream swung (e.g. 20-200 L/s instead of 0/90 L/s). The
+  volumes do not change (same inflow through the wet well, storage and
+  outfall); the log names the wells and the step used.
+- Existing network (tab 2, "Verify existing shapefiles"): new section
+  D) "Add new branches to the existing network". A new pipe is drawn with
+  the Sewer Builder tools and snaps to a verified conduit (split at a new
+  node, invert interpolated on the existing pipe) or to a verified node
+  (its invert is kept); 1) manholes at the chosen spacing with ground
+  level from the DTM of section C, 2) profile editor computed upstream from
+  the connection invert, 3) conduits created and written into
+  existing_nodes_verified / existing_conduits_verified (field branch,
+  edit_source = new_branch), which stay the SWMM input. Repeating steps 2-3
+  replaces the branch; the connection node keeps the existing invert and a
+  branch entering above it keeps its own outlet offset. The profile
+  branches of section C are rebuilt to include the new branches.
+- Splitting a verified conduit now also updates its from_node/to_node.
+- Manual additions: a node or outfall drawn on the map takes its ground
+  level from the DTM (invert 2.00 m below it, editable) instead of 0.
+- DXF longitudinal profile redone as a finished sheet (profile_dxf.py):
+  profile at the chosen scales (default L 1:1000, H 1:100) with ground
+  line and hatching, invert, pipe crown, manholes, invert drops, node
+  labels and elevation ruler; data table under it (manholes, partial and
+  progressive distances, ground and invert elevations, invert depth, slope,
+  pipe), with both inverts at a drop manhole; sheet frame (standard height,
+  length in A4 folds, fold marks) and a title block made as a block with
+  attributes (editable in CAD). Drawing units are real metres along the
+  profile (x = chainage, datum line at y = datum, elevations exaggerated
+  H/V), texts in plotted mm, as in AutoSEZ; named layers SB-* and text
+  styles SB-QUOTE / SB-LEGENDA / SB-TITOLO. New "DXF profile sheet"
+  button in the profile editor sets scales, datum and title block fields
+  (remembered); "Save profile" writes the DXF with the last settings.
+  Plain DXF R12, no new dependency.
 - Coordinated sizing: the flow an overflow weir passes on no longer counts
   for a pump station or pumped storage that it reaches through a detention
   storage (the storage outlet limits it): it inflated the pumps and gave a

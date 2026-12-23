@@ -380,6 +380,33 @@ def _seconds(value):
     return sum(v * 60 ** i for i, v in enumerate(reversed(parts)))
 
 
+def fit_wet_well_step(inp, log=None):
+    """Shorten ROUTING_STEP of ``inp`` (rewritten in place) when a pump wet
+    well needs it; returns the new step [s] or None."""
+    try:
+        with open(inp, "r", encoding="utf-8", errors="ignore") as handle:
+            text = handle.read()
+        current = re.search(r"^\s*ROUTING_STEP\s+(\S+)", text, re.M | re.I)
+        if current is None:
+            return None
+        step, details = stations.wet_well_routing_step(InpDocument(text))
+    except Exception:
+        return None
+    if step is None or _seconds(current.group(1)) <= step + 1e-9:
+        return None
+    text, _old = _set_option(text, "ROUTING_STEP", "00:00:{:02d}".format(int(step)))
+    with open(inp, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    if log:
+        log("Routing step {} -> {} s for pump wet well(s) {}: the station moves the level by more than its "
+            "smallest start/stop level gap in one step.".format(
+                current.group(1), step, ", ".join(
+                    "{} ({:.1f} m², gap {:.2f} m, {:.0f} L/s)".format(node, d["area_m2"], d["gap_m"],
+                                                                      d["flow_cms"] * 1000.0)
+                    for node, d in sorted(details.items()) if d["step_s"] < _seconds(current.group(1)))))
+    return step
+
+
 def run_stable(runner, inp, rpt, out, limit_pct=5.0, step_s=STABLE_ROUTING_STEP_S, log=None,
                instability_pct=STABLE_INSTABILITY_INDEX, oscillation_ratio=STABLE_OSCILLATION_RATIO):
     """Run SWMM and repeat an unstable run once, with the INP rewritten so it
@@ -399,7 +426,12 @@ def run_stable(runner, inp, rpt, out, limit_pct=5.0, step_s=STABLE_ROUTING_STEP_
       few turns, so a low instability index does not show it. Repeated in
       the same way (step and full inertial damping).
 
+    Before the first run the routing step is shortened, when needed, so that
+    no wet well can jump past a pump start or stop level in one step
+    (pump_station.wet_well_routing_step).
+
     Returns the routing step used (s) when the run was repeated, else None."""
+    fit_wet_well_step(inp, log)
     runner(inp, rpt, out)
     if not os.path.isfile(rpt):
         return None
